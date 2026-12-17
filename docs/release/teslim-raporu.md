@@ -184,3 +184,12 @@ Görüşün iddia edip kodda zaten sağlanan noktaları tehdit modeli §5'te do�
 - Mobil ekranlar: `docs/mobile/screens/`
 - Gereksinim eşlemesi: `docs/release/traceability.md`
 - Durum tablosu: `docs/status.md`
+
+## Yayın (17-18.12.2026 gecesi)
+
+- **Kaynak kod:** https://github.com/tialkan/guide (EUPL-1.2, herkese açık). Yayımdan önce kişisel iz taraması yapıldı; 7 ekran görüntüsündeki makine adı maskelendi, ilk commit'e katıldı.
+- **Sürüm:** https://github.com/tialkan/guide/releases/tag/v0.1.0 (ön sürüm, imzasız test paketleri, 9 paket + `SHA256SUMS.txt`, Android debug APK dahil). Commit `8849300`, CI geçti.
+- **F-32:** CI'da yakalandı; `DB_CONNECTION` olmayan ortamda SQLite güvenlik ayarları devre dışı kalıyordu. Varsayılan bağlantı koda sabitlendi. Üretim etkilenmedi.
+- **Site:** https://kurumici.com, Laravel for Rust 0.3 (önce axum), Coolify `localhost` sunucusu, Cloudflare proxy + Full (strict), GitHub push ile otomatik dağıtım. 19 site testi.
+- **Olay:** Laravel for Rust'a geçişin ilk derlemesi (fat LTO) Coolify panelini de barındıran sunucuyu ~40 dk yanıtsız bıraktı (23:10-23:51 TSİ); sahip sunucuyu Hetzner'den yeniden başlattı. Derleme hafifletildi (thin LTO, `CARGO_BUILD_JOBS=2`, testler debug); sonraki derlemede sunucu ve diğer siteler ayakta kaldı. Ardından Docker temizliği, Coolify 4.7.11 → 4.7.12 ve proxy yeniden başlatma yapıldı. Traefik sürüm güncellemesi bekliyor (elle, planlı yapılmalı).
+- **Öneri:** Siteyi Coolify panelinin sunucusundan ayırmak ya da imajı GitHub Actions'ta derleyip hazır imaj vermek.
