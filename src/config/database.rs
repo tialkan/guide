@@ -6,6 +6,11 @@ use laravel::config::{self, Env};
 #[config::section]
 fn database(env: &Env) -> Database {
     let mut database = Database::from_env(env);
+    // GUIDE runs on SQLite only. Pin the default to the connection configured below instead of
+    // trusting DB_CONNECTION: without it the framework default ("postgres") would get a plain
+    // pool built from DATABASE_URL, silently losing secure_delete, foreign_keys and the single
+    // writer (found on CI, where no .env exists).
+    database.default = "sqlite".into();
 
     database
         .add_connection(
