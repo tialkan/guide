@@ -1,0 +1,21 @@
+{
+  "status": "GEÇTİ",
+  "scope": "Kurulum ve çalıştırma: Raspberry Pi 5 16 GB, Debian 13 trixie aarch64, Wi-Fi, SD kart üzerinde 20 GB ext4 imaj. 8 GB + NVMe + kablolu LAN hedef donanımı DEĞİL.",
+  "date": "2026-12-17",
+  "edgePackageSha256": "e3779e912d3f13a67650fb91b5804cc235e382e62d5ca138b3baafed092c1d07",
+  "steps": [
+    "install.sh ile kurulum, migrate, admin:create, systemd guide-edge.service aktif",
+    "APP_ENV=production /api/v1/health/ready 200 (beş denetim true)",
+    "panel: sertifikasız 403, yönetici sertifikasıyla 200",
+    "sürüm yükseltme: göç öncesi şifreli yedek, göç 000600, ready 200",
+    "uzak kayıt ve onay, Mac<->Pi P2P (T04), alıcı kesintisinde TCP'ye geçiş (T05 yeniden koşu), T13 nft sayaçları, T16/T18 bench, T17, T19 soak başladı"
+  ],
+  "evidence": [
+    "artifacts/runs/20261217T021703Z-field-pi5/",
+    "artifacts/runs/20261217T043823Z-field-pi5-rerun/",
+    "artifacts/runs/20261217T025132Z-bench-remote-82670/",
+    "artifacts/runs/20261217T041634Z-bench-remote-90876/",
+    "docs/research/field-pi5.md"
+  ],
+  "notCovered": "Pi üzerinde geri yükleme, iki Pi düğümü (T14), 8 GB/NVMe/kablolu ölçüm, 24 saatlik soak sonucu"
+}

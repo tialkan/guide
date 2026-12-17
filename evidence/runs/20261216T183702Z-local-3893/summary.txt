@@ -1,0 +1,6 @@
+GUIDE kabul koşusu 20261216T183702Z-local-3893
+komut: acceptance --case T08 --case T09
+ağaç özeti: 0e9246dc987196549ba35e52d2780a739b40b1cae1a4a5d6112940b5144c6298 (101 dosya)
+
+T08    GEÇTİ            Bozuk parça: istemci yayınlamaz, makbuz yok
+T09    GEÇTİ            Ret, iptal, kira alma/yenileme/eşzamanlı kira, idempotent oluşturma

@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T183454Z-T01-3110
+komut: acceptance --case T01
+ağaç özeti: 06beec4eadf3d4e8e6c8a5ebdfbfb1c806074eb99da91d2ebd48dec6d57bcf0f (99 dosya)
+
+T01    GEÇTİ            Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok

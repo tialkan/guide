@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T193414Z-T06-22605
+komut: cargo test -p guide-system T06
+ağaç özeti: a69aca0c96df7ffb8495285a1ab12e61ecfc418f5dcf686739e43ca89f5c6114 (115 dosya)
+
+T06    GEÇTİ            K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik

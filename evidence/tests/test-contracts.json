@@ -1,0 +1,13 @@
+{
+  "commands": [
+    "<HOME>/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo test -p guide-contracts",
+    "<HOME>/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo test -p guide-crypto --test protocol",
+    "python3 docs/crypto/verify_vectors.py crates/guide-crypto/tests/vectors"
+  ],
+  "endedAt": "2026-12-17T18:51:33Z",
+  "exitCode": 0,
+  "host": "aarch64-apple-darwin",
+  "name": "test-contracts",
+  "startedAt": "2026-12-17T18:51:28Z",
+  "treeDigest": "bbdb64c463b5dee1f2b82b51066e6d156aade3315fcc08c15cd328e40531066b"
+}

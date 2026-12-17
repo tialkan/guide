@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- GUIDE masaüstü MSI — wixl (msitools) için WiX v3 alt kümesi. guide-desktop.wxs (WiX v4, Windows'ta
+     `wix build`) ile aynı içerik: Program Files\GUIDE altında guide-desktop.exe, guide.exe, README; Başlat
+     menüsü kısayolu; MajorUpgrade. macOS/Linux'ta:
+       wixl -a x64 -D BinDir=<dizin> -D Version=0.1.0 -o GUIDE.msi guide-desktop.wixl.wxs
+     İmzasız TEST PAKETİ (Authenticode yok). Profil %LOCALAPPDATA%\GUIDE kaldırmada silinmez. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="GUIDE" Manufacturer="GUIDE" Version="$(var.Version)" Language="1055" Codepage="1254"
+           UpgradeCode="5D7A3C2E-9B1F-4E52-8C1A-6F0B2D4E7A91">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" SummaryCodepage="1254"
+             Description="GUIDE masaüstü (imzasız test paketi)" />
+    <MajorUpgrade DowngradeErrorMessage="Daha yeni bir GUIDE sürümü kurulu." />
+    <Media Id="1" Cabinet="guide.cab" EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="GUIDE">
+          <Component Id="MainExe" Guid="3F2B6A51-7C1D-4E8A-9B0F-2A6C5D4E3B11" Win64="yes">
+            <File Id="GuideDesktopExe" Name="guide-desktop.exe" Source="$(var.BinDir)/guide-desktop.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="CliExe" Guid="8D4C2E19-5B7A-4F3D-A1E6-9C0B8D7F6A22" Win64="yes">
+            <File Id="GuideCliExe" Name="guide.exe" Source="$(var.BinDir)/guide.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="Readme" Guid="1A9E7F35-2C6B-4D8E-B3F0-7E5D4C3B2A33" Win64="yes">
+            <File Id="ReadmeTxt" Name="README-TEST-PAKETI.txt" Source="$(var.BinDir)/README-TEST-PAKETI.txt" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Guid="6B3D1F48-9E2A-4C7B-8D5F-0A1E2B3C4D44">
+          <Shortcut Id="GuideShortcut" Name="GUIDE" Description="Kurum içi güvenli dosya paylaşımı"
+                    Target="[INSTALLFOLDER]guide-desktop.exe" WorkingDirectory="INSTALLFOLDER" />
+          <RegistryValue Root="HKCU" Key="Software\GUIDE" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="GUIDE" Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="CliExe" />
+      <ComponentRef Id="Readme" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Product>
+</Wix>

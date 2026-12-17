@@ -1,0 +1,5 @@
+include = [{ path = "config.local.toml", optional = true }]
+
+[alias]
+# Kılavuz 9 komut arayüzü (pnpm yerine): cargo xtask <komut>
+xtask = "run -q -p xtask --"

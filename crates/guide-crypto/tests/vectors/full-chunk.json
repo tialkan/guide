@@ -1,0 +1,39 @@
+{
+  "aad1": "{\"header\":{\"chunkCount\":1,\"expiresAt\":\"2026-12-17T12:00:00Z\",\"noncePrefix\":\"AQIDBAUGBwg\",\"protocol\":1,\"recipientDeviceId\":\"22222222-2222-4222-8222-222222222222\",\"recipientKeyVersion\":1,\"recipientUserId\":\"cccccccc-cccc-4ccc-8ccc-cccccccccccc\",\"senderDeviceId\":\"11111111-1111-4111-8111-111111111111\",\"senderKeyVersion\":1,\"senderUserId\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"sizeBytes\":1048576,\"transferId\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"},\"index\":1,\"plainLength\":1048576}",
+  "envelope": {
+    "body": {
+      "cipherHashes": [
+        "wJnywLtyZ48Vmw7jyPX-HUzz9hr2uUURnNltSk0kXIU"
+      ],
+      "header": {
+        "chunkCount": 1,
+        "expiresAt": "2026-12-17T12:00:00Z",
+        "noncePrefix": "AQIDBAUGBwg",
+        "protocol": 1,
+        "recipientDeviceId": "22222222-2222-4222-8222-222222222222",
+        "recipientKeyVersion": 1,
+        "recipientUserId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+        "senderKeyVersion": 1,
+        "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "sizeBytes": 1048576,
+        "transferId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+      },
+      "sealedManifest": "BZUp0EPL0WdpMCy66PNsHtNkY-W_WB71Ww7yWETdWvpHtfG3iL1h4uGTlnhvOWYs5htn8Xby6ZS09ABqG-fVJwEUvkvKuAdRzmu-JhOmyxYdqoHeWWZTgZIbBD0X3oxH9nBmiSjDUIjon8mI9jvESpgCq3WkPv-iO2Rm92SLcHeLdTfhp1OyGdRs42e3V2x9TiuNmHgn1Q0PZUxdLH9JJwiWrQgo0w",
+      "wrappedKey": "vhT3z9DLKYFq0kSIxox8fCemK-ag3b7X9wYoxxH1aDFLeG6uezdsLA1UTJrKuPhrKiWZI4YMkKgvtQhQT_ag7rlcEc0MPmXwSL2Q4TkJpUFyYiOxq5A8V--7FkR-_eBFEcoi4r4s3mQ9CbyE7Wk9vDrtNa-6vf2AV06fQxEuzWDT96osKs9wNfjbrpHHFKOkv8RiVqKWgbs5F1zsHMRgnoTGokcw0FFDyusXeRqSYNh7xXuCIP42JyOADVErRJq15okAChBbB1HNWmpsPfKEfVKEa4GRq8Bm_Vfi6L2OkcU-1RhHrW_CgkLmQUHmmlZ3ZdDQkuoPiCp_nn3ow1BnIULwLQLrniyngGsl1V23eb08GyYe33U40Heu9NXPzDqw_ITfq9op0kiBK681WrElDzxo9cplK8AGiTmbxf43c4kT08ODl02Civuyd_L0hZCfy5ghRsNWYtZjuPUk6T_6S0kgPUEr3ieIoMFOk4i47rgGbM8_-35E0pxQ6Hsh4ySj"
+    },
+    "envelopeHash": "yA6EWIsYidd56elfR3GSyIMEmozLeOZg7Cqu_3wp728",
+    "signature": "A_eJ0yq7-9-_H-2uLG_6fDj5HML7j9L50lXKF-RWPXwH1UTmME-zDa3545AN42-VLmlOW068nr9odv8W4j2sDg"
+  },
+  "fileName": "örnek rapor.bin",
+  "name": "full-chunk",
+  "plaintext": "byte[i] = i mod 251",
+  "protocol": 1,
+  "recipientKey": "recipient",
+  "recipientWrapPublicKey": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA0MP_Ohj4Vc9DLoUTGDda-WxZDoBDPZtcoX18OEC9db31LFS__G9L3nODPuYDAV1ohzE8ATBQPlb4bVKAN9s8xnULKWdp_F-n5JbC_iDV9dJXiHW0nG9ZG4U7KKqIObLfFB7LuGkxi0ngwV0pwy75BbS2AS6YRg2NLmAsXj22RUqCTCxSHs8Rc9WEWm_m7HfoDRUC99I5PtXBylQLLMF4v2tq-ZB6tkwseF-uvvYs8duF4abM6LJTjrFgvOGfo-K8zjEgIGg1GLvEyxmk2aAVmrMVqi1kvCOUf7diiql8ToGcaILWgDuqCFzzWKEZwkJR6RagCMDmYChEJuMMyYGabjTXm4dvN-1jD75WOsgkXEKUiDG7iqHqc8gSIeJSNgHsBH_Zb4Y-4WIlJ0EKeksG7J3SgHmpwQFlbgooy4V93f-CMN6dj1JEIhD0fXr83gWcEnwDI5jkjTX6F3uYzNEqUtg2b_RQNYFtQrIFLjvKu71nAla9r9pEdH8b5OYmsGxXAgMBAAE",
+  "sealedChunks": null,
+  "senderKey": "sender",
+  "senderSignPublicKey": "UtpC0WNLVUrmQiU1DPhSxnH1rIsALWR9fEHzzJRQyBs",
+  "sizeBytes": 1048576,
+  "testDek": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI"
+}

@@ -1,0 +1,20 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Genel bakış{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+<div class="page-head"><div><h1>Genel bakış</h1><p class="lead">Düğüm {{ node_id }}{% if measured %} · Son ölçüm {{ measured }}{% endif %}</p></div>
+<div class="actions"><a class="btn secondary" href="/admin">{{ icon("refresh") }}Yenile</a></div></div>
+{% if failed %}{% include "panel::partials.failed" %}{% else %}
+<dl class="stats">
+{% for s in stats %}<div class="stat"><dt>{% if s.icon %}{{ icon(s.icon) }}{% endif %}{{ s.label }}</dt><dd>{{ s.value }}{% if s.small %} <small>{{ s.small }}</small>{% endif %}</dd></div>
+{% endfor %}</dl>
+<section class="panel" aria-labelledby="hazir"><h2 id="hazir">Hazır olma {% if ready %}{{ tag("ok", "Hazır", "health-ready") }}{% else %}{{ tag("err", "Hazır değil", "status-failed") }}{% endif %}</h2>
+<ul class="checks">{% for c in checks %}<li>{% if c.ok %}{{ tag("ok", c.label, "accept") }}{% else %}{{ tag("err", c.label, "reject") }}{% endif %}</li>{% endfor %}</ul></section>
+<section class="panel" aria-labelledby="mesaj"><h2 id="mesaj">Mesajlaşma (yalnız toplu sayılar)</h2>
+<dl class="stats">{% for s in messaging %}<div class="stat"><dt>{% if s.icon %}{{ icon(s.icon) }}{% endif %}{{ s.label }}</dt><dd>{{ s.value }}{% if s.small %} <small>{{ s.small }}</small>{% endif %}</dd></div>{% endfor %}</dl>
+<p class="meta">Yönetici mesaj içeriğini, konuşma adını ve katılımcıları göremez (ADR 0003).</p></section>
+<section class="panel" aria-labelledby="son"><h2 id="son">Son aktarımlar</h2>
+{% if recent %}{% with rows = recent %}{% include "panel::partials.transfer_rows" %}{% endwith %}
+<p class="meta"><a href="/admin/transfers">Tüm aktarımlar</a> · İşlem kimlikleri maskelidir; dosya adı ve içerik gösterilmez.</p>
+{% else %}{{ empty("Henüz aktarım yok.") }}{% endif %}</section>
+{% endif %}
+{% endblock %}

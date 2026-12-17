@@ -1,0 +1,35 @@
+[package]
+name = "guide-mobile-core"
+description = "GUIDE mobil çekirdeği (ADR 0011): guide-client üstünde UniFFI ile iOS/Android bağlayıcıları"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "guide_mobile_core"
+# staticlib: iOS XCFramework; cdylib: Android .so and bindgen library mode on the host.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+# Only for `cargo xtask mobile:*` (bindings generator CLI); never linked into the app library.
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+# No `p2p` feature: no WebRTC on mobile (ADR 0011), transfers stay on the edge (TCP/STORE).
+guide-client = { path = "../guide-client", default-features = false }
+guide-contracts.workspace = true
+guide-crypto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
+
+[dev-dependencies]
+guide-system = { path = "../../tests/system" }

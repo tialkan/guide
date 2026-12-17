@@ -1,0 +1,7 @@
+GUIDE kabul koşusu 20261216T203151Z-T07-41509
+komut: acceptance --case T07
+ağaç özeti: 678bf99fad47d265328dc71593645733117d8d055ab06428b052fb7ee9a1f291 (130 dosya)
+
+T07    BAŞARISIZ        TTL sınırı (enjekte saat) ve işçi durdurma
+        ✗ serve --no-cleanup: hazır denetiminde cleanupWorker — beklenen: Bool(false) | gerçekleşen: Bool(true)
+        ✗ TTL 300 sn ile oluşturuldu — beklenen: expiresAt - createdAt = 300000 ms | gerçekleşen: 299022

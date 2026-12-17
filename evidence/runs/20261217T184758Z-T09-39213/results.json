@@ -1,0 +1,36 @@
+{
+  "runId": "20261217T184758Z-T09-39213",
+  "command": "cargo test -p guide-system T09",
+  "startedAt": "2026-12-17T18:47:58.694568Z",
+  "endedAt": "2026-12-17T18:48:28.290715Z",
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "value": "bbdb64c463b5dee1f2b82b51066e6d156aade3315fcc08c15cd328e40531066b",
+    "files": 155
+  },
+  "environment": {
+    "os": "27.2.1",
+    "kernel": "Darwin 27.2.0 arm64",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "host": "127.0.0.1 (loopback)"
+  },
+  "exitCode": null,
+  "summary": {
+    "pass": 1,
+    "fail": 0,
+    "notRun": 0,
+    "partial": 0
+  },
+  "results": [
+    {
+      "case": "T09",
+      "title": "Ret, iptal, kira alma/yenileme/eşzamanlı kira, idempotent oluşturma",
+      "status": "GEÇTİ",
+      "error": null,
+      "partial": null,
+      "checks": 17,
+      "failedChecks": [],
+      "detail": "T09/result.json"
+    }
+  ]
+}

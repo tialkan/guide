@@ -1,0 +1,12 @@
+GUIDE kabul koşusu 20261216T205227Z-local-47081
+komut: acceptance --case T04 --case T05B
+ağaç özeti: aae1b6fcb397ff671d6204519a93a4d23e8948ad6e6cabb1de35fdbda8a17129 (133 dosya)
+
+T04    BAŞARISIZ        İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz
+        ✗ 10 MB: bob (recipient) seçili ICE çifti ve kanal sayaçları — beklenen: yerel çift, kanal baytı ≥ 10000000 | gerçekleşen: null:null (null) ↔ null:null (null) kanal gönderilen=null alınan=null ice gönderilen=null alınan=null parça=null sonuç=null
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil
+T05B   BAŞARISIZ        T05 ek: P2P aktarım ortasında kesilir → TCP, aynı transferId, doğru dosya
+        ✗ yedek yola geçiş (RouteFallback) — beklenen: PROGRESS_TIMEOUT veya CONNECT_FAILED | gerçekleşen: None
+        ✗ gönderim sonrası durum (TCP ile kuyrukta) — beklenen: "QUEUED" | gerçekleşen: "DELIVERED"
+        ✗ rota — beklenen: Tcp | gerçekleşen: P2p
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil

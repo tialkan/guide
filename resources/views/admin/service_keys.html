@@ -1,0 +1,26 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Servis anahtarları{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+<div class="page-head"><div><h1>Servis anahtarları</h1><p class="lead">Yalnız <code>metrics:read</code> · sertifikaya bağlı, süreli, iptal edilebilir</p></div></div>
+{% if failed %}{% include "panel::partials.failed" %}{% else %}
+{% if created %}
+<section class="panel" aria-labelledby="yeni-anahtar"><h2 id="yeni-anahtar">{{ icon("service-key") }}Yeni anahtar</h2>
+<div class="notice warn" role="status"><strong>Yalnız bir kez gösterilir</strong>Anahtarı şimdi ölçüm toplayıcının yapılandırmasına kaydedin. Sunucu yalnız özetini tutar; bu sayfadan ayrıldığınızda yeniden görüntülenemez. Son geçerlilik: {{ created.expires }}.</div>
+<p class="secret" aria-label="Servis anahtarı">{{ created.secret }}</p></section>
+{% endif %}
+<section class="panel" aria-labelledby="liste"><h2 id="liste">Anahtarlar</h2>
+{% if items %}
+<div class="table-wrap"><table><thead><tr><th scope="col">Ad</th><th scope="col">Kapsam</th><th scope="col">Sertifika izi</th><th scope="col">Oluşturma</th><th scope="col">Bitiş</th><th scope="col">Durum</th><th scope="col">İşlem</th></tr></thead><tbody>
+{% for k in items %}<tr><td>{{ k.name }}</td><td class="mono">{{ k.scope }}</td><td class="mono">{{ k.cert }}</td><td>{{ k.created }}</td><td>{{ k.expires }}</td><td>{{ tag(k.tone, k.status_label) }}</td>
+<td>{% if k.active %}<form method="POST" action="/admin/service-keys/{{ k.id }}/revoke">{{ csrf_field() }}<button type="submit" class="danger">{{ icon("cancel") }}İptal et</button></form>{% else %}—{% endif %}</td></tr>
+{% endfor %}</tbody></table></div>
+{% else %}{{ empty("Henüz servis anahtarı yok.") }}{% endif %}</section>
+<section class="panel" aria-labelledby="olustur"><h2 id="olustur">Yeni anahtar oluştur</h2>
+<form class="form" method="POST" action="/admin/service-keys">{{ csrf_field() }}
+<div><label for="name">Ad</label><input id="name" name="name" required maxlength="64" placeholder="ör. olcum-toplayici"></div>
+<div><label for="cert_fingerprint">{{ icon("certificate") }}Toplayıcının istemci sertifikası parmak izi</label><input id="cert_fingerprint" name="cert_fingerprint" required class="mono" autocomplete="off" spellcheck="false"><p class="hint">Anahtar yalnız bu sertifikayla gelen isteklerde geçerlidir.</p></div>
+<div><label for="ttl_days">{{ icon("ttl") }}Geçerlilik (gün)</label><input id="ttl_days" name="ttl_days" type="number" min="1" max="365" value="90"></div>
+<div class="actions"><button type="submit">{{ icon("service-key") }}Anahtarı oluştur</button></div>
+</form></section>
+{% endif %}
+{% endblock %}

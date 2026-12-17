@@ -1,0 +1,43 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Kullanıcılar{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+<div class="page-head"><div><h1>Kullanıcılar</h1><p class="lead">Rol, kilit ve oturum değişiklikleri açık bağlantılara da hemen yansır</p></div>
+<div class="actions"><a class="btn secondary" href="#yeni">{{ icon("user") }}Yeni kullanıcı</a></div></div>
+{% if failed %}{% include "panel::partials.failed" %}{% else %}
+<form class="form inline" method="GET" action="/admin/users" role="search" aria-label="Kullanıcı ara">
+  <div><label for="q">{{ icon("search") }}Ara</label><input id="q" name="q" type="search" value="{{ q }}" placeholder="Kullanıcı adı veya görünen ad"></div>
+  <div><label for="status">Durum</label><select id="status" name="status"><option value="">Tümü</option>
+    <option value="ACTIVE" {% if status == "ACTIVE" %}selected{% endif %}>Etkin</option><option value="LOCKED" {% if status == "LOCKED" %}selected{% endif %}>Kilitli</option><option value="DISABLED" {% if status == "DISABLED" %}selected{% endif %}>Devre dışı</option></select></div>
+  <div class="actions"><button type="submit">{{ icon("search") }}Ara</button><a class="btn secondary" href="/admin/users">{{ icon("cancel") }}Temizle</a></div>
+</form>
+<p class="meta">{{ items|length }} / {{ total }} kullanıcı</p>
+{% if items %}
+<div class="table-wrap"><table><thead><tr><th scope="col">Kullanıcı</th><th scope="col">Görünen ad</th><th scope="col">Kaynak</th><th scope="col">Rol</th><th scope="col">Durum</th><th scope="col">İşlem</th></tr></thead><tbody>
+{% for u in items %}<tr>
+<td class="mono">{{ u.username }}{% if u.me %} <small>(siz)</small>{% endif %}</td>
+<td>{{ u.display_name }}</td>
+<td>{% if u.ldap %}<span class="tag info" title="Ad, rol ve parola kurum dizininden gelir">{{ icon("user-ldap") }}LDAP</span>{% else %}{{ tag("mute", "Yerel", "user") }}{% endif %}</td>
+<td>{{ u.roles }}</td>
+<td>{{ tag(u.tone, u.status_label, u.icon) }}</td>
+<td><div class="row-actions">
+  {% if not u.ldap %}  <form method="POST" action="/admin/users/{{ u.id }}/roles">{{ csrf_field() }}
+    <select id="role-{{ u.id }}" name="role" aria-label="{{ u.username }} rolü"><option value="user" {% if u.role_key == "user" %}selected{% endif %}>Kullanıcı</option><option value="admin" {% if u.role_key == "admin" %}selected{% endif %}>Yönetici</option><option value="both" {% if u.role_key == "both" %}selected{% endif %}>Kullanıcı + Yönetici</option></select>
+    <button type="submit" class="secondary">{{ icon("user-admin") }}Rolü kaydet</button></form>{% endif %}
+  <form method="POST" action="/admin/users/{{ u.id }}/status">{{ csrf_field() }}
+    {% if u.status == "ACTIVE" %}<input type="hidden" name="status" value="LOCKED"><button type="submit" class="danger">{{ icon("user-locked") }}Kilitle</button>
+    {% else %}<input type="hidden" name="status" value="ACTIVE"><button type="submit" class="secondary">{{ icon("accept") }}Kilidi aç</button>{% endif %}</form>
+  <form method="POST" action="/admin/users/{{ u.id }}/sessions">{{ csrf_field() }}<button type="submit" class="secondary">{{ icon("logout") }}Oturumları kapat</button></form>
+</div>{% if u.ldap %}<p class="hint">Ad, rol ve parola dizinden eşitlenir; burada düzenlenemez.</p>{% endif %}</td>
+</tr>{% endfor %}</tbody></table></div>
+{% else %}{% if q or status %}{{ empty("Aramayla eşleşen kullanıcı yok.") }}{% else %}{{ empty("Henüz kullanıcı yok.") }}{% endif %}{% endif %}
+
+<section class="panel" id="yeni" aria-labelledby="yeni-baslik"><h2 id="yeni-baslik">Yeni kullanıcı</h2>
+<form class="form" method="POST" action="/admin/users">{{ csrf_field() }}
+  <div><label for="username">Kullanıcı adı</label><input id="username" name="username" required minlength="3" maxlength="64" pattern="[A-Za-z0-9._\-]+" autocomplete="off" value="{{ old_username|default('', true) }}"><p class="hint">3-64 karakter: harf, rakam, nokta, tire, alt çizgi.</p></div>
+  <div><label for="display_name">Görünen ad</label><input id="display_name" name="display_name" required maxlength="128" autocomplete="off" value="{{ old_display|default('', true) }}"></div>
+  <div><label for="password">İlk parola</label><input id="password" name="password" type="password" required minlength="10" autocomplete="new-password"><p class="hint">En az 10 karakter. Kullanıcıya ayrı kanaldan iletin.</p></div>
+  <div><label for="role">Rol</label><select id="role" name="role"><option value="user">Kullanıcı</option><option value="admin">Yönetici</option><option value="both">Kullanıcı + Yönetici</option></select></div>
+  <div class="actions"><button type="submit">{{ icon("user") }}Kullanıcıyı oluştur</button></div>
+</form></section>
+{% endif %}
+{% endblock %}

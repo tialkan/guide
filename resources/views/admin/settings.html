@@ -1,0 +1,41 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Güvenlik ve ayarlar{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+{% if failed %}<div class="page-head"><div><h1>Güvenlik ve ayarlar</h1></div></div>{% include "panel::partials.failed" %}{% else %}
+<div class="page-head"><div><h1>Güvenlik ve ayarlar</h1><p class="lead">Ayar sürümü {{ summary.version }} · son değişiklik {{ summary.updated }}</p></div>
+<div class="actions"><a class="btn secondary" href="/admin/settings">{{ icon("refresh") }}Yeniden yükle</a></div></div>
+{% if notice %}<div class="notice err" role="alert"><strong>Ayarlar kaydedilmedi</strong>{{ notice }} <a href="/admin/settings">Güncel ayarları yeniden yükle</a></div>{% endif %}
+<section class="panel" aria-labelledby="gecerli"><h2 id="gecerli">Geçerli politika</h2>
+<div class="table-wrap"><table><tbody>
+<tr><th scope="row">{{ icon("ttl") }}Aktarım süresi</th><td>{{ summary.ttl }}</td></tr>
+<tr><th scope="row">{{ icon("quota") }}Kullanıcı kotası</th><td>{{ summary.user_quota }}</td></tr>
+<tr><th scope="row">{{ icon("metric-disk") }}Düğüm kotası</th><td>{{ summary.node_quota }}</td></tr>
+<tr><th scope="row">{{ icon("chat-encrypted") }}Mesaj saklama</th><td>{{ summary.message_ttl }}</td></tr>
+<tr><th scope="row">{{ icon("accept") }}Okundu bilgisi</th><td>{{ summary.read_receipts }}</td></tr>
+<tr><th scope="row">{{ icon("network-cidr") }}İzinli ağlar</th><td class="mono">{{ summary.cidrs }}</td></tr>
+</tbody></table></div></section>
+<section class="panel" aria-labelledby="degistir"><h2 id="degistir">Değiştir</h2>
+<form class="form" method="POST" action="/admin/settings">{{ csrf_field() }}
+<input type="hidden" name="version" value="{{ form.version }}">
+{% include "panel::admin.settings_fields" %}
+<div class="actions"><button type="submit">Değişiklik özetini göster</button></div>
+<p class="hint">Kaydetmeden önce değişiklik özeti ve onay istenir.</p>
+</form></section>
+<section class="panel" aria-labelledby="ldap"><h2 id="ldap">{{ icon("user-ldap") }}Kurum dizini (LDAP)</h2>
+{% if ldap %}
+<div class="table-wrap"><table><tbody>
+<tr><th scope="row">Durum</th><td>{{ tag(ldap.tone, ldap.state) }}</td></tr>
+<tr><th scope="row">Sunucu</th><td class="mono">{{ ldap.server }}</td></tr>
+<tr><th scope="row">Son eşitleme</th><td>{{ ldap.last_sync }}</td></tr>
+<tr><th scope="row">Son sonuç</th><td>{{ ldap.last_result }}</td></tr>
+</tbody></table></div>
+{% if ldap.result %}<div class="notice {{ ldap.result.tone }}" role="status"><strong>{{ ldap.result.title }}</strong>{{ ldap.result.text }}</div>{% endif %}
+<div class="actions">
+<form method="POST" action="/admin/settings/ldap/test">{{ csrf_field() }}<button type="submit" class="secondary" {% if not ldap.configured %}disabled{% endif %}>{{ icon("health-ready") }}Bağlantıyı sına</button></form>
+<form method="POST" action="/admin/settings/ldap/sync">{{ csrf_field() }}<button type="submit" {% if not ldap.configured %}disabled{% endif %}>{{ icon("refresh") }}Şimdi eşitle</button></form>
+</div>
+<p class="hint">Dizin ayarları sunucu yapılandırmasında (ortam değişkenleri) tutulur; bağlama parolası panelde gösterilmez.</p>
+{% else %}{{ empty("Dizin tümleştirmesi bu sürümde etkin değil.") }}{% endif %}
+</section>
+{% endif %}
+{% endblock %}

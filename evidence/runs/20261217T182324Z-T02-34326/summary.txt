@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261217T182324Z-T02-34326
+komut: cargo test -p guide-system T02
+ağaç özeti: 8562e0387f3ecaa0bb9c8f2ab077dace75bd88104e7a8f3eca3ecbf3ec014580 (155 dosya)
+
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret

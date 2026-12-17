@@ -1,0 +1,70 @@
+{
+ "runId": "20261217T021703Z-field-pi5",
+ "environment": {
+  "edgeHost": "Raspberry Pi 5 Model B Rev 1.1, 16 GB, Debian 13 trixie aarch64, glibc 2.41",
+  "network": "Wi-Fi wlan0 192.0.2.168/24 (power save on), not wired",
+  "storage": "SD card, 20 GB ext4 loop image /srv/guide-data.img -> /var/lib/guide; no NVMe",
+  "vpn": "kiÅisel bir VPN istemcisi proton0 10.2.0.2/32 + ipv6leakintrf0 up",
+  "clientMachine": "Mac 192.0.2.190 (utun0-8 up)",
+  "edgeSha256": "e3779e912d3f13a67650fb91b5804cc235e382e62d5ca138b3baafed092c1d07 (after A0 upgrade)",
+  "energy": null
+ },
+ "results": [
+  {
+   "id": "T02-field",
+   "status": "PASS",
+   "evidence": "T02-field/log.txt, setup/",
+   "expected": "CSR enrollment, login refused while pending, fingerprint compared, approve, login",
+   "actual": "alice (Mac) and bob (Pi, user gfield) enrolled; 45+2 more virtual/soak users; edge 429 rate limit on enrollment observed and honoured (retry after 30 s)"
+  },
+  {
+   "id": "T04",
+   "status": "PARTIAL (core criteria PASS; proton0 exclusion FAIL; utun unverified)",
+   "evidence": "T04-field/, T13-field/pcap-proton0-candidate-checks.txt",
+   "expected": "selected local ICE pair, real channel counters, 0 edge chunks, single receipt, equal SHA-256; utun*/proton0 excluded",
+   "actual": "10 MB and 100 MB: route P2P, DELIVERED, pair 192.0.2.190 <-> 192.0.2.168 host/host on both ends, channel bytes 10021240/100212302, edge chunks 0, objects 0, receipts 1, SHA-256 equal (shasum/sha256sum). Pi client nevertheless sent STUN checks FROM 10.2.0.2 (proton0) to the Mac (7 packets, no reply): proton0 address was gathered as a local candidate. Mac side utun candidates not captured (no Mac pcap) -> unverified."
+  },
+  {
+   "id": "T05 (real-network P2P cut)",
+   "status": "FAIL",
+   "evidence": "T05-field/",
+   "expected": "kill Pi recipient during P2P -> sender falls back to TCP, same transferId, completes after restart, one receipt",
+   "actual": "sender stuck at 10/96 chunks for 418 s, no RouteFallback, edge state stayed DIRECT; recipient restart got ReceiveFailed invalid_state; sender terminated by driver. Software defect to track."
+  },
+  {
+   "id": "T13",
+   "status": "PASS for GUIDE processes (counters 0); system traffic reported separately",
+   "evidence": "T13-field/",
+   "expected": "no GUIDE-owned packet to non-LAN, no DNS/STUN",
+   "actual": "guide_* and client_* counters 0 for the whole run; system traffic (VPN, NTP, Google via proton0) separate"
+  },
+  {
+   "id": "T16/T18",
+   "status": "PARTIAL",
+   "evidence": "../20261217T025132Z-bench-remote-82670/, ../20261217T041634Z-bench-remote-90876/, bench/PLAN.md",
+   "expected": "1/10/25/50 x 10MB/100MB/1GB x 3 paths, 1 warmup + 5 reps",
+   "actual": "12 cells x 5 reps; 1GB TCP/STORE, 100MB multi-user, 50u TCP/STORE not run; H2 99.31/99.32/99.91 %; API p95 > 500 ms in 25u/50u P2P"
+  },
+  {
+   "id": "T17",
+   "status": "PASS (system behaviour); H1 see docs",
+   "evidence": "T17-field/summary.json",
+   "expected": "groups within TTL / never / reject; numerator/denominator; disposal on time",
+   "actual": "20 queued; 8 receipts before deadline; 6 EXPIRED + disposal DONE within 28.5 s; 6 REJECTED"
+  },
+  {
+   "id": "T19",
+   "status": "RUNNING until 2026-12-18T04:24:33Z",
+   "evidence": "T19-soak-start/, docs/research/soak.md",
+   "expected": ">= 24 h soak",
+   "actual": "started 2026-12-17T04:24:33Z, first cycle OK"
+  },
+  {
+   "id": "panel-overview",
+   "status": "PASS",
+   "evidence": "docs/admin/screens/pi-genel-bakis.html, panel-pi-truth.txt",
+   "expected": "real Pi CPU/RAM/temperature on overview",
+   "actual": "load 0.26, 3.74/17.0 GB, 46.9 C (Pi: 0.22, 16603424 kB, 47.7 C)"
+  }
+ ]
+}

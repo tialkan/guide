@@ -1,0 +1,24 @@
+[Unit]
+Description=GUIDE denetim kontrol noktasının düğüm dışına aktarımı (audit:checkpoint --export-dir, F-07)
+Requires=guide-edge.service
+After=guide-edge.service
+# Hedef ayrı bir bağlama olmalı (NFS/SMB/ayrı disk). Bağlı değilse birim BAŞARISIZ olur
+# (Assert…, Condition… değil: sessizce atlanmaz) ve journald'a hata düşer.
+RequiresMountsFor=/mnt/guide-audit
+AssertPathIsMountPoint=/mnt/guide-audit
+AssertPathIsDirectory=/mnt/guide-audit
+
+[Service]
+Type=oneshot
+User=guide
+Group=guide
+EnvironmentFile=/etc/guide/guide.env
+WorkingDirectory=/var/lib/guide
+ExecStart=/opt/guide/current/bin/guide-edge audit:checkpoint --export-dir /mnt/guide-audit
+ExecStartPost=/opt/guide/current/bin/guide-edge audit:verify --checkpoint-dir /mnt/guide-audit
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/guide /mnt/guide-audit
+ProtectHome=yes
+PrivateTmp=yes
+SyslogIdentifier=guide-audit-export

@@ -1,0 +1,70 @@
+{
+  "command": "acceptance --case T10 --case T11 --case T12 --case T13",
+  "endedAt": "2026-12-16T20:47:13.089601Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 1,
+  "results": [
+    {
+      "case": "T10",
+      "checks": 9,
+      "detail": "T10/result.json",
+      "error": "sqlite3: Error in 2nd command line argument: audit log is append-only",
+      "failedChecks": [],
+      "partial": null,
+      "status": "BAŞARISIZ",
+      "title": "Yönetici API ile TTL/kota, eski TTL sabit, audit:verify + kontrol noktası, izole kopyada kurcalama tespiti"
+    },
+    {
+      "case": "T11",
+      "checks": 11,
+      "detail": "T11/result.json",
+      "error": null,
+      "failedChecks": [
+        "gönderici alıcı zarfını indiremez (yalnız hedef cihaz)"
+      ],
+      "partial": null,
+      "status": "BAŞARISIZ",
+      "title": "Yetki matrisi alt kümesi: yanlış cihaz, izin dışı CIDR, iptal edilmiş servis anahtarı, TLS 1.2, süresi dolmuş oturum"
+    },
+    {
+      "case": "T12",
+      "checks": 13,
+      "detail": "T12/result.json",
+      "error": null,
+      "failedChecks": [
+        "ikinci teslim yok"
+      ],
+      "partial": "YEREL PROVA: aynı makinede iki edge süreci; gerçek iki Pi ve arşivden dönüş, eşzamanlı kota ve yarım yazım bu sürücüde yok",
+      "status": "BAŞARISIZ",
+      "title": "Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası"
+    },
+    {
+      "case": "T13",
+      "checks": 3,
+      "detail": "T13/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "root/pcap yok: DNS/STUN/telemetri paket düzeyinde gözlenmedi; yalnız 250 ms aralıklı lsof soket örneklemesi (kısa ömürlü UDP soketleri kaçabilir). P2P akışı bu koşuda yok (T04 ayrı)",
+      "status": "KISMİ",
+      "title": "Yerel: lsof örneklemesiyle yalnız loopback soketleri (paket yakalama yok)"
+    }
+  ],
+  "runId": "20261216T204435Z-local-45532",
+  "startedAt": "2026-12-16T20:44:35.364259Z",
+  "summary": {
+    "fail": 3,
+    "notRun": 0,
+    "partial": 1,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 132,
+    "value": "7ad02cf43e2b3a58498d8feaf43cd9bad8e589dc5048bf269261c08613af8447"
+  }
+}

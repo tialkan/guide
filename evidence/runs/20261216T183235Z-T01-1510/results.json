@@ -1,0 +1,33 @@
+{
+  "command": "acceptance --case T01",
+  "endedAt": "2026-12-16T18:32:55.055848Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "results": [
+    {
+      "case": "T01",
+      "checks": 3,
+      "detail": "T01/result.json",
+      "error": "sqlite3: Parse error in 3rd command line argument: unable to open database file (14)",
+      "failedChecks": [],
+      "status": "BAŞARISIZ",
+      "title": "Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok"
+    }
+  ],
+  "runId": "20261216T183235Z-T01-1510",
+  "startedAt": "2026-12-16T18:32:35.790112Z",
+  "summary": {
+    "fail": 1,
+    "notRun": 0,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 97,
+    "value": "ffce1850475c802a90ff331326fcc03cd316656209dd2edb60bde3eaf6a84f41"
+  }
+}

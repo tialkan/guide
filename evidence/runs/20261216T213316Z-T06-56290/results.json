@@ -1,0 +1,36 @@
+{
+  "runId": "20261216T213316Z-T06-56290",
+  "command": "cargo test -p guide-system T06",
+  "startedAt": "2026-12-16T21:33:16.513107Z",
+  "endedAt": "2026-12-16T21:33:58.994652Z",
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "value": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e",
+    "files": 133
+  },
+  "environment": {
+    "os": "27.2.1",
+    "kernel": "Darwin 27.2.0 arm64",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "host": "127.0.0.1 (loopback)"
+  },
+  "exitCode": null,
+  "summary": {
+    "pass": 1,
+    "fail": 0,
+    "notRun": 0,
+    "partial": 0
+  },
+  "results": [
+    {
+      "case": "T06",
+      "title": "K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik",
+      "status": "GEÇTİ",
+      "error": null,
+      "partial": null,
+      "checks": 16,
+      "failedChecks": [],
+      "detail": "T06/result.json"
+    }
+  ]
+}

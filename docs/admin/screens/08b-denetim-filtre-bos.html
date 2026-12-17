@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>Denetim izi · GUIDE</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <style>
+/* GUIDE kurumsal tasarım sistemi — minimalist, resmî, yerel.
+   Tipografi ve palet war.gov'dan esinlenmiştir: Oswald (başlık), Lato (metin),
+   Crimson Pro (kurum adı). Hepsi SIL OFL; dosyalar /assets/fonts altında yerelden sunulur,
+   uzak font/CDN yoktur (G01). Dosya yoksa sistem yazı tiplerine düşer. */
+
+@font-face { font-family: "Oswald"; font-weight: 200 700; font-display: swap; src: url("fonts/oswald-variable.ttf") format("truetype"); }
+@font-face { font-family: "Lato"; font-weight: 400; font-display: swap; src: url("fonts/lato-400.ttf") format("truetype"); }
+@font-face { font-family: "Lato"; font-weight: 700; font-display: swap; src: url("fonts/lato-700.ttf") format("truetype"); }
+@font-face { font-family: "Crimson Pro"; font-weight: 200 900; font-display: swap; src: url("fonts/crimson-pro-variable.ttf") format("truetype"); }
+
+:root {
+  --ink: #0b1f37;          /* koyu lacivert: başlık, birincil eylem */
+  --ink-2: #15263b;
+  --steel: #355e93;        /* çelik mavisi: bağlantı, vurgu */
+  --night: #0a0d12;        /* üst şerit */
+  --text: #333333;
+  --muted: #666666;
+  --line: #e5e5e5;
+  --line-strong: #adadad;
+  --surface: #ffffff;
+  --canvas: #f5f5f5;
+  --accent: #355e93;       /* şerit altı vurgu çizgisi */
+  --ok: #1e5e3a;   --ok-bg: #e8f2ec;
+  --warn: #7a4b00; --warn-bg: #fbf2df;
+  --err: #8b1d1d;  --err-bg: #f8e9e9;
+  --info: #15263b; --info-bg: #e8eef6;
+  --focus: #355e93;
+  --radius: 2px;
+  --font: "Lato", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --display: "Oswald", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --serif: "Crimson Pro", Georgia, "Times New Roman", serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+* { box-sizing: border-box; }
+html { font-size: 15px; }
+body {
+  margin: 0; font-family: var(--font); color: var(--text); background: var(--canvas);
+  line-height: 1.5; -webkit-font-smoothing: antialiased;
+}
+a { color: var(--steel); text-underline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.skip { position: absolute; left: -999px; top: 0; background: var(--ink); color: #fff; padding: .5rem 1rem; }
+.skip:focus { left: 0; z-index: 10; }
+
+/* Üst şerit */
+.masthead { background: var(--night); color: #fff; border-bottom: 3px solid var(--accent); }
+.masthead .wrap { display: flex; align-items: center; justify-content: space-between; height: 56px; }
+.brand { display: flex; align-items: center; gap: .7rem; color: #fff; text-decoration: none; }
+.brand svg, .brand img { width: 32px; height: 32px; flex: none; }
+.brand b { font-family: var(--serif); font-size: 1.3rem; font-weight: 500; letter-spacing: .01em; }
+.brand span { font-size: .8rem; color: #adadad; letter-spacing: .02em; border-left: 1px solid #333; padding-left: .7rem; }
+.masthead .who { font-size: .85rem; color: #adadad; display: flex; gap: 1rem; align-items: center; }
+.masthead .who form { margin: 0; }
+.masthead .who button { background: transparent; color: #fff; border: 1px solid #444; padding: .25rem .75rem; }
+
+.wrap { max-width: 1200px; margin: 0 auto; padding: 0 1.5rem; }
+.layout { display: grid; grid-template-columns: 220px 1fr; gap: 2rem; padding: 2rem 0 3rem; }
+@media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+
+/* Yan gezinme */
+.nav { border-right: 1px solid var(--line); padding-right: 1rem; }
+.nav ul { list-style: none; margin: 0; padding: 0; }
+.nav a { display: block; padding: .5rem .75rem; color: var(--text); text-decoration: none; border-left: 3px solid transparent; }
+.nav a:hover { background: #e9edf2; }
+.nav a[aria-current="page"] { border-left-color: var(--steel); font-weight: 600; background: var(--surface); }
+.nav h2 { font-family: var(--display); font-size: .78rem; text-transform: uppercase; letter-spacing: .14em; color: var(--muted); margin: 1.25rem .75rem .5rem; font-weight: 600; }
+@media (max-width: 860px) { .nav { border-right: 0; border-bottom: 1px solid var(--line); padding-bottom: 1rem; } }
+
+/* Sayfa başlığı */
+.page-head { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 1px solid var(--line); padding-bottom: .75rem; margin-bottom: 1.5rem; gap: 1rem; flex-wrap: wrap; }
+h1 { font-family: var(--display); font-size: 1.75rem; font-weight: 400; margin: 0; color: var(--ink); text-transform: uppercase; letter-spacing: .02em; line-height: 1.15; }
+h2 { font-family: var(--display); font-size: 1.1rem; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; margin: 0 0 .75rem; color: var(--ink); }
+.lead { color: var(--muted); margin: .25rem 0 0; font-size: .9rem; }
+.meta { color: var(--muted); font-size: .8rem; }
+
+/* Panel ve kartlar */
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.25rem 1.5rem; margin-bottom: 1.5rem; }
+.panel > h2 { border-bottom: 1px solid var(--line); padding-bottom: .6rem; margin-bottom: 1rem; }
+.stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0; border: 1px solid var(--line); background: var(--surface); margin-bottom: 1.5rem; }
+.stat { padding: 1rem 1.25rem; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); margin: 0 -1px -1px 0; }
+.stat dt { font-family: var(--display); font-size: .78rem; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
+.stat dd { margin: .35rem 0 0; font-size: 1.5rem; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.stat dd small { font-size: .8rem; color: var(--muted); font-weight: 400; }
+
+/* Tablolar */
+table { width: 100%; border-collapse: collapse; background: var(--surface); font-size: .9rem; }
+th, td { text-align: left; padding: .6rem .75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--display); font-size: .76rem; font-weight: 500 !important; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--line-strong); background: #fafbfc; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tbody tr:hover { background: #f8f9fb; }
+.mono, code { font-family: var(--mono); font-size: .82rem; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); }
+.table-wrap table { border: 0; }
+
+/* Durum etiketi: renk + metin + şekil */
+.tag { display: inline-flex; align-items: center; gap: .35rem; font-size: .75rem; font-weight: 600; padding: .1rem .5rem; border: 1px solid currentColor; border-radius: var(--radius); letter-spacing: .03em; white-space: nowrap; }
+.tag::before { content: ""; width: .45rem; height: .45rem; background: currentColor; }
+.tag.ok { color: var(--ok); background: var(--ok-bg); }
+.tag.warn { color: var(--warn); background: var(--warn-bg); }
+.tag.warn::before { border-radius: 50%; }
+.tag.err { color: var(--err); background: var(--err-bg); }
+.tag.err::before { transform: rotate(45deg); }
+.tag.info { color: var(--info); background: var(--info-bg); }
+.tag.mute { color: var(--muted); background: #f1f3f5; }
+
+/* Formlar */
+.form { display: grid; gap: 1rem; max-width: 560px; }
+.form.inline { display: flex; flex-wrap: wrap; align-items: flex-end; max-width: none; }
+label { display: block; font-size: .82rem; font-weight: 600; margin-bottom: .3rem; color: var(--text); }
+.hint { font-size: .78rem; color: var(--muted); margin-top: .25rem; font-weight: 400; }
+input, select, textarea {
+  width: 100%; font: inherit; color: var(--text); background: #fff; padding: .5rem .65rem;
+  border: 1px solid var(--line-strong); border-radius: var(--radius);
+}
+input:focus, select:focus, textarea:focus { border-color: var(--focus); outline: 2px solid rgba(36,87,179,.25); outline-offset: 0; }
+input[aria-invalid="true"] { border-color: var(--err); }
+.field-error { color: var(--err); font-size: .8rem; margin-top: .25rem; }
+
+button, .btn {
+  font: inherit; font-size: .88rem; font-weight: 600; cursor: pointer; display: inline-block; text-decoration: none;
+  padding: .5rem 1.1rem; border-radius: var(--radius); border: 1px solid var(--ink); background: var(--ink); color: #fff;
+}
+button:hover, .btn:hover { background: var(--ink-2); }
+button.secondary, .btn.secondary { background: #fff; color: var(--ink); border-color: var(--line-strong); }
+button.secondary:hover { background: #f1f3f6; }
+button.danger { background: #fff; color: var(--err); border-color: var(--err); }
+button.danger:hover { background: var(--err-bg); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+.actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+
+/* Bildirimler */
+.notice { border: 1px solid; border-left-width: 4px; padding: .75rem 1rem; margin-bottom: 1.25rem; font-size: .9rem; background: var(--surface); }
+.notice.ok { border-color: var(--ok); background: var(--ok-bg); }
+.notice.warn { border-color: var(--warn); background: var(--warn-bg); }
+.notice.err { border-color: var(--err); background: var(--err-bg); }
+.notice.info { border-color: var(--info); background: var(--info-bg); }
+.notice strong { display: block; margin-bottom: .15rem; }
+
+/* Boş durum */
+.empty { text-align: center; padding: 2.5rem 1rem; color: var(--muted); border: 1px dashed var(--line-strong); background: var(--surface); }
+
+/* Tek gösterimlik sır */
+.secret { font-family: var(--mono); background: #fafbfc; border: 1px solid var(--line-strong); padding: .75rem; word-break: break-all; user-select: all; }
+
+/* Oturum ekranı */
+.auth { min-height: calc(100vh - 59px); display: grid; place-items: center; padding: 2rem 1rem; }
+.auth .panel { width: 100%; max-width: 420px; }
+
+/* Sayfalama */
+.pager { display: flex; justify-content: space-between; align-items: center; margin-top: 1rem; font-size: .85rem; }
+
+/* Alt bilgi */
+.foot { border-top: 1px solid var(--line); color: var(--muted); font-size: .78rem; padding: 1rem 0 2rem; }
+
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media print { .nav, .masthead .who, .actions { display: none; } body { background: #fff; } }
+
+/* Panel ekleri (A5) */
+.row-actions { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; }
+.row-actions form { margin: 0; display: flex; gap: .4rem; align-items: center; }
+.row-actions select, .row-actions input { width: auto; padding: .3rem .5rem; font-size: .85rem; }
+.row-actions button { padding: .3rem .7rem; font-size: .8rem; }
+.checks { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; }
+.diff { width: 100%; }
+.steps { margin: .5rem 0 0; padding-left: 1.25rem; }
+.steps li { margin-bottom: .35rem; }
+.check { display: flex; gap: .5rem; align-items: flex-start; font-weight: 400; }
+.check input { width: auto; margin-top: .25rem; }
+.cmd { font-family: var(--mono); background: #fafbfc; border: 1px solid var(--line-strong); padding: .5rem .75rem; display: block; margin: .5rem 0; }
+fieldset { border: 1px solid var(--line); padding: 1rem; margin: 0; }
+legend { font-family: var(--display); text-transform: uppercase; letter-spacing: .06em; font-size: .8rem; color: var(--muted); padding: 0 .35rem; }
+
+/* İkonlar (A5 cila): gömülü SVG, 16–20 px, aria-hidden; metin her zaman yanında. */
+.ico { width: 18px; height: 18px; flex: none; vertical-align: -4px; margin-right: .4rem; }
+.tag .ico { width: 16px; height: 16px; margin: 0; vertical-align: middle; }
+.tag:has(.ico)::before { display: none; }
+.tag.err .ico path[fill="#0c3b57"] { fill: var(--err); }
+.tag.warn .ico path[fill="#0c3b57"] { fill: var(--warn); }
+.tag.ok .ico path[fill="#0c3b57"] { fill: var(--ok); }
+.nav a { display: flex; align-items: center; }
+.nav a .ico { margin-right: .55rem; }
+button, .btn { display: inline-flex; align-items: center; justify-content: center; }
+button .ico, .btn .ico { width: 16px; height: 16px; margin-right: .45rem; }
+button.danger .ico path[fill="#0c3b57"] { fill: var(--err); }
+/* Koyu zeminlerde (birincil düğme, üst şerit) ikon açık renge döner. */
+button:not(.secondary):not(.danger) .ico path[fill="#0c3b57"], .btn:not(.secondary) .ico path[fill="#0c3b57"],
+.masthead .ico path[fill="#0c3b57"] { fill: #ffffff; }
+button:not(.secondary):not(.danger) .ico path[fill="#1683a8"], .btn:not(.secondary) .ico path[fill="#1683a8"],
+.masthead .ico path[fill="#1683a8"] { fill: #8fd0e6; }
+.masthead .who button .ico { width: 16px; height: 16px; }
+.stat dt { display: flex; align-items: center; }
+.stat dt .ico { width: 20px; height: 20px; }
+.with-ico { display: inline-flex; align-items: center; white-space: nowrap; }
+.with-ico .ico { width: 16px; height: 16px; }
+label .ico { width: 16px; height: 16px; vertical-align: -3px; }
+th .ico { width: 16px; height: 16px; vertical-align: -3px; }
+.notice strong .ico { vertical-align: -4px; }
+h2 .ico { width: 20px; height: 20px; vertical-align: -3px; }
+.checks { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .5rem; }
+
+/* Dokular (docs/design/dokular.md). Göreli yol: guide.css'in yanındaki textures/. */
+.masthead { background: var(--night) url("textures/serit.webp") repeat-x center / auto 100%; }
+/* Açık zemin çok hafif: üstte %88 zemin rengi örtü; metin kartlar içinde, --muted en koyu piksele karşı ≥ 4,5:1. */
+body { background: linear-gradient(rgba(245,245,245,.88), rgba(245,245,245,.88)), url("textures/zemin.webp") repeat 0 0 / 512px 512px, var(--canvas); }
+/* Sertifika ve giriş sayfaları: koyu giriş dokusu, form kartı beyaz ve okunur. */
+body:has(main.auth) { background: var(--night) url("textures/giris.webp") no-repeat center bottom / cover; background-attachment: fixed; }
+body:has(main.auth) .foot { color: #c9ced6; border-top-color: #2a3442; }
+.auth .panel { box-shadow: 0 8px 32px rgba(0,0,0,.35); }
+/* Boş durum: çizim + Türkçe metin (yazı HTML'dir). */
+.empty { padding: 1.5rem 1rem 2rem; }
+.empty .empty-art { display: block; height: 96px; max-width: 320px; margin: 0 auto .5rem; background: url("textures/bos-durum.webp") no-repeat center / contain; }
+.empty p { margin: 0; }
+@media print { body, body:has(main.auth) { background: #fff; } .masthead { background: var(--night); } }
+</style>
+  </head>
+<body>
+  <a class="skip" href="#icerik">İçeriğe geç</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="/admin"><svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8C9.6 4.4 6.8 5.4 4 6.1L4 10.2C4 15.1 6.6 18.3 12 21.2C17.4 18.3 20 15.1 20 10.2L20 6.1C17.2 5.4 14.4 4.4 12 2.8Z"/><path d="M8.125 9H13.125A1.5 1.5 0 0 1 13.125 12H11.25A1.5 1.5 0 0 0 11.25 15H15.875"/><path d="M8.125 9L8.125 9" stroke-width="2.25"/><path d="M15.875 15L15.875 15" stroke-width="2.25"/></g></svg><b>GUIDE</b><span>Kurum İçi Güvenli Dosya Paylaşımı</span></a>
+      
+      <div class="who">
+        <span>Sistem Yöneticisi · Yönetici</span>
+        <form method="POST" action="/admin/logout"><input type="hidden" name="_token" value="1GZuUFK4uT0VKL8iHEdsb9qBrYccvozQrU1TKaNZ" autocomplete="off"><button type="submit"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#1683a8" stroke="none" d="M3.4 2.75H13.65A2.6 2.6 0 0 1 16.25 5.35V8.9A.8 .8 0 0 1 14.65 8.9V5.35A1 1 0 0 0 13.65 4.35H3.4ZM3.4 19.65H13.65A1 1 0 0 0 14.65 18.65V15.1A.8 .8 0 0 1 16.25 15.1V18.65A2.6 2.6 0 0 1 13.65 21.25H3.4Z"/><path fill="#0c3b57" stroke="none" d="M3.4 2.75C3.58 2.75 3.75 2.78 3.92 2.85L9.67 5.21A1.3 1.3 0 0 1 10.47 6.41V18.4A1.3 1.3 0 0 1 9.61 19.62L3.87 21.17A1.4 1.4 0 0 1 2 19.85V4.15A1.4 1.4 0 0 1 3.4 2.75Z"/><path fill="#1683a8" stroke="none" d="M12.55 10.9H17.75V9.03A.65 .65 0 0 1 18.85 8.56L21.8 11.53A.66 .66 0 0 1 21.8 12.47L18.85 15.44A.65 .65 0 0 1 17.75 14.97V13.1H12.55A1.1 1.1 0 0 1 12.55 10.9Z"/></svg>Çıkış</button></form>
+      </div>
+      
+    </div>
+  </header>
+  <div class="wrap"><div class="notice err" id="baglanti" role="alert" hidden><strong><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M13.963 4.501L20.713 16.551A2.25 2.25 0 0 1 18.75 19.9H5.25A2.25 2.25 0 0 1 3.287 16.551L10.037 4.501A2.25 2.25 0 0 1 13.963 4.501ZM12.654 5.234L19.404 17.284A.75 .75 0 0 1 18.75 18.4H5.25A.75 .75 0 0 1 4.596 17.284L11.346 5.234A.75 .75 0 0 1 12.654 5.234Z" fill="#1683a8" fill-rule="evenodd" stroke="none"/><rect x="11.25" y="8.35" width="1.5" height="5.6" rx=".75" fill="#0c3b57" stroke="none"/><circle cx="12" cy="16.1" r="1" fill="#0c3b57" stroke="none"/></svg>Bağlantı koptu</strong>Sunucuya ulaşılamıyor. Bağlantı gelene kadar kayıt gönderilemez; bağlantı gelince sayfayı yenileyin.</div></div>
+  
+  <div class="wrap layout">
+    <nav class="nav" aria-label="Yönetim menüsü">
+      <h2>İzleme</h2>
+      <ul>
+        <li><a href="/admin" ><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#1683a8" stroke="none" fill-rule="evenodd" d="M6.5 3h11A3.5 3.5 0 0 1 21 6.5v11a3.5 3.5 0 0 1-3.5 3.5h-11A3.5 3.5 0 0 1 3 17.5v-11A3.5 3.5 0 0 1 6.5 3ZM6.5 4.5h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2Z"/><path fill="#0c3b57" stroke="none" d="M6 11.9h2.796l1.71-4.184a.75.75 0 0 1 1.425.117l1.321 5.779 1.422-2.372a.75.75 0 0 1 1.154-.218l.225.878H18a.75.75 0 0 1 0 1.5h-2.3a.75.75 0 0 1-.578-.273l-.119-.144-1.25 3.377a.75.75 0 0 1-1.434-.093L11 10.487l-1.006 2.447a.75.75 0 0 1-.694.466H6a.75.75 0 0 1 0-1.5Z"/></svg>Genel bakış</a></li>
+        <li><a href="/admin/transfers" ><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#0c3b57" stroke="none" d="M8 7.75a4 2 0 1 1 8 0 4 2 0 1 1-8 0Z M8 9.65Q8 9.25 8.35 9.49C10.2 10.76 13.8 10.76 15.65 9.49Q16 9.25 16 9.65V11.5a4 1.85 0 0 1-8 0Z M8 13.25Q8 12.85 8.35 13.09C10.2 14.36 13.8 14.36 15.65 13.09Q16 12.85 16 13.25V16.25a4 2 0 0 1-8 0Z"/><path fill="#1683a8" stroke="none" d="M2.6 11.25H4.25V10.25Q4.25 9.5 4.84 9.96L7.06 11.87Q7.54 12.25 7.06 12.63L4.84 14.54Q4.25 15 4.25 14.25V13.25H2.6Q2 13.25 2 12.65V11.85Q2 11.25 2.6 11.25Z M17.3 11.25H18.95V10.25Q18.95 9.5 19.54 9.96L21.76 11.87Q22.24 12.25 21.76 12.63L19.54 14.54Q18.95 15 18.95 14.25V13.25H17.3Q16.7 13.25 16.7 12.65V11.85Q16.7 11.25 17.3 11.25Z"/></svg>Aktarımlar</a></li>
+        <li><a href="/admin/audit" aria-current="page"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#1683a8" stroke="none" d="M4.75 5.35H15.45L14.15 6.65H4.75A.7.7 0 0 0 4.05 7.35V19.35A.7.7 0 0 0 4.75 20.05H16.75A.7.7 0 0 0 17.45 19.35V12.25L18.75 11.05V19.35A2 2 0 0 1 16.75 21.35H4.75A2 2 0 0 1 2.75 19.35V7.35A2 2 0 0 1 4.75 5.35Z"/><path fill="#0c3b57" fill-rule="evenodd" stroke="none" d="M7.65 4.4H9.15A1.8 1.8 0 0 1 12.75 4.4H14.25A.75.75 0 0 1 15 5.15V5.95L13.5 7.45H7.65A.75.75 0 0 1 6.9 6.7V5.15A.75.75 0 0 1 7.65 4.4ZM11.6 4.4A.65.65 0 1 0 10.3 4.4A.65.65 0 1 0 11.6 4.4Z"/><path fill="#0c3b57" stroke="none" d="M6.45 10.05H12.15Q12.1 10.75 12.35 11.35H6.45A.65.65 0 0 1 6.45 10.05ZM6.45 13.1H14.45A.65.65 0 0 1 14.45 14.4H6.45A.65.65 0 0 1 6.45 13.1ZM6.45 16.15H14.45A.65.65 0 0 1 14.45 17.45H6.45A.65.65 0 0 1 6.45 16.15Z"/><path fill="#0c3b57" stroke="none" d="M15.723 6.012L17.068 4.668A2.45 2.45 0 0 1 20.532 8.132L19.188 9.477A.625.625 0 0 1 18.304 8.593L19.649 7.249A1.2 1.2 0 0 0 17.951 5.551L16.607 6.896A.625.625 0 0 1 15.723 6.012ZM18.477 10.338L17.132 11.682A2.45 2.45 0 0 1 13.668 8.218L15.012 6.873A.625.625 0 0 1 15.896 7.757L14.551 9.101A1.2 1.2 0 0 0 16.249 10.799L17.593 9.454A.625.625 0 0 1 18.477 10.338ZM15.808 8.583L17.508 6.883A.625.625 0 0 1 18.392 7.767L16.692 9.467A.625.625 0 0 1 15.808 8.583Z"/></svg>Denetim izi</a></li>
+      </ul>
+      <h2>Yönetim</h2>
+      <ul>
+        <li><a href="/admin/users" ><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#0c3b57" stroke="none" d="M7.95 7.179A2.5 2.5 0 1 0 7.95 11.021L7.265 10.199A1.43 1.43 0 1 1 7.265 8.001ZM2 15.75C2 13.51 3.99 11.7 6.45 11.7C7.35 11.7 8.16 11.91 8.88 12.36C8.47 12.51 8.08 12.7 7.72 12.92C7.31 12.8 6.88 12.75 6.45 12.75C4.59 12.75 3.1 14.09 3.1 15.75Z"/><path d="M16.05 7.179A2.5 2.5 0 1 1 16.05 11.021L16.735 10.199A1.43 1.43 0 1 0 16.735 8.001ZM22 15.75C22 13.51 20.01 11.7 17.55 11.7C16.65 11.7 15.84 11.91 15.12 12.36C15.53 12.51 15.92 12.7 16.28 12.92C16.69 12.8 17.12 12.75 17.55 12.75C19.41 12.75 20.9 14.09 20.9 15.75Z" fill="#0c3b57" stroke="none"/><path fill="#1683a8" fill-rule="evenodd" stroke="none" d="M15.55 9.25A3.55 3.55 0 1 1 8.45 9.25A3.55 3.55 0 1 1 15.55 9.25ZM14.4 9.25A2.4 2.4 0 1 1 9.6 9.25A2.4 2.4 0 1 1 14.4 9.25ZM5.65 18.25C5.65 15 8.18 13.05 12 13.05C15.82 13.05 18.35 15 18.35 18.25H17.15C17.15 15.71 15.13 14.25 12 14.25C8.87 14.25 6.85 15.71 6.85 18.25Z"/></svg>Kullanıcılar</a></li>
+        <li><a href="/admin/devices" ><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.1 5.8H18.9A1.1 1.1 0 0 1 20 6.9V15.75A.2.2 0 0 1 19.8 15.95H4.2A.2.2 0 0 1 4 15.75V6.9A1.1 1.1 0 0 1 5.1 5.8ZM5.5 7.3H18.5V14.45H5.5Z" fill="#0c3b57" fill-rule="evenodd" stroke="none"/><path d="M2.2 16.15H21.8A.2.2 0 0 1 22 16.35V16.4A1.85 1.85 0 0 1 20.15 18.25H3.85A1.85 1.85 0 0 1 2 16.4V16.35A.2.2 0 0 1 2.2 16.15Z" fill="#1683a8" stroke="none"/></svg>Cihazlar</a></li>
+        <li><a href="/admin/settings" ><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#0c3b57" stroke="none" fill-rule="evenodd" d="M9.65 6.047 Q9.58 5.82 9.54 5.54 L9.97 3.46 Q10.06 3 10.53 3 H13.47 Q13.94 3 14.03 3.46 L14.46 5.54 Q14.42 5.82 14.35 6.047 A6.4 6.4 0 0 1 15.98 6.988 Q16.142 6.814 16.365 6.64 L18.381 5.972 Q18.824 5.82 19.059 6.227 L20.529 8.773 Q20.764 9.18 20.411 9.488 L18.824 10.9 Q18.562 11.006 18.33 11.059 A6.4 6.4 0 0 1 18.33 12.941 Q18.562 12.994 18.824 13.1 L20.411 14.512 Q20.764 14.82 20.529 15.227 L19.059 17.773 Q18.824 18.18 18.381 18.028 L16.365 17.36 Q16.142 17.186 15.98 17.012 A6.4 6.4 0 0 1 14.35 17.953 Q14.42 18.18 14.46 18.46 L14.03 20.54 Q13.94 21 13.47 21 H10.53 Q10.06 21 9.97 20.54 L9.54 18.46 Q9.58 18.18 9.65 17.953 A6.4 6.4 0 0 1 8.02 17.012 Q7.858 17.186 7.635 17.36 L5.619 18.028 Q5.176 18.18 4.941 17.773 L3.471 15.227 Q3.236 14.82 3.589 14.512 L5.176 13.1 Q5.438 12.994 5.67 12.941 A6.4 6.4 0 0 1 5.67 11.059 Q5.438 11.006 5.176 10.9 L3.589 9.488 Q3.236 9.18 3.471 8.773 L4.941 6.227 Q5.176 5.82 5.619 5.972 L7.635 6.64 Q7.858 6.814 8.02 6.988 A6.4 6.4 0 0 1 9.65 6.047 Z M15.45 12 A3.45 3.45 0 1 0 8.55 12 A3.45 3.45 0 1 0 15.45 12 Z"/></svg>Güvenlik ve ayarlar</a></li>
+        <li><a href="/admin/service-keys" ><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#0c3b57" stroke="none" fill-rule="evenodd" d="M12.109 13.05H19.4a1.35 1.35 0 0 1 0 2.7h-.3v2.45a.5.5 0 0 1-.5.5h-.7a.5.5 0 0 1-.5-.5v-2.45h-1.15v2.45a.5.5 0 0 1-.5.5h-.7a.5.5 0 0 1-.5-.5v-2.45h-2.56a4.75 4.75 0 1 1 .119-2.7ZM10.5 14.2a3 3 0 1 0-6 0 3 3 0 1 0 6 0Z"/><path fill="#1683a8" stroke="none" fill-rule="evenodd" d="M10 3.399l.11-.651Q10.15 2.5 10.4 2.5h.7q.25 0 .29.248l.11.651a2.9 2.9 0 0 1 .7.29l.538-.382q.204-.147.381.03l.495.495q.177.177.03.381l-.383.537a2.9 2.9 0 0 1 .29.7l.651.11q.248.04.248.29v.7q0 .25-.248.29l-.651.11a2.9 2.9 0 0 1-.29.7l.382.538q.147.204-.03.381l-.495.495q-.177.177-.381.03L12.2 8.711a2.9 2.9 0 0 1-.7.29l-.11.651q-.04.248-.29.248h-.7q-.25 0-.29-.248L10 9.001a2.9 2.9 0 0 1-.7-.29l-.538.382q-.204.147-.381-.03l-.495-.495q-.177-.177-.03-.381l.383-.537a2.9 2.9 0 0 1-.29-.7l-.651-.11Q7.05 6.8 7.05 6.55v-.7q0-.25.248-.29l.651-.11a2.9 2.9 0 0 1 .29-.7l-.382-.538q-.147-.204.03-.381l.495-.495q.177-.177.381-.03l.537.383a2.9 2.9 0 0 1 .7-.29ZM12.3 6.2a1.55 1.55 0 1 0-3.1 0 1.55 1.55 0 1 0 3.1 0Z"/></svg>Servis anahtarları</a></li>
+      </ul>
+    </nav>
+    <main id="icerik" tabindex="-1">
+      <p class="notice info" id="yukleniyor" role="status" hidden><strong><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3.843 8.196 A9 9 0 0 1 19.092 6.459 L17.516 7.69 A7 7 0 0 0 5.656 9.042 A1 1 0 0 1 3.843 8.196 Z" fill="#1683a8" stroke="none"/><path d="M20.157 15.804A9 9 0 0 1 4.908 17.541L6.484 16.31A7 7 0 0 0 18.344 14.958A1 1 0 0 1 20.157 15.804Z" fill="#1683a8" stroke="none"/><path d="M15.875 8.02 L20.62 5.32 Q21.45 4.85 21.38 5.8 L20.98 11 Q20.91 11.92 20.1 11.48 L15.86 9.13 Q14.88 8.58 15.875 8.02 Z" fill="#0c3b57" stroke="none"/><path d="M8.125 15.98L3.38 18.68Q2.55 19.15 2.62 18.2L3.02 13Q3.09 12.08 3.9 12.52L8.14 14.87Q9.12 15.42 8.125 15.98Z" fill="#0c3b57" stroke="none"/></svg>Yükleniyor</strong>İşlem sürüyor, lütfen bekleyin.</p>
+      
+      
+      
+<div class="page-head"><div><h1>Denetim izi</h1><p class="lead">Salt okunur · maskeli · dosya adı ve içerik yok</p></div></div>
+
+<section class="panel" aria-labelledby="zincir"><h2 id="zincir">Zincir durumu</h2>
+
+<p><span class="tag ok"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#1683a8" stroke="none" d="M9.35 7.37L13.185 3.435A4.9 4.9 0 0 1 20.115 10.365L17.453 13.027A4.9 4.9 0 0 0 13.7 15.24A4.9 4.9 0 0 1 9.385 14.165L9.15 13.93Q8.59 13.37 9.15 12.81L9.82 12.14Q10.38 11.58 10.941 12.141A2.7 2.7 0 0 0 14.759 12.209L18.559 8.809A2.7 2.7 0 0 0 14.741 4.991L12.05 7.682Q10.71 7.3 9.35 7.37Z"/><path fill="#0c3b57" stroke="none" d="M3.435 12.785L6.785 9.435A4.9 4.9 0 0 1 13.715 9.435L13.963 9.683Q14.522 10.242 13.963 10.801L13.527 11.237Q12.968 11.796 12.409 11.237L12.159 10.991A2.7 2.7 0 0 0 8.341 10.991L4.991 14.341A2.7 2.7 0 0 0 8.809 18.159L10.94 16.028Q11.16 15.808 11.46 15.875Q12.326 16.069 13.2 16.305A4.9 4.9 0 0 0 13.013 17.067L10.365 19.715A4.9 4.9 0 0 1 3.435 12.785Z"/><path fill="#0c3b57" stroke="none" fill-rule="evenodd" d="M22 17.85A4.15 4.15 0 1 1 13.7 17.85A4.15 4.15 0 1 1 22 17.85Z M15.49 17.987L15.966 17.511Q16.143 17.334 16.32 17.511L17.278 18.469L19.603 16.144Q19.78 15.967 19.957 16.144L20.433 16.62Q20.61 16.797 20.433 16.974L17.455 19.952Q17.278 20.129 17.101 19.952L15.49 18.341Q15.313 18.164 15.49 17.987Z"/></svg>Tutarlı</span> 11 olay · son kontrol noktası #1 · doğrulama 17.12.2026 00:56:11</p>
+
+
+<form method="GET" action="/admin/audit"><input type="hidden" name="verify" value="1"><button type="submit" class="secondary"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#1683a8" stroke="none" d="M9.35 7.37L13.185 3.435A4.9 4.9 0 0 1 20.115 10.365L17.453 13.027A4.9 4.9 0 0 0 13.7 15.24A4.9 4.9 0 0 1 9.385 14.165L9.15 13.93Q8.59 13.37 9.15 12.81L9.82 12.14Q10.38 11.58 10.941 12.141A2.7 2.7 0 0 0 14.759 12.209L18.559 8.809A2.7 2.7 0 0 0 14.741 4.991L12.05 7.682Q10.71 7.3 9.35 7.37Z"/><path fill="#0c3b57" stroke="none" d="M3.435 12.785L6.785 9.435A4.9 4.9 0 0 1 13.715 9.435L13.963 9.683Q14.522 10.242 13.963 10.801L13.527 11.237Q12.968 11.796 12.409 11.237L12.159 10.991A2.7 2.7 0 0 0 8.341 10.991L4.991 14.341A2.7 2.7 0 0 0 8.809 18.159L10.94 16.028Q11.16 15.808 11.46 15.875Q12.326 16.069 13.2 16.305A4.9 4.9 0 0 0 13.013 17.067L10.365 19.715A4.9 4.9 0 0 1 3.435 12.785Z"/><path fill="#0c3b57" stroke="none" fill-rule="evenodd" d="M22 17.85A4.15 4.15 0 1 1 13.7 17.85A4.15 4.15 0 1 1 22 17.85Z M15.49 17.987L15.966 17.511Q16.143 17.334 16.32 17.511L17.278 18.469L19.603 16.144Q19.78 15.967 19.957 16.144L20.433 16.62Q20.61 16.797 20.433 16.974L17.455 19.952Q17.278 20.129 17.101 19.952L15.49 18.341Q15.313 18.164 15.49 17.987Z"/></svg>Zinciri şimdi doğrula</button></form>
+</section>
+<form class="form inline" method="GET" action="/admin/audit" aria-label="Denetim filtresi">
+<div><label for="from">Başlangıç</label><input id="from" name="from" type="date" value=""></div>
+<div><label for="to">Bitiş</label><input id="to" name="to" type="date" value=""></div>
+<div><label for="type">Olay</label><select id="type" name="type"><option value="">Tümü</option><option value="admin.bootstrap" >admin.bootstrap</option><option value="admin.enrollment.create" >admin.enrollment.create</option><option value="admin.service_key.create" >admin.service_key.create</option><option value="admin.user.create" >admin.user.create</option><option value="admin.user.update" >admin.user.update</option><option value="auth.login" >auth.login</option><option value="node.reconcile" >node.reconcile</option></select></div>
+<div><label for="result">Sonuç</label><select id="result" name="result"><option value="">Tümü</option><option value="ok" >Başarılı</option><option value="denied" selected>Reddedildi</option></select></div>
+<div><label for="transfer">İşlem referansı</label><input id="transfer" name="transfer" class="mono" value="yok" autocomplete="off" spellcheck="false"></div>
+<div class="actions"><button type="submit"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#1683a8" fill-rule="evenodd" stroke="none" d="M3 3.25H21A.75.75 0 0 1 21.564 4.494L14.75 12.282V18.2A.75.75 0 0 1 14.308 18.884L10.308 20.684A.75.75 0 0 1 9.25 20V12.282L2.436 4.494A.75.75 0 0 1 3 3.25Z M4.653 4.75H19.347L13.436 11.506A.75.75 0 0 0 13.25 12V17.715L10.75 18.84V12A.75.75 0 0 0 10.564 11.506Z"/></svg>Filtrele</button><a class="btn secondary" href="/admin/audit"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#1683a8" fill-rule="evenodd" stroke="none" d="M7.25 3h9.5A4.25 4.25 0 0 1 21 7.25v9.5A4.25 4.25 0 0 1 16.75 21h-9.5A4.25 4.25 0 0 1 3 16.75v-9.5A4.25 4.25 0 0 1 7.25 3Z M7.25 4.8h9.5a2.45 2.45 0 0 1 2.45 2.45v9.5a2.45 2.45 0 0 1-2.45 2.45h-9.5a2.45 2.45 0 0 1-2.45-2.45v-9.5A2.45 2.45 0 0 1 7.25 4.8Z"/><path fill="#0c3b57" stroke="none" d="M12 10.586l2.843-2.843a1 1 0 0 1 1.414 1.414L13.414 12l2.843 2.843a1 1 0 0 1-1.414 1.414L12 13.414l-2.843 2.843a1 1 0 0 1-1.414-1.414L10.586 12 7.743 9.157a1 1 0 0 1 1.414-1.414Z"/></svg>Temizle</a></div>
+</form>
+<p></p>
+<div class="empty"><span class="empty-art" aria-hidden="true"></span><p>Bu filtreyle eşleşen kayıt yok.</p></div>
+
+<div class="pager"><span></span>
+</div>
+
+
+    </main>
+  </div>
+  
+  <footer class="wrap foot">GUIDE · Düğüm edge-01 · Tüm saatler yerel saatle gösterilir, kayıtlar UTC tutulur.</footer>
+</body>
+</html>

@@ -1,0 +1,754 @@
+//! Edge HTTP API client (SDK). All paths are in [`paths`]; every assumption
+//! beyond `guide-contracts` is listed in `docs/desktop/client.md`.
+//!
+//! Access JWT is kept only in memory and only ever sent in the `Authorization`
+//! header; it never appears in URLs or logs. Concurrent refreshes are
+//! single-flighted through one async mutex.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use guide_contracts::*;
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::backoff;
+use crate::error::{ClientError, Result};
+
+/// Header carrying the download lease id on chunk GET (edge `LEASE_HEADER`).
+pub const H_LEASE_ID: &str = guide_contracts::LEASE_ID_HEADER;
+pub const H_IDEMPOTENCY: &str = "idempotency-key";
+
+pub mod paths {
+    use uuid::Uuid;
+    pub const HEALTH_LIVE: &str = "/health/live";
+    pub const HEALTH_READY: &str = "/health/ready";
+    pub const CHALLENGE: &str = "/devices/challenge";
+    pub const ENROLL: &str = "/devices/enroll";
+    pub const LOGIN: &str = "/auth/login";
+    pub const REFRESH: &str = "/auth/refresh";
+    pub const LOGOUT: &str = "/auth/logout";
+    pub const ME: &str = "/me";
+    pub const DIRECTORY: &str = "/directory";
+    pub const TRANSFERS: &str = "/transfers";
+    pub const WS: &str = "/ws";
+    pub const CERT_RENEW: &str = "/devices/me/certificate";
+    pub const CERT_RECOVER: &str = "/devices/certificate/recover";
+    pub fn enrollment(id: &str) -> String {
+        format!("/devices/enrollment/{id}")
+    }
+    pub fn device_keys(id: Uuid, v: u32) -> String {
+        format!("/devices/{id}/keys/{v}")
+    }
+    pub fn transfer(id: Uuid) -> String {
+        format!("/transfers/{id}")
+    }
+    pub fn transfer_sub(id: Uuid, sub: &str) -> String {
+        format!("/transfers/{id}/{sub}")
+    }
+    pub fn chunk(id: Uuid, n: u64) -> String {
+        format!("/transfers/{id}/chunks/{n}")
+    }
+}
+
+/// Lists may be a bare array or `{items, nextCursor}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListOf<T> {
+    Bare(Vec<T>),
+    Wrapped { items: Vec<T> },
+}
+impl<T> ListOf<T> {
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::Bare(v) | Self::Wrapped { items: v } => v,
+        }
+    }
+}
+
+/// `GET /devices/{id}/keys/{version}` — lenient view, only what verification needs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceKeysView {
+    pub sign_public_key: String,
+    pub wrap_public_key: String,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone)]
+enum Body {
+    None,
+    Json(Vec<u8>),
+    Raw(Arc<Vec<u8>>),
+}
+
+/// Called with the rotated refresh token so the caller can persist it in the KeyStore.
+pub type RefreshSink = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+/// Reads the currently persisted refresh token (another process may have rotated it).
+pub type RefreshSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+// Receipt responses use `guide_contracts::ReceiptView` (same wire shape as before).
+
+pub struct ApiClient {
+    http: reqwest::Client,
+    base: String,
+    tokens: Mutex<Option<TokenPair>>,
+    refresh_sink: Option<RefreshSink>,
+    refresh_source: Option<RefreshSource>,
+    max_attempts: u32,
+}
+
+impl std::fmt::Debug for ApiClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiClient")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApiClient {
+    pub fn new(edge_url: &str, tls: Arc<rustls::ClientConfig>) -> Result<Self> {
+        let url =
+            reqwest::Url::parse(edge_url).map_err(|e| ClientError::Profile(format!("edge adresi geçersiz: {e}")))?;
+        if url.scheme() != "https" {
+            return Err(ClientError::Profile("edge adresi https olmalı".into()));
+        }
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured((*tls).clone())
+            .https_only(true)
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        Ok(Self {
+            http,
+            base: format!("{}{}", edge_url.trim_end_matches('/'), API_BASE),
+            tokens: Mutex::new(None),
+            refresh_sink: None,
+            refresh_source: None,
+            max_attempts: 6,
+        })
+    }
+
+    pub fn with_refresh_sink(mut self, s: RefreshSink) -> Self {
+        self.refresh_sink = Some(s);
+        self
+    }
+
+    pub fn with_refresh_source(mut self, s: RefreshSource) -> Self {
+        self.refresh_source = Some(s);
+        self
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Seed a refresh token (from the KeyStore); access token is obtained lazily.
+    pub async fn set_refresh_token(&self, refresh: String) {
+        *self.tokens.lock().await = Some(TokenPair {
+            access_token: String::new(),
+            refresh_token: refresh,
+            access_expires_at: String::new(),
+            refresh_expires_at: String::new(),
+        });
+    }
+
+    pub async fn has_session(&self) -> bool {
+        self.tokens.lock().await.is_some()
+    }
+
+    /// Current access token, refreshed when missing or within 30 s of expiry.
+    pub async fn access_token(&self) -> Result<String> {
+        let (cur, exp) = {
+            let g = self.tokens.lock().await;
+            let t = g.as_ref().ok_or(ClientError::NotLoggedIn)?;
+            (
+                t.access_token.clone(),
+                crate::fsutil::parse_rfc3339(&t.access_expires_at),
+            )
+        };
+        let fresh = exp.is_none_or(|e| time::OffsetDateTime::now_utc() + time::Duration::seconds(30) < e);
+        if !cur.is_empty() && fresh {
+            return Ok(cur);
+        }
+        self.refresh_after(&cur).await
+    }
+
+    /// Force a refresh unless another task already replaced `stale` (e.g. after a WS 401).
+    pub async fn refresh_now(&self, stale: &str) -> Result<String> {
+        self.refresh_after(stale).await
+    }
+
+    /// Single-flight refresh: if another task already replaced `stale`, reuse its result.
+    async fn refresh_after(&self, stale: &str) -> Result<String> {
+        let mut g = self.tokens.lock().await;
+        let t = g.as_ref().ok_or(ClientError::NotLoggedIn)?;
+        if t.access_token != stale && !t.access_token.is_empty() {
+            return Ok(t.access_token.clone());
+        }
+        // Another process (e.g. a CLI command next to `watch`) may have rotated the token.
+        let mut rt = t.refresh_token.clone();
+        if let Some(src) = &self.refresh_source
+            && let Some(stored) = src()
+        {
+            rt = stored;
+        }
+        let body = serde_json::to_vec(&RefreshRequest { refresh_token: rt }).expect("json");
+        let r = self
+            .raw(
+                Method::POST,
+                paths::REFRESH,
+                &Body::Json(body),
+                None,
+                Some(&new_idempotency_key()),
+                None,
+            )
+            .await;
+        match r {
+            Ok((_, b)) => {
+                let pair: TokenPair = decode(&b)?;
+                let access = pair.access_token.clone();
+                if let Some(s) = &self.refresh_sink {
+                    s(Some(&pair.refresh_token));
+                }
+                *g = Some(pair);
+                Ok(access)
+            }
+            Err(e) => {
+                if matches!(e.status(), Some(400 | 401 | 403)) {
+                    *g = None;
+                    if let Some(s) = &self.refresh_sink {
+                        s(None);
+                    }
+                    return Err(ClientError::NotLoggedIn);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Body,
+        bearer: Option<&str>,
+        idem: Option<&str>,
+        extra: Option<(&str, String)>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let mut rb = self
+            .http
+            .request(method, format!("{}{}", self.base, path))
+            .header("accept", "application/json");
+        if let Some(t) = bearer {
+            rb = rb.bearer_auth(t);
+        }
+        if let Some(k) = idem {
+            rb = rb.header(H_IDEMPOTENCY, k);
+        }
+        if let Some((h, v)) = extra {
+            rb = rb.header(h, v);
+        }
+        rb = match body {
+            Body::None => rb,
+            Body::Json(b) => rb.header("content-type", "application/json").body(b.clone()),
+            Body::Raw(b) => rb
+                .header("content-type", "application/octet-stream")
+                .body(b.as_ref().clone()),
+        };
+        let resp = rb.send().await?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await?.to_vec();
+        if (200..300).contains(&status) {
+            Ok((status, bytes))
+        } else {
+            Err(ClientError::from_api(status, &bytes))
+        }
+    }
+
+    /// Authenticated (or not) request with 401→refresh once, and backoff on transient errors.
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Body,
+        auth: bool,
+        idem: Option<String>,
+        extra: Option<(&str, String)>,
+    ) -> Result<Vec<u8>> {
+        let mut attempt = 0u32;
+        let mut refreshed = false;
+        loop {
+            let token = if auth { Some(self.access_token().await?) } else { None };
+            match self
+                .raw(
+                    method.clone(),
+                    path,
+                    &body,
+                    token.as_deref(),
+                    idem.as_deref(),
+                    extra.clone(),
+                )
+                .await
+            {
+                Ok((_, b)) => return Ok(b),
+                Err(e) if auth && e.status() == Some(401) && !refreshed => {
+                    refreshed = true;
+                    self.refresh_after(token.as_deref().unwrap_or("")).await?;
+                }
+                Err(e) if e.is_retryable() && attempt + 1 < self.max_attempts => {
+                    tokio::time::sleep(backoff::delay(attempt)).await;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        decode(&self.call(Method::GET, path, Body::None, true, None, None).await?)
+    }
+
+    async fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B, auth: bool) -> Result<T> {
+        let b = serde_json::to_vec(body).expect("json");
+        decode_or_null(
+            &self
+                .call(
+                    Method::POST,
+                    path,
+                    Body::Json(b),
+                    auth,
+                    Some(new_idempotency_key()),
+                    None,
+                )
+                .await?,
+        )
+    }
+
+    // ------------------------------------------------------------ endpoints
+
+    pub async fn health_live(&self) -> Result<serde_json::Value> {
+        decode_or_null(
+            &self
+                .call(Method::GET, paths::HEALTH_LIVE, Body::None, false, None, None)
+                .await?,
+        )
+    }
+    pub async fn health_ready(&self) -> Result<serde_json::Value> {
+        decode_or_null(
+            &self
+                .call(Method::GET, paths::HEALTH_READY, Body::None, false, None, None)
+                .await?,
+        )
+    }
+    pub async fn challenge(&self) -> Result<ChallengeView> {
+        self.post(paths::CHALLENGE, &serde_json::json!({}), false).await
+    }
+    pub async fn enroll(&self, req: &EnrollRequest) -> Result<serde_json::Value> {
+        self.post(paths::ENROLL, req, false).await
+    }
+    /// ADR 0005 poll: no client certificate, poll secret only in a header (never in the URL).
+    pub async fn enrollment_status(&self, enrollment_id: &str, poll_secret: &str) -> Result<EnrollmentStatus> {
+        decode(
+            &self
+                .call(
+                    Method::GET,
+                    &paths::enrollment(enrollment_id),
+                    Body::None,
+                    false,
+                    None,
+                    Some((POLL_SECRET_HEADER, poll_secret.to_owned())),
+                )
+                .await?,
+        )
+    }
+    /// `POST /devices/me/certificate` over the current mTLS session.
+    pub async fn renew_certificate(&self, csr_pem: &str) -> Result<EnrollmentStatus> {
+        self.post(
+            paths::CERT_RENEW,
+            &CertificateRenewRequest { csr: csr_pem.into() },
+            true,
+        )
+        .await
+    }
+    /// `POST /devices/certificate/recover` (ADR 0008), sent without a client certificate.
+    pub async fn recover_certificate(
+        &self,
+        request: &guide_contracts::CertificateRecoverRequest,
+    ) -> Result<EnrollmentStatus> {
+        self.post(paths::CERT_RECOVER, request, false).await
+    }
+    pub async fn login(&self, username: &str, password: &str) -> Result<TokenPair> {
+        let pair: TokenPair = self
+            .post(
+                paths::LOGIN,
+                &LoginRequest {
+                    username: username.into(),
+                    password: password.into(),
+                },
+                false,
+            )
+            .await?;
+        if let Some(s) = &self.refresh_sink {
+            s(Some(&pair.refresh_token));
+        }
+        *self.tokens.lock().await = Some(pair.clone());
+        Ok(pair)
+    }
+    pub async fn logout(&self) -> Result<()> {
+        let rt = self.tokens.lock().await.as_ref().map(|t| t.refresh_token.clone());
+        let res = match rt {
+            Some(_) => self
+                .call(Method::POST, paths::LOGOUT, Body::None, true, None, None)
+                .await
+                .map(|_| ()),
+            None => Ok(()),
+        };
+        *self.tokens.lock().await = None;
+        if let Some(s) = &self.refresh_sink {
+            s(None);
+        }
+        res
+    }
+    pub async fn me(&self) -> Result<MeView> {
+        self.get(paths::ME).await
+    }
+    pub async fn directory(&self, query: Option<&str>) -> Result<Vec<DirectoryEntry>> {
+        let mut p = paths::DIRECTORY.to_string();
+        if let Some(q) = query {
+            p = format!("{p}?q={}", urlencode(q));
+        }
+        Ok(self.get::<ListOf<DirectoryEntry>>(&p).await?.into_vec())
+    }
+    pub async fn device_keys(&self, device: Uuid, version: u32) -> Result<DeviceKeysView> {
+        self.get(&paths::device_keys(device, version)).await
+    }
+    pub async fn create_transfer(&self, req: &CreateTransferRequest, idempotency_key: &str) -> Result<TransferView> {
+        let b = serde_json::to_vec(req).expect("json");
+        decode(
+            &self
+                .call(
+                    Method::POST,
+                    paths::TRANSFERS,
+                    Body::Json(b),
+                    true,
+                    Some(idempotency_key.into()),
+                    None,
+                )
+                .await?,
+        )
+    }
+    pub async fn list_transfers(&self, dir: Option<Direction>) -> Result<Vec<TransferView>> {
+        let p = match dir {
+            Some(Direction::Incoming) => format!("{}?direction=incoming", paths::TRANSFERS),
+            Some(Direction::Outgoing) => format!("{}?direction=outgoing", paths::TRANSFERS),
+            None => paths::TRANSFERS.into(),
+        };
+        Ok(self.get::<ListOf<TransferView>>(&p).await?.into_vec())
+    }
+    /// F-15 keyset page (`?cursor=&limit=`); follow `next_cursor` until `None`.
+    pub async fn list_transfers_page(
+        &self,
+        dir: Option<Direction>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<guide_contracts::Page<TransferView>> {
+        let mut p = format!("{}?limit={limit}", paths::TRANSFERS);
+        match dir {
+            Some(Direction::Incoming) => p.push_str("&direction=incoming"),
+            Some(Direction::Outgoing) => p.push_str("&direction=outgoing"),
+            None => {}
+        }
+        if let Some(c) = cursor {
+            p.push_str("&cursor=");
+            p.extend(c.bytes().map(|b| match b {
+                b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            }));
+        }
+        self.get(&p).await
+    }
+    pub async fn get_transfer(&self, id: Uuid) -> Result<TransferView> {
+        self.get(&paths::transfer(id)).await
+    }
+    pub async fn put_envelope(&self, id: Uuid, env: &Envelope) -> Result<serde_json::Value> {
+        let b = serde_json::to_vec(env).expect("json");
+        decode_or_null(
+            &self
+                .call(
+                    Method::PUT,
+                    &paths::transfer_sub(id, "envelope"),
+                    Body::Json(b),
+                    true,
+                    None,
+                    None,
+                )
+                .await?,
+        )
+    }
+    pub async fn get_envelope(&self, id: Uuid) -> Result<Envelope> {
+        self.get(&paths::transfer_sub(id, "envelope")).await
+    }
+    pub async fn route(&self, id: Uuid, req: &RouteRequest) -> Result<serde_json::Value> {
+        self.post(&paths::transfer_sub(id, "route"), req, true).await
+    }
+    pub async fn lease(&self, id: Uuid, req: &LeaseRequest) -> Result<LeaseView> {
+        self.post(&paths::transfer_sub(id, "lease"), req, true).await
+    }
+    pub async fn put_chunk(&self, id: Uuid, n: u64, sealed: Arc<Vec<u8>>) -> Result<()> {
+        self.call(Method::PUT, &paths::chunk(id, n), Body::Raw(sealed), true, None, None)
+            .await
+            .map(|_| ())
+    }
+    pub async fn get_chunk(&self, id: Uuid, n: u64, lease_id: Uuid) -> Result<Vec<u8>> {
+        self.call(
+            Method::GET,
+            &paths::chunk(id, n),
+            Body::None,
+            true,
+            None,
+            Some((H_LEASE_ID, lease_id.to_string())),
+        )
+        .await
+    }
+    pub async fn commit(&self, id: Uuid, expected_version: u64) -> Result<serde_json::Value> {
+        self.post(
+            &paths::transfer_sub(id, "commit"),
+            &VersionRequest { expected_version },
+            true,
+        )
+        .await
+    }
+    pub async fn post_receipt(&self, id: Uuid, r: &Receipt) -> Result<ReceiptView> {
+        self.post(&paths::transfer_sub(id, "receipt"), r, true).await
+    }
+    pub async fn get_receipt(&self, id: Uuid) -> Result<ReceiptView> {
+        self.get(&paths::transfer_sub(id, "receipt")).await
+    }
+    pub async fn cancel(&self, id: Uuid, expected_version: u64) -> Result<serde_json::Value> {
+        self.post(
+            &paths::transfer_sub(id, "cancel"),
+            &VersionRequest { expected_version },
+            true,
+        )
+        .await
+    }
+    pub async fn reject(&self, id: Uuid, expected_version: u64) -> Result<serde_json::Value> {
+        self.reject_with(id, expected_version, None).await
+    }
+    /// `POST /transfers/{id}/reject` with `{expectedVersion, reason?}`. `reason` is omitted
+    /// when `None`, so the body stays a valid `VersionRequest` for older edges.
+    pub async fn reject_with(
+        &self,
+        id: Uuid,
+        expected_version: u64,
+        reason: Option<RejectReason>,
+    ) -> Result<serde_json::Value> {
+        self.post(
+            &paths::transfer_sub(id, "reject"),
+            &reject_body(expected_version, reason),
+            true,
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------ messaging (ADR 0003)
+
+    pub async fn conversations(&self) -> Result<Vec<ConversationView>> {
+        Ok(self
+            .get::<ListOf<ConversationView>>(message_api::CONVERSATIONS)
+            .await?
+            .into_vec())
+    }
+    pub async fn create_conversation(&self, req: &CreateConversationRequest) -> Result<ConversationView> {
+        self.post(message_api::CONVERSATIONS, req, true).await
+    }
+    pub async fn conversation(&self, id: Uuid) -> Result<ConversationView> {
+        self.get(&msg_path(message_api::CONVERSATION, id)).await
+    }
+    pub async fn update_members(&self, id: Uuid, req: &UpdateMembersRequest) -> Result<ConversationView> {
+        let b = serde_json::to_vec(req).expect("json");
+        decode(
+            &self
+                .call(
+                    Method::PATCH,
+                    &msg_path(message_api::MEMBERS, id),
+                    Body::Json(b),
+                    true,
+                    Some(new_idempotency_key()),
+                    None,
+                )
+                .await?,
+        )
+    }
+    pub async fn leave_conversation(&self, id: Uuid) -> Result<()> {
+        self.call(
+            Method::POST,
+            &msg_path(message_api::LEAVE, id),
+            Body::None,
+            true,
+            Some(new_idempotency_key()),
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+    pub async fn conversation_devices(&self, id: Uuid) -> Result<ConversationDevices> {
+        self.get(&msg_path(message_api::DEVICES, id)).await
+    }
+    pub async fn post_message(&self, conv: Uuid, m: &SealedMessage) -> Result<MessageView> {
+        self.post(&msg_path(message_api::MESSAGES, conv), m, true).await
+    }
+    pub async fn messages(&self, conv: Uuid, after: Option<&str>, limit: u32) -> Result<MessagePage> {
+        let mut p = format!("{}?limit={limit}", msg_path(message_api::MESSAGES, conv));
+        if let Some(a) = after {
+            p.push_str(&format!("&after={}", urlencode(a)));
+        }
+        self.get(&p).await
+    }
+    pub async fn pending_messages(&self) -> Result<Vec<MessageView>> {
+        Ok(self.get::<ListOf<MessageView>>(message_api::PENDING).await?.into_vec())
+    }
+    pub async fn read_messages(&self, conv: Uuid, up_to: Uuid) -> Result<()> {
+        let b = serde_json::to_vec(&ReadMessagesRequest {
+            conversation_id: conv,
+            up_to_message_id: up_to,
+        })
+        .expect("json");
+        self.call(
+            Method::POST,
+            message_api::READ,
+            Body::Json(b),
+            true,
+            Some(new_idempotency_key()),
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+    pub async fn receipts(&self, conv: Uuid) -> Result<ConversationReceipts> {
+        self.get(&msg_path(message_api::RECEIPTS, conv)).await
+    }
+    pub async fn update_preferences(&self, read_receipts: bool) -> Result<ReadReceiptsSetting> {
+        let b = serde_json::to_vec(&PreferencesPatch { read_receipts }).expect("json");
+        decode(
+            &self
+                .call(
+                    Method::PATCH,
+                    message_api::PREFERENCES,
+                    Body::Json(b),
+                    true,
+                    Some(new_idempotency_key()),
+                    None,
+                )
+                .await?,
+        )
+    }
+    pub async fn ack_messages(&self, ids: &[Uuid]) -> Result<()> {
+        let b = serde_json::to_vec(&AckMessagesRequest {
+            message_ids: ids.to_vec(),
+        })
+        .expect("json");
+        self.call(
+            Method::POST,
+            message_api::ACK,
+            Body::Json(b),
+            true,
+            Some(new_idempotency_key()),
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+pub fn reject_body(expected_version: u64, reason: Option<RejectReason>) -> RejectRequest {
+    RejectRequest {
+        expected_version,
+        reason,
+    }
+}
+
+/// Fill `{id}` in a `message_api` path template.
+pub fn msg_path(template: &str, id: Uuid) -> String {
+    template.replace("{id}", &id.to_string())
+}
+
+pub fn new_idempotency_key() -> String {
+    Uuid::new_v4().to_string()
+}
+
+fn decode<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
+    serde_json::from_slice(b).map_err(|e| ClientError::Decode(e.to_string()))
+}
+
+fn decode_or_null<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
+    if b.is_empty() { decode(b"null") } else { decode(b) }
+}
+
+fn urlencode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn client_builds_with_preconfigured_tls() {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(vec!["guide.test".into()]).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = p.self_signed(&ca_key).unwrap();
+        let cfg = crate::tls::client_config(ca.pem().as_bytes(), None).unwrap();
+        let c = ApiClient::new("https://guide.test:8443", cfg.clone()).unwrap();
+        assert_eq!(c.base(), "https://guide.test:8443/api/v1");
+        assert!(ApiClient::new("http://guide.test:8443", cfg).is_err());
+    }
+
+    #[test]
+    fn list_shapes_and_errors() {
+        let a: ListOf<u32> = serde_json::from_str("[1,2]").unwrap();
+        assert_eq!(a.into_vec(), [1, 2]);
+        let b: ListOf<u32> = serde_json::from_str(r#"{"items":[3],"nextCursor":null}"#).unwrap();
+        assert_eq!(b.into_vec(), [3]);
+        let e = ClientError::from_api(
+            409,
+            br#"{"code":"VERSION_CONFLICT","requestId":"r1","retryable":false}"#,
+        );
+        assert_eq!(e.code(), "VERSION_CONFLICT");
+        assert!(!e.is_retryable());
+        assert!(e.suggestion().contains("yeniden"));
+        assert!(ClientError::from_api(503, b"").is_retryable());
+        assert_eq!(urlencode("ayşe k"), "ay%C5%9Fe%20k");
+        let id = Uuid::nil();
+        assert_eq!(
+            msg_path(message_api::DEVICES, id),
+            format!("/conversations/{id}/devices")
+        );
+        // Plain reject stays a valid VersionRequest; with reason it carries INTEGRITY_FAILED.
+        assert!(serde_json::from_value::<VersionRequest>(serde_json::to_value(reject_body(7, None)).unwrap()).is_ok());
+        assert_eq!(
+            serde_json::to_string(&reject_body(7, Some(RejectReason::IntegrityFailed))).unwrap(),
+            r#"{"expectedVersion":7,"reason":"INTEGRITY_FAILED"}"#
+        );
+    }
+}

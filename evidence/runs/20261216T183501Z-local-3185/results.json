@@ -1,0 +1,46 @@
+{
+  "command": "acceptance --case T02 --case T06",
+  "endedAt": "2026-12-16T18:35:53.146095Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "results": [
+    {
+      "case": "T02",
+      "checks": 4,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [
+        "USER rolüyle POST /admin/users"
+      ],
+      "status": "BAŞARISIZ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    },
+    {
+      "case": "T06",
+      "checks": 16,
+      "detail": "T06/result.json",
+      "error": null,
+      "failedChecks": [
+        "teslim sonrası zarf erişimi kapalı"
+      ],
+      "status": "BAŞARISIZ",
+      "title": "K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik"
+    }
+  ],
+  "runId": "20261216T183501Z-local-3185",
+  "startedAt": "2026-12-16T18:35:01.574898Z",
+  "summary": {
+    "fail": 2,
+    "notRun": 0,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 99,
+    "value": "06beec4eadf3d4e8e6c8a5ebdfbfb1c806074eb99da91d2ebd48dec6d57bcf0f"
+  }
+}

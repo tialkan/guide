@@ -1,0 +1,11 @@
+[Unit]
+Description=GUIDE veri diski doluluk alarmı
+ConditionPathIsMountPoint=/var/lib/guide
+
+[Service]
+Type=oneshot
+ExecStart=/opt/guide/current/ops/disk-alarm.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

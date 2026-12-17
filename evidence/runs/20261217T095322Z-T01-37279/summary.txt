@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261217T095322Z-T01-37279
+komut: cargo test -p guide-system T01
+ağaç özeti: 717d951c03bd05c8b4ffbe31959072e9eae397715d201586a2473307847567c5 (146 dosya)
+
+T01    GEÇTİ            Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok

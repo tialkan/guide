@@ -1,0 +1,43 @@
+{
+  "command": "acceptance --case T08 --case T02",
+  "endedAt": "2026-12-16T18:46:54.454319Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 0,
+  "results": [
+    {
+      "case": "T08",
+      "checks": 12,
+      "detail": "T08/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Bozuk parça: istemci yayınlamaz, makbuz yok"
+    },
+    {
+      "case": "T02",
+      "checks": 5,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    }
+  ],
+  "runId": "20261216T184613Z-local-6632",
+  "startedAt": "2026-12-16T18:46:13.742418Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "pass": 2
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 103,
+    "value": "b4cd4ec834cfd639eeae622aa6af298e63e88b41454ecfc9e1eee8a707a3b9b8"
+  }
+}

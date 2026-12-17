@@ -1,0 +1,7 @@
+GUIDE kabul koşusu 20261216T183618Z-local-3644
+komut: acceptance --case T02 --case T03 --case T05
+ağaç özeti: 57e14571846b967fd72a064b5aae6066d29787e8dca335e1913ed34d1e6ffd2a (100 dosya)
+
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret
+T03    GEÇTİ            Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması
+T05    GEÇTİ            Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz

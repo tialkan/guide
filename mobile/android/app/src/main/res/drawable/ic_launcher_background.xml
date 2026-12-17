@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- mobile/assets/icon/guide-icon-arka.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt" android:width="108dp" android:height="108dp" android:viewportWidth="1024" android:viewportHeight="1024">
+  <path android:pathData="M0,0h1024v1024h-1024z"><aapt:attr name="android:fillColor"><gradient android:type="linear" android:startX="0" android:startY="0" android:endX="0" android:endY="1024"><item android:offset="0" android:color="#FF7CCBF7"/><item android:offset="1" android:color="#FF0F7BFF"/></gradient></aapt:attr></path>
+</vector>

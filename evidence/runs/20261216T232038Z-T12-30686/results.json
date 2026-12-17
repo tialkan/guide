@@ -1,0 +1,36 @@
+{
+  "command": "acceptance --case T12 --report",
+  "endedAt": "2026-12-16T23:22:09.156649Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 0,
+  "results": [
+    {
+      "case": "T12",
+      "checks": 27,
+      "detail": "T12/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "YEREL PROVA: aynı makinede iki edge süreci, gerçek iki Pi değil; eşzamanlı kota ve yarım yazım süreç içi edge testinde (gerçek süreç öldürme yarım parça anında hedeflenmedi)",
+      "status": "KISMİ",
+      "title": "Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası"
+    }
+  ],
+  "runId": "20261216T232038Z-T12-30686",
+  "startedAt": "2026-12-16T23:20:38.963121Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 1,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 137,
+    "value": "a709025fa4091eb00f2148360518786baa2014b6505753c5b9d484f79b0fabd9"
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "command": "acceptance --case T07",
+  "endedAt": "2026-12-16T20:32:38.695147Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 1,
+  "results": [
+    {
+      "case": "T07",
+      "checks": 16,
+      "detail": "T07/result.json",
+      "error": null,
+      "failedChecks": [
+        "serve --no-cleanup: hazır denetiminde cleanupWorker",
+        "TTL 300 sn ile oluşturuldu"
+      ],
+      "partial": null,
+      "status": "BAŞARISIZ",
+      "title": "TTL sınırı (enjekte saat) ve işçi durdurma"
+    }
+  ],
+  "runId": "20261216T203151Z-T07-41509",
+  "startedAt": "2026-12-16T20:31:51.556608Z",
+  "summary": {
+    "fail": 1,
+    "notRun": 0,
+    "partial": 0,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 130,
+    "value": "678bf99fad47d265328dc71593645733117d8d055ab06428b052fb7ee9a1f291"
+  }
+}

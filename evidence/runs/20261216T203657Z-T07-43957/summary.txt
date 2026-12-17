@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T203657Z-T07-43957
+komut: acceptance --case T07
+ağaç özeti: b857c31a08295f679b70f65a07641bcb5fe3ce98776827505a4f97c171ec64db (130 dosya)
+
+T07    GEÇTİ            TTL sınırı (enjekte saat) ve işçi durdurma

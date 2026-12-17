@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T184846Z-T08-7195
+komut: acceptance --case T08
+ağaç özeti: deb914da065716d4ece2a3400e23068b9f0a3b964b9d53fad0c78bcd2f4ce781 (103 dosya)
+
+T08    GEÇTİ            Bozuk parça: istemci yayınlamaz, makbuz yok

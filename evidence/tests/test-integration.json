@@ -1,0 +1,12 @@
+{
+  "commands": [
+    "<HOME>/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo test -p guide --test guide",
+    "<HOME>/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo test -p guide-client --test e2e_edge"
+  ],
+  "endedAt": "2026-12-17T18:53:14Z",
+  "exitCode": 0,
+  "host": "aarch64-apple-darwin",
+  "name": "test-integration",
+  "startedAt": "2026-12-17T18:51:33Z",
+  "treeDigest": "bbdb64c463b5dee1f2b82b51066e6d156aade3315fcc08c15cd328e40531066b"
+}

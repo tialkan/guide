@@ -1,0 +1,12 @@
+GUIDE kabul koşusu 20261216T185356Z-local-8634
+komut: acceptance --suite local --report
+ağaç özeti: deb914da065716d4ece2a3400e23068b9f0a3b964b9d53fad0c78bcd2f4ce781 (103 dosya)
+
+T01    GEÇTİ            Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret
+T03    GEÇTİ            Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması
+T05    GEÇTİ            Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz
+T06    GEÇTİ            K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik
+T07    ÇALIŞTIRILAMADI  TTL sınırı (enjekte saat) ve işçi durdurma
+T08    GEÇTİ            Bozuk parça: istemci yayınlamaz, makbuz yok
+T09    GEÇTİ            Ret, iptal, kira alma/yenileme/eşzamanlı kira, idempotent oluşturma

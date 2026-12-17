@@ -1,0 +1,51 @@
+{
+  "command": "acceptance --case T02 --case T03 --case T05",
+  "endedAt": "2026-12-16T18:36:58.199028Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "results": [
+    {
+      "case": "T02",
+      "checks": 4,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    },
+    {
+      "case": "T03",
+      "checks": 34,
+      "detail": "T03/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması"
+    },
+    {
+      "case": "T05",
+      "checks": 10,
+      "detail": "T05/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz"
+    }
+  ],
+  "runId": "20261216T183618Z-local-3644",
+  "startedAt": "2026-12-16T18:36:18.783036Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "pass": 3
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 100,
+    "value": "57e14571846b967fd72a064b5aae6066d29787e8dca335e1913ed34d1e6ffd2a"
+  }
+}

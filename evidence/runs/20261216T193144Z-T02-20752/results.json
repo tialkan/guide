@@ -1,0 +1,34 @@
+{
+  "command": "cargo test -p guide-system T02",
+  "endedAt": "2026-12-16T19:31:52.129598Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": null,
+  "results": [
+    {
+      "case": "T02",
+      "checks": 5,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    }
+  ],
+  "runId": "20261216T193144Z-T02-20752",
+  "startedAt": "2026-12-16T19:31:44.054531Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "pass": 1
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 114,
+    "value": "ff6570330c4bfb7b552cd95302d194ca35266a7864d1ac7ae85be0bfe3895c0d"
+  }
+}

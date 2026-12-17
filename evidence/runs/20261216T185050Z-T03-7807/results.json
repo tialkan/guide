@@ -1,0 +1,34 @@
+{
+  "command": "cargo test -p guide-system T03",
+  "endedAt": "2026-12-16T18:51:17.454702Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": null,
+  "results": [
+    {
+      "case": "T03",
+      "checks": 34,
+      "detail": "T03/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması"
+    }
+  ],
+  "runId": "20261216T185050Z-T03-7807",
+  "startedAt": "2026-12-16T18:50:50.552917Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "pass": 1
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 103,
+    "value": "deb914da065716d4ece2a3400e23068b9f0a3b964b9d53fad0c78bcd2f4ce781"
+  }
+}

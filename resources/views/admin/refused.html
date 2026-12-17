@@ -1,0 +1,33 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}{% if reason == "certificate" or reason == "certificate_unknown" %}Yönetici sertifikası gerekli{% else %}Erişim reddedildi{% endif %}{% endblock %}
+{% block body %}{% from "panel::partials.ui" import icon, tag, empty %}
+<main id="icerik" class="auth" tabindex="-1">
+  <section class="panel" aria-labelledby="baslik">
+    {% if reason == "certificate" or reason == "certificate_unknown" %}
+    <h1 id="baslik">Yönetici sertifikası gerekli</h1>
+    <div class="notice err" role="alert"><strong>{{ icon("certificate") }}Yetkisiz</strong>
+      {% if reason == "certificate" %}Bu tarayıcı bir istemci sertifikası sunmadı.{% else %}Bu tarayıcının sunduğu sertifika etkin bir yöneticiye kayıtlı değil.{% endif %}
+      Yönetim paneli yalnız kayıtlı yönetici tarayıcı sertifikasıyla açılır.</div>
+    <ol class="steps">
+      <li>Kurum sertifika yetkilisinden size verilen yönetici sertifika dosyasını (<code>.p12</code>) alın.</li>
+      <li>Dosyayı işletim sisteminizin sertifika deposuna veya tarayıcıya yükleyin (Windows, macOS ve Linux adımları: <code>docs/admin/browser-certificate.md</code>).</li>
+      <li>Tarayıcıyı tamamen kapatıp açın ve bu adrese yeniden gidin; sertifika sorulduğunda yönetici sertifikasını seçin.</li>
+    </ol>
+    {% elif reason == "network" %}
+    <h1 id="baslik">Erişim reddedildi</h1>
+    <div class="notice err" role="alert"><strong>{{ icon("network-cidr") }}Yetkisiz ağ</strong>Bu ağdan yönetim paneline erişim izni yok. Yerel kurtarma için sunucuda <code>guide-edge admin:recover-network</code> komutunu çalıştırın.</div>
+    {% elif reason == "origin" or reason == "csrf" %}
+    <h1 id="baslik">İstek reddedildi</h1>
+    <div class="notice err" role="alert"><strong>{{ icon("warning") }}Güvenlik denetimi başarısız</strong>Form bu panelden gönderilmedi veya sayfanın süresi doldu. Değişiklik kaydedilmedi.</div>
+    <p><a href="/admin">Panele dön</a> ve işlemi yeniden yapın.</p>
+    {% elif reason == "not_found" %}
+    <h1 id="baslik">Sayfa bulunamadı</h1>
+    <p><a href="/admin">Genel bakışa dön</a></p>
+    {% else %}
+    <h1 id="baslik">Hizmet kullanılamıyor</h1>
+    <div class="notice err" role="alert"><strong>Bağlantı koptu</strong>Sunucu şu anda yanıt veremiyor. Birkaç saniye sonra sayfayı yenileyin.</div>
+    {% endif %}
+    <p class="meta">Durum kodu {{ status }}</p>
+  </section>
+</main>
+{% endblock %}

@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261217T021322Z-T03-70282
+komut: cargo test -p guide-system T03
+ağaç özeti: c8111ae91bc1b3090aac86dc2e674bb5514943f8d94de75baef3b277bb08b723 (143 dosya)
+
+T03    GEÇTİ            Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması

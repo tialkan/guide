@@ -1,0 +1,6 @@
+GUIDE kabul koşusu 20261216T184613Z-local-6632
+komut: acceptance --case T08 --case T02
+ağaç özeti: b4cd4ec834cfd639eeae622aa6af298e63e88b41454ecfc9e1eee8a707a3b9b8 (103 dosya)
+
+T08    GEÇTİ            Bozuk parça: istemci yayınlamaz, makbuz yok
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret

@@ -1,0 +1,46 @@
+{
+  "command": "acceptance --case T12 --case T02",
+  "endedAt": "2026-12-16T21:29:41.926921Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 0,
+  "results": [
+    {
+      "case": "T12",
+      "checks": 14,
+      "detail": "T12/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "YEREL PROVA: aynı makinede iki edge süreci; gerçek iki Pi ve arşivden dönüş, eşzamanlı kota ve yarım yazım bu sürücüde yok",
+      "status": "KISMİ",
+      "title": "Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası"
+    },
+    {
+      "case": "T02",
+      "checks": 16,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    }
+  ],
+  "runId": "20261216T212749Z-local-55417",
+  "startedAt": "2026-12-16T21:27:49.465206Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 1,
+    "pass": 1
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 133,
+    "value": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+  }
+}

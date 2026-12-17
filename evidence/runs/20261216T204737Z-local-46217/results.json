@@ -1,0 +1,56 @@
+{
+  "command": "acceptance --case T10 --case T11 --case T12",
+  "endedAt": "2026-12-16T20:49:45.048005Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 0,
+  "results": [
+    {
+      "case": "T10",
+      "checks": 11,
+      "detail": "T10/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yönetici API ile TTL/kota, eski TTL sabit, audit:verify + kontrol noktası, izole kopyada kurcalama tespiti"
+    },
+    {
+      "case": "T11",
+      "checks": 11,
+      "detail": "T11/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yetki matrisi alt kümesi: yanlış cihaz, izin dışı CIDR, iptal edilmiş servis anahtarı, TLS 1.2, süresi dolmuş oturum"
+    },
+    {
+      "case": "T12",
+      "checks": 13,
+      "detail": "T12/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "YEREL PROVA: aynı makinede iki edge süreci; gerçek iki Pi ve arşivden dönüş, eşzamanlı kota ve yarım yazım bu sürücüde yok",
+      "status": "KISMİ",
+      "title": "Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası"
+    }
+  ],
+  "runId": "20261216T204737Z-local-46217",
+  "startedAt": "2026-12-16T20:47:37.970296Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 1,
+    "pass": 2
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 132,
+    "value": "3acb1bde1a4286619847743c9e80bbbd2d3fe7bf4ab7ac42a55e4683218ac575"
+  }
+}

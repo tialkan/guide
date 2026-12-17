@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GUIDE
+Comment=Kurum içi güvenli dosya paylaşımı
+Exec=/usr/bin/guide-desktop %F
+Icon=guide-desktop
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=guide-desktop

@@ -1,0 +1,186 @@
+# GUIDE teslim raporu (kılavuz bölüm 12)
+
+```text
+GUIDE: sürüm 0.1.0, 17.12.2026 (saha sonrası), kabul koşusu 20261217T170541Z-local-20282 (git deposu yok; ağaç özeti koşunun results.json dosyasında)
+Yerel prototip  BAŞARISIZ (verify:release; zorunlu eksik yerel T13)  Hedef platformlar  BAŞARISIZ
+Araştırma       ÇALIŞTIRILAMADI                                       Kurum pilotu       ÇALIŞTIRILAMADI (BLOKE)
+```
+
+`cargo xtask verify:release --scope local` exit 1 ile çıkar ve "Yerel prototip BAŞARISIZ" yazar. Bu katmandaki tek zorunlu eksik yerel T13'tür (bu Mac'te paket yakalama yok, KISMİ). T04, T05B ve T12 de yerel koşuda KISMİ'dir; yerel katmanda bunları kabul etmek A0'ın kararıdır. T13 Pi üzerinde nft sahip sayaçlarıyla GEÇTİ (`docs/research/field-pi5.md`), ama bu saha kanıtı yerel katmandaki T13 kaydının yerine geçirilmedi.
+
+`--scope full` de exit 1 ile çıkar:
+- **Yerel prototip:** BAŞARISIZ (T13).
+- **Hedef platformlar:** BAŞARISIZ. Paketler imzasız, T12 KISMİ, T14 çalıştırılmadı, üç platformda kur/kaldır kanıtı yok.
+- **Araştırma:** ÇALIŞTIRILAMADI. `bench --profile pi-full` hedef donanımı (8 GB + NVMe + LAN) ister; T16–T19 için verify kaydı yok. Pi 5 saha ölçümleri bu kaydın yerine geçmez.
+- **Kurum pilotu:** ÇALIŞTIRILAMADI (T15).
+
+Kanıt: `artifacts/release/verify-local.json`, `artifacts/release/verify-full.json`. Pi kanıtı `artifacts/pi/evidence.json` (GEÇTİ; kapsam: kurulum ve çalıştırma, Pi 5 16 GB, Wi-Fi, SD kart). Bu davranış kılavuzun istediğidir: eksik katman başka katmanın başarısıyla kapatılmadı.
+
+## Başlatma ve ilk giriş
+
+- **Geliştirme:**
+  - `cargo xtask doctor`
+  - `cargo xtask dev:init`
+  - `cargo xtask dev:up`
+  - `cargo xtask dev:desktop --profile alice`
+  - `cargo xtask dev:desktop --profile bob`
+  - `cargo xtask dev:down`
+
+  Ayrıntı: `README.md`.
+- **Üretim (Pi):** `docs/ops/install.md`. Yönetici tarayıcı sertifikası: `docs/admin/browser-certificate.md`.
+- **Panel:** `https://<edge>:8443/admin`. Yönetici sertifikası ve parola gerekir.
+
+## Paketler (`dist/`, hepsi imzasız TEST PAKETİ, `dist/SHA256SUMS` ile doğrulanır)
+
+| Dosya | Platform | Boyut | SHA-256 |
+|---|---|---|---|
+| guide-edge_0.1.0_arm64.tar.gz | Pi 5, Raspberry Pi OS 64 bit, glibc ≥ 2.34 | 15,3 MB | 19db936c946b8e77016b69d766bcbb47e2747ff62d00cefbd0bf598c1562783c |
+| guide-edge_0.1.0_amd64.tar.gz | Linux x86_64 sunucu | 16,0 MB | 3e087b5b3fe1e7d2e508463eec6b23edf08785a4653b79344ba7e85fd1a6d35c |
+| GUIDE_0.1.0_macos_arm64.dmg | macOS 11+, Apple silikon (ad-hoc imza) | 18,0 MB | 445feddb672275e3bd05e6b5937cc2d956dcce573681b8da0bc3a9965fcf528e |
+| GUIDE_0.1.0_macos_arm64.zip | aynı, zip | 16,5 MB | 2c523fbc20dd372ff9a7e0449576e056f6a8c0ed9a7778dd8665bf1b725483da |
+| guide-desktop_0.1.0_amd64.deb | Debian/Ubuntu x64 | 19,3 MB | caaafea142ed53f0f39f27be8476d6bdbbc544a088b00e9c2ba3141735b0c758 |
+| GUIDE_0.1.0_linux_x86_64.tar.gz | Linux x64 | 19,5 MB | 529adcbb1332454d12caec8b32459ab72b08036f2d2bde112fd0763d4ba33112 |
+| GUIDE_0.1.0_windows_x86_64.zip | Windows 10/11 x64 | 18,5 MB | 3e6fda3e98ae12273d42689310fa0de05dc8133282b5b63cfb2f93213846b15f |
+| GUIDE_0.1.0_windows_x86_64.msi | Windows 10/11 x64 (wixl ile üretildi; Windows'ta kurulumu denenmedi) | 17,6 MB | 34f284efe7e446223ab50d67658b32b7a5cd2e65f6b12636494a0c6f3deec15a |
+
+`shasum -c` geçti, içerik denetimi geçti. Pi'de `47258d6b…` arm64 paketi (ikili `5e01429c…`) çalışıyor; bu listedeki paketle aynı edge kaynağından derlendi, paket özeti zaman damgaları yüzünden her derlemede değişir. Saha testleri bir önceki edge (`e3779e91…`) ile koşuldu; ondan sonraki edge değişiklikleri panelin Referrer-Policy başlığı (F-29) ve Pi açılışında bind beklemesi (F-30) idi. Son edge değişiklikleri (F-31 ve sinyal mesajında oturum denetimi) Pi'ye soak bitince kurulacak.
+
+Her pakette şunlar var:
+- Lisans listesi: `dist/LICENSES/`
+- CycloneDX SBOM: `dist/SBOM/`
+- İçerik denetimi: CA ya da test anahtarı, `.env`, profil, veritabanı, log ve PDF yok.
+
+Tüm paketler `dist/MANIFEST.json` dosyasında listeli.
+
+## Testler
+
+- **Çalışma alanı (`cargo test --workspace`):** 179 geçti, 0 başarısız, 2 yok sayıldı (mobil çekirdek testleri dahil). Clippy uyarısı 0.
+- **xtask:** `test:unit`, `test:contracts`, `test:integration` ve `test:controls` güncel kaynakta geçti.
+- **Site (`kvkkuyumlu-site`, `cargo test`):** 17 geçti.
+- **Kabul (`acceptance --suite local`):** koşu `artifacts/runs/20261217T170541Z-local-20282`. 17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.
+  - GEÇTİ: T01, T02, T03, T05, T06, T07, T08, T09, T10, T11, M01–M06, D01
+  - KISMİ: T04 (loopback), T05B, T12 (yerel iki düğüm provası), T13 (yerel; Mac'te pcap yok)
+  - D01'deki önceki başarısızlık bir test sürücüsü hatasıydı: `/var` ile `/private/var` sembolik bağı yüzünden yol karşılaştırması yanlış sonuç veriyordu. Düzeltme `tests/system/src/desktop_cases.rs` içinde canonicalize ile yapıldı.
+- **Pi 5 saha çalışması** (`docs/research/field-pi5.md`; Pi 5 16 GB, Debian 13, Wi-Fi, SD kart, kişisel bir VPN istemcisi açık):
+  - Kanıt dizinleri: `artifacts/runs/20261217T021703Z-field-pi5/`, `artifacts/runs/20261217T043823Z-field-pi5-rerun/`, `artifacts/runs/20261217T025132Z-bench-remote-82670/`, `artifacts/runs/20261217T041634Z-bench-remote-90876/`
+  - Uzak kayıt: GEÇTİ.
+  - T04 (Mac↔Pi gerçek LAN): KISMİ. 10 MB ve 100 MB P2P host/host, edge'e giden parça 0, SHA eşit. İlk koşuda proton0 VPN adresi ICE adayı olarak kullanıldı; düzeltildi ve yeniden koşuda proton0'dan GUIDE paketi 0. Mac tarafında utun dışlaması paket düzeyinde gözlenmedi.
+  - T05 gerçek ağ kolu: ilk koşu BAŞARISIZ (alıcı öldürüldü, gönderen 418 sn asılı kaldı; F-28). Düzeltmeden sonra yeniden koşu GEÇTİ: 17 sn'de RouteFallback, aynı transferId ile TCP, DELIVERED, SHA eşit. Tek gözlem.
+  - T13 (Pi): nft sahip sayaçlarıyla GEÇTİ. GUIDE süreçleri için dış paket, DNS ve STUN 0.
+  - T16/T18: KISMİ. 12 hücre, 350/350 teslim. 1 GB merkezi yol, 50 kullanıcı merkezi yol ve 100 MB çok kullanıcılı hücreler Wi-Fi yavaş olduğu için koşulmadı.
+  - T17: GEÇTİ (sistem davranışı).
+  - T19: ilk 24 saatlik koşu KESİLDİ. İkinci koşu ÇALIŞIYOR, bitiş 2026-12-18T13:21:28Z (`docs/research/soak.md`). Sonuç henüz yok.
+  - Panel Pi verisiyle doğrulandı.
+- **Çalıştırılamadı:**
+  - T14: gerçek Windows ve Linux makinesi, iki Pi düğümü yok
+  - T15: kurum yetkisi ve bağımsız değerlendirme yok
+- **Ölçüm (önceki, aynı makinede):** `bench smoke` GEÇTİ (`artifacts/runs/20261216T223736Z-bench-smoke-13881`, tek tekrar):
+  - 10 MB P2P: 1,2 sn
+  - 10 MB TCP: 0,44 sn
+  - 10 MB STORE: 0,42 sn
+  - Enerji: null (ölçer yok)
+
+## Mobil uygulamalar (ADR 0011)
+
+Ortak Rust çekirdeği `crates/guide-mobile-core` (UniFFI 0.33) iOS SwiftUI (`mobile/ios`) ve Android Jetpack Compose (`mobile/android`) arayüzlerine açılır. Mobilde P2P ve anlık bildirim yoktur; aktarımlar edge üzerinden gider. Sırlar iOS Anahtar Zinciri'nde ve Android Keystore'da (AES-GCM, dışa aktarılamaz) tutulur. Arayüz iMessage/WhatsApp tarzıdır: Sohbetler, Dosyalar, Kişiler, Ayarlar; balon içi dosya kartı ve kabul; parmak izi doğrulama sayfası; "Bağlanıyor…" şeridi.
+
+| | iOS | Android |
+|---|---|---|
+| Derleme | `cargo xtask mobile:ios`, `xcodebuild … build` (`docs/mobile/ios.md`) | `cargo xtask mobile:android`, `./gradlew assembleDebug` (`docs/mobile/android.md`) |
+| Ortam | Simülatör, iPhone 17 Pro, iOS 26; gerçek dev edge | Emülatör, API 35 arm64; gerçek dev edge |
+| Denenen | Kayıt, onay, giriş, iki yönlü dosya (SHA eşit), mesaj ve yanıt, koyu tema, büyük yazı | Kayıt, onay, giriş; dosya alma ve gönderme (SHA eşit, DELIVERED); sohbette paylaşım; uzun basma; kaydırarak yanıt; "Bağlanıyor…" şeridi |
+| Otomatik test | `SmokeTests` (XCTest); canlı edge'e karşı XCUITest yok | `SmokeTest` (Compose, cihaz üstünde) geçti |
+| Gerçek cihaz | denenmedi | denenmedi |
+| İmza ve mağaza | imzasız (simülatörde ad-hoc), App Store'a yüklenmedi | release APK imzasız, Play'e yüklenmedi |
+| Kanıt | `docs/mobile/screens/ios-*.png` | `docs/mobile/screens/android-*.png` |
+
+Çekirdek testi: `crates/guide-mobile-core/tests/e2e_edge.rs` gerçek edge sürecine karşı kayıt, onay, giriş, parmak izi onaylı gönderme ve alma, mesaj, oturumu sürdürme ve çıkışı sınar; profil dosyalarında sır olmadığını denetler.
+
+Mobil sırasında bulunup düzeltilen çekirdek hataları:
+- Android'de SELinux hard link engeli: renameat2 NOREPLACE yedek yolu ve journal kimliğiyle kurtarma.
+- Kurtarma taramasının arada silinmiş adda durması: dizin bir kez okunuyor, boyut da denetleniyor. Bu ikinci görüşle (Gemini) yakalandı.
+- iOS'ta yeniden kurulumda Anahtar Zinciri temizliği.
+- Alınan dosyaların iCloud yedeğinden hariç tutulması.
+- iOS 17 dağıtım hedefi.
+
+Eksikler: okundu bilgisi yok, uygulama arka plandayken bağlantı kopar, QR ile kurulum yok.
+
+Uygulama ikonu Gemini taslağından vektöre çevrildi (`mobile/assets/icon/README.md`). Kurulum sihirbazının arka planı Midjourney dokusudur ve yalnız mobilde kullanılır (`mobile/assets/KAYNAK.md`). Sitede yapay zekâ görseli yoktur.
+
+## Son düzeltmeler (17.12.2026 akşamı)
+
+- **F-29:** panel `Referrer-Policy` `same-origin` (gerçek tarayıcıda giriş reddi).
+- **F-30:** Pi açılışında dinleme adresi en çok 120 sn bekleniyor; `StartLimit` ayarı `[Unit]`'e taşındı.
+- **F-31:** `admin:create` / `admin:set-cert` tire ile başlayan parmak izini kabul ediyor.
+- **Sinyal:** her `rtc.*` mesajında oturum denetimi; iptal penceresi 5 sn'den 0'a indi.
+
+Ayrıntı: `docs/security/findings.md`.
+
+## Dış ikinci görüş
+
+Projenin geneli için Gemini'den ikinci görüş alındı. Geçerli bulunan noktalar `docs/security/threat-model.md` §4'te "bilinen kısıtlar" olarak duruyor; yeni F numarası açılmadı:
+- İleri gizlilik ve ihlal sonrası güvenlik yok.
+- Ara CA edge'de; edge ele geçirilirse dizin manipülasyonu mümkün.
+- Yöneticiye güven gerekir (gizli cihaz onayı, F-01).
+- Denetim zinciri ve kontrol noktası aynı düğümde.
+- Mobilde arka plan bağlantısı ve bildirim yok.
+
+Görüşün iddia edip kodda zaten sağlanan noktaları tehdit modeli §5'te doğrulandı. Kısa ürün karşılaştırması: `docs/research/karsilastirma.md` (ölçüm değil).
+
+## H1–H4
+
+| Hipotez | Karar | Gerekçe |
+|---|---|---|
+| H1 çevrimdışı teslim %100 | desteklenmedi | T17 (Pi, gerçek saat): 8/20 = %40. Payda bilerek dönmeyen ve reddeden alıcıları içeriyor; dönüp kabul edenlerde 8/8 |
+| H2 P2P ile edge trafiği ≥ %80 azalma | dar koşulda desteklendi | %99,31–99,91, n = 5; P2P'nin iki ucu aynı Mac'te |
+| H3 Pi 5'te 50 kullanıcı, p95 sınırları | yetersiz kanıt | CPU p95 ≤ %12,6, RSS ≤ 64 MiB; ama iki hücrede API p95 > 500 ms (525 ve 627 ms) ve eksik hücreler var |
+| H4 güvenlik kontrol matrisi | yetersiz kanıt | Otomatik testler kapsamlı. Bağımsız değerlendirme ve kurumun hukuki kararı yok |
+
+## Kanıtı olmayan ve açıkça ayrılan noktalar
+
+- **Masaüstü arayüzünün uçtan uca akışı koşulmadı.** Kabul testleri `guide-client` kütüphanesini (test anahtar deposuyla) gerçek edge'e karşı sürer; masaüstü penceresi üzerinden kayıt, onay, gönderme, alma ve mesaj akışı otomatik olarak koşulmadı. Kanıt: yalnız ekran görüntüleri ve masaüstü birim testleri. Elle tekrar: `cargo xtask dev:init`, `cargo xtask dev:up`, `cargo xtask dev:desktop --profile alice`, `cargo xtask dev:desktop --profile bob`.
+- **Panel gerçek bir tarayıcıda istemci sertifikasıyla açılmadı.** Panel `curl --cert` ve testlerle sınandı; ekranlar `docs/admin/screens/` altında sunucunun gerçek HTML çıktısıdır. Elle tekrar: `docs/admin/browser-certificate.md`.
+- **Üretim kipinde hazır denetimi:** boş alanı olan disk imajında 200 döndü (eşik %10). Bu Mac'in kendi diski %98 dolu olduğu için doğrudan bu diskte 503 döner; bu doğru davranıştır.
+- **T13:** Bu Mac'te paket düzeyinde yakalama yapılamadı (yerel KISMİ). Pi'de nft sahip sayaçlarıyla GEÇTİ. Mac tarafında utun arayüzlerinin dışlanması paket düzeyinde gözlenmedi.
+- **Saha koşullarının sınırı:** Pi 5 16 GB, Wi-Fi ve SD kartla çalıştı; kılavuzun hedefi 8 GB + NVMe + kablolu LAN'dır. H2 ölçümünde P2P'nin iki ucu aynı Mac'teydi. T05 düzeltmesi tek gözlemle doğrulandı.
+
+## Sahibinin sabah vermesi gereken kararlar
+
+1. Lisans: kaynak kod EUPL-1.2 ile açıldı (sahip kararı, 17.12.2026). `LICENSE` resmî İngilizce metin; resmî Türkçe metin bulunmadığı `LICENSE.tr.md`'de belirtildi. Telif: "GUIDE proje ekibi". Görseller (Midjourney dokusu, uygulama ikonu, logo) lisans dışıdır, `NOTICE.md`.
+2. Site künyesi (`kvkkuyumlu-site/data/kunye.json`), alan adı satın alma ve paketlerin barındırılacağı yer (`data/surumler.json` içindeki `url`).
+3. Midjourney dokularının, Quiver ikonlarının ve mobil uygulama ikonunun (Gemini taslağından) kurumsal dağıtımda kullanım hakkı (abonelik koşulları).
+4. Saklama süreleri (`docs/security/retention.md`), `p2p_cidrs` ve `/mnt/guide-audit` bağlama noktası.
+5. Mobil paket kimliği: iOS bundle kimliği ve Android `applicationId` (şu an `tr.edu.aybu.guide` yer tutucu).
+6. Apple Developer Program ve Google Play Console hesapları (kurum adına), mobil imza anahtarları ve imzalama.
+
+## Açık işler
+
+| İş | Etki | Sorumlu | Bağımlılık | Tekrar komutu |
+|---|---|---|---|---|
+| Yerel T13 paket yakalama | Yerel prototip katmanı | A8 | root ve pcap olan makine | `cargo xtask acceptance --case T13`, ardından `docs/research/acceptance.md` T13 |
+| T19 soak sonucunu almak | Araştırma | A8 | Bitiş 2026-12-18T13:21:28Z (ikinci koşu) | `docs/research/soak.md` |
+| Son edge paketini Pi'ye kurmak (F-31, sinyal) | İşletim | A7 | Soak bitmeli | `docs/ops/install.md` |
+| Mobil gerçek cihaz denemesi | Hedef platform | A6 | Gerçek iPhone ve Android, imza | `docs/mobile/ios.md`, `docs/mobile/android.md` |
+| Mobil imza ve mağaza | Dağıtım | Proje sahibi | Apple ve Google hesapları, paket kimliği | `docs/mobile/ios.md`, `docs/mobile/android.md` |
+| Mobil eksikler (okundu bilgisi, arka plan, QR kurulum) | Kullanılabilirlik | A6 | Ürün kararı (tehdit modeli §4 g) | `docs/adr/0011-mobil.md` |
+| Pi temizliği | İşletim | Proje sahibi | Soak bitmeli | Pi'de `soaka`/`soakb` kullanıcıları ve `~/guide-field` silinir; `/etc/sudoers.d/90-guide-kurulum` kaldırılmalı |
+| Pi üzerinde geri yükleme denemesi | Hedef platform | A7 | Pi | `docs/ops/install.md` |
+| pi-full bench, eksik T16/T18 hücreleri | Araştırma | A7, A8 | Pi 5 8 GB, NVMe, kablolu LAN | `cargo xtask bench --profile pi-full` |
+| T14 üç işletim sistemi | Hedef platform | A6 | Windows, Linux makineleri | `docs/ops/desktop-install.md` |
+| İki gerçek düğüm geçişi (T12) | Hedef platform | A7 | İki Pi | `docs/ops/two-node.md` |
+| Kod imzası, notarize | Dağıtım | A7 | Apple ve Authenticode sertifikası | `crates/guide-desktop/packaging/` |
+| Açık bulgular (Orta 2 kısmi: F-06, F-10) | Pilot | A2, A6, A9 | Saklama süreleri kurum kararı (F-06), gerçek Windows/Linux (F-10) | `docs/security/findings.md` |
+| Kurum pilotu (T15) | Pilot | Kurum | Veri sorumlusu kararı, bağımsız inceleme | `docs/security/pilot-readiness.md` |
+| Site yayını | Tanıtım | Proje sahibi | Alan adı satın alma, Hetzner, Coolify, Cloudflare, künye | `../kvkkuyumlu-site/docs/YAYIN.md` |
+
+## Kanıt dizinleri
+
+- Kabul ve ölçüm koşuları: `artifacts/runs/`
+- Sürüm doğrulama: `artifacts/release/verify-{local,full}.json`
+- Pi kanıtı: `artifacts/pi/evidence.json`
+- Saha raporu: `docs/research/field-pi5.md`
+- Test kayıtları: `artifacts/tests/`
+- Paketler: `dist/`
+- Mobil ekranlar: `docs/mobile/screens/`
+- Gereksinim eşlemesi: `docs/release/traceability.md`
+- Durum tablosu: `docs/status.md`

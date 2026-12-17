@@ -1,0 +1,178 @@
+//! rustls client configuration: TLS 1.3 only, institution CA roots, device client cert.
+//! Server verification is never disabled.
+
+use std::sync::Arc;
+
+use rustls::ClientConfig;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+use crate::error::{ClientError, Result};
+
+#[allow(deprecated)] // ring provider: matches the edge build; PQ KEX not needed on the LAN.
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+pub fn load_ca(ca_pem: &[u8]) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(ca_pem) {
+        let c = c.map_err(|e| ClientError::Tls(format!("CA PEM okunamadı: {e}")))?;
+        roots
+            .add(c)
+            .map_err(|e| ClientError::Tls(format!("CA eklenemedi: {e}")))?;
+    }
+    if roots.is_empty() {
+        return Err(ClientError::Tls("CA dosyasında sertifika yok".into()));
+    }
+    Ok(roots)
+}
+
+pub fn parse_cert_chain(cert_pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    let v: std::result::Result<Vec<_>, _> = CertificateDer::pem_slice_iter(cert_pem).collect();
+    let v = v.map_err(|e| ClientError::Tls(format!("sertifika PEM okunamadı: {e}")))?;
+    if v.is_empty() {
+        return Err(ClientError::Tls("sertifika dosyası boş".into()));
+    }
+    Ok(v)
+}
+
+/// Build the client config. `client` is (cert chain PEM, PKCS#8 DER private key).
+pub fn client_config(ca_pem: &[u8], client: Option<(&[u8], &[u8])>) -> Result<Arc<ClientConfig>> {
+    let roots = load_ca(ca_pem)?;
+    let b = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| ClientError::Tls(e.to_string()))?
+        .with_root_certificates(roots);
+    let cfg = match client {
+        Some((cert_pem, key_der)) => {
+            let chain = parse_cert_chain(cert_pem)?;
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
+            b.with_client_auth_cert(chain, key)
+                .map_err(|e| ClientError::Tls(format!("istemci sertifikası/anahtarı uyumsuz: {e}")))?
+        }
+        None => b.with_no_client_auth(),
+    };
+    Ok(Arc::new(cfg))
+}
+
+/// Device TLS key (ECDSA P-256, generated on device) and CSR PEM.
+/// Returns (PKCS#8 DER private key, CSR PEM). The key goes to the KeyStore only.
+pub fn generate_tls_key_and_csr(common_name: &str) -> Result<(guide_crypto::zeroize::Zeroizing<Vec<u8>>, String)> {
+    let kp = rcgen::KeyPair::generate().map_err(|e| ClientError::Tls(e.to_string()))?;
+    let mut params =
+        rcgen::CertificateParams::new(Vec::<String>::new()).map_err(|e| ClientError::Tls(e.to_string()))?;
+    params.distinguished_name.push(rcgen::DnType::CommonName, common_name);
+    let csr = params
+        .serialize_request(&kp)
+        .map_err(|e| ClientError::Tls(e.to_string()))?;
+    let pem = csr.pem().map_err(|e| ClientError::Tls(e.to_string()))?;
+    Ok((guide_crypto::zeroize::Zeroizing::new(kp.serialize_der()), pem))
+}
+
+/// CSR fingerprint as the edge computes it (`guide_pki::csr_fingerprint`):
+/// base64url(SHA-256(CSR DER)). Bound into the enroll challenge signature in the CSR flow.
+pub fn csr_fingerprint(csr_pem: &str) -> Result<String> {
+    let der = rustls_pki_types::CertificateSigningRequestDer::from_pem_slice(csr_pem.as_bytes())
+        .map_err(|e| ClientError::Tls(format!("CSR PEM okunamadı: {e}")))?;
+    Ok(guide_crypto::sha256_b64(der.as_ref()))
+}
+
+/// Leaf + issuing CA (everything but a self-signed root) to present in TLS.
+pub fn presented_chain(cert_pem: &str, chain_pem: &str) -> Result<String> {
+    let mut out = cert_pem.trim_end().to_string();
+    out.push('\n');
+    for c in CertificateDer::pem_slice_iter(chain_pem.as_bytes()) {
+        let c = c.map_err(|e| ClientError::Tls(format!("zincir PEM okunamadı: {e}")))?;
+        if is_self_signed(c.as_ref()) {
+            continue;
+        }
+        out.push_str(&pem_encode(c.as_ref()));
+    }
+    Ok(out)
+}
+
+fn pem_encode(der: &[u8]) -> String {
+    use base64::Engine;
+    let b = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut s = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b.as_bytes().chunks(64) {
+        s.push_str(std::str::from_utf8(line).unwrap());
+        s.push('\n');
+    }
+    s.push_str("-----END CERTIFICATE-----\n");
+    s
+}
+
+/// Root detection: issuer Name == subject Name (byte comparison of the DER Names).
+fn is_self_signed(der: &[u8]) -> bool {
+    tbs_names(der).is_some_and(|(issuer, subject)| issuer == subject)
+}
+
+/// Minimal DER walk: Certificate → TBSCertificate → [version], serial, sigAlg, issuer, validity, subject.
+fn tbs_names(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    /// (tag, value, whole TLV, rest)
+    type Tlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+    fn tlv(b: &[u8]) -> Option<Tlv<'_>> {
+        let tag = *b.first()?;
+        let l0 = *b.get(1)? as usize;
+        let (len, hdr) = if l0 < 0x80 {
+            (l0, 2)
+        } else {
+            let n = l0 & 0x7f;
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let mut len = 0usize;
+            for i in 0..n {
+                len = (len << 8) | *b.get(2 + i)? as usize;
+            }
+            (len, 2 + n)
+        };
+        let whole = b.get(..hdr + len)?;
+        Some((tag, &whole[hdr..], whole, b.get(hdr + len..)?))
+    }
+    let (_, cert, _, _) = tlv(der)?;
+    let (_, tbs, _, _) = tlv(cert)?;
+    let mut rest = tbs;
+    let (tag, _, _, r) = tlv(rest)?;
+    if tag == 0xa0 {
+        rest = r;
+        let (_, _, _, r) = tlv(rest)?;
+        rest = r;
+    } else {
+        rest = r;
+    }
+    let (_, _, _, r) = tlv(rest)?; // signature alg
+    let (_, _, issuer, r) = tlv(r)?;
+    let (_, _, _, r) = tlv(r)?; // validity
+    let (_, _, subject, _) = tlv(r)?;
+    Some((issuer, subject))
+}
+
+/// SHA-256 of the leaf certificate DER, base64url (the `certFingerprint` in enroll signatures).
+pub fn cert_fingerprint(cert_pem: &[u8]) -> Result<String> {
+    let chain = parse_cert_chain(cert_pem)?;
+    Ok(guide_crypto::sha256_b64(chain[0].as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tls13_only_config_with_generated_ca() {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(vec!["guide.test".into()]).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = p.self_signed(&ca_key).unwrap();
+        let _cfg = client_config(ca.pem().as_bytes(), None).unwrap();
+        let (key, csr) = generate_tls_key_and_csr("guide-device").unwrap();
+        assert!(csr.contains("CERTIFICATE REQUEST"));
+        assert!(!key.is_empty());
+        assert!(client_config(b"", None).is_err());
+        assert_eq!(csr_fingerprint(&csr).unwrap().len(), 43);
+        // A self-signed root is dropped from the presented chain; the leaf stays.
+        let chain = presented_chain(&ca.pem(), &ca.pem()).unwrap();
+        assert_eq!(parse_cert_chain(chain.as_bytes()).unwrap().len(), 1);
+    }
+}

@@ -1,0 +1,66 @@
+[
+  {
+    "case": "tampered-header",
+    "expectedError": "EnvelopeHash"
+  },
+  {
+    "case": "tampered-header-resigned",
+    "expectedError": "Decrypt"
+  },
+  {
+    "case": "wrong-device-id",
+    "expectedError": "WrongRecipient"
+  },
+  {
+    "case": "wrong-device-key",
+    "expectedError": "Unwrap"
+  },
+  {
+    "case": "swapped-chunks",
+    "expectedError": "CipherHash"
+  },
+  {
+    "case": "swapped-chunks-resigned",
+    "expectedError": "Decrypt"
+  },
+  {
+    "case": "out-of-order-index",
+    "expectedError": "Order"
+  },
+  {
+    "case": "corrupt-tag",
+    "expectedError": "CipherHash"
+  },
+  {
+    "case": "corrupt-tag-resigned",
+    "expectedError": "Decrypt"
+  },
+  {
+    "case": "wrong-signature",
+    "expectedError": "Signature"
+  },
+  {
+    "case": "bad-envelope-hash",
+    "expectedError": "EnvelopeHash"
+  },
+  {
+    "case": "modified-cipher-hash",
+    "expectedError": "EnvelopeHash"
+  },
+  {
+    "case": "modified-cipher-hash-resigned",
+    "expectedError": "CipherHash"
+  },
+  {
+    "case": "manifest-file-hash-mismatch",
+    "expectedError": "FileHash"
+  },
+  {
+    "case": "manifest-wrong-index",
+    "expectedError": "Decrypt"
+  },
+  {
+    "case": "truncated",
+    "expectedError": "Incomplete"
+  }
+]

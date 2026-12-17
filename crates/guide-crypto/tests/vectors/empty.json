@@ -1,0 +1,37 @@
+{
+  "aad1": null,
+  "envelope": {
+    "body": {
+      "cipherHashes": [],
+      "header": {
+        "chunkCount": 0,
+        "expiresAt": "2026-12-17T12:00:00Z",
+        "noncePrefix": "AQIDBAUGBwg",
+        "protocol": 1,
+        "recipientDeviceId": "22222222-2222-4222-8222-222222222222",
+        "recipientKeyVersion": 1,
+        "recipientUserId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+        "senderKeyVersion": 1,
+        "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "sizeBytes": 0,
+        "transferId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+      },
+      "sealedManifest": "BZUp0EPL0WdpMCy66J4jL9N0fb71fjDtC2zOWGL-d44bz9iThN8yg82q9HVUIVY03zcQ_06-naq09ABqG-fVJwEUvkvKuAdRzmu-JhOmyxYdqoHeWWZTgZIbBD0X3oxH9nBmiSjDUPfM3AuRuA-fNxNR1gQlguwNkA",
+      "wrappedKey": "vhT3z9DLKYFq0kSIxox8fCemK-ag3b7X9wYoxxH1aDFLeG6uezdsLA1UTJrKuPhrKiWZI4YMkKgvtQhQT_ag7rlcEc0MPmXwSL2Q4TkJpUFyYiOxq5A8V--7FkR-_eBFEcoi4r4s3mQ9CbyE7Wk9vDrtNa-6vf2AV06fQxEuzWDT96osKs9wNfjbrpHHFKOkv8RiVqKWgbs5F1zsHMRgnoTGokcw0FFDyusXeRqSYNh7xXuCIP42JyOADVErRJq15okAChBbB1HNWmpsPfKEfVKEa4GRq8Bm_Vfi6L2OkcU-1RhHrW_CgkLmQUHmmlZ3ZdDQkuoPiCp_nn3ow1BnIULwLQLrniyngGsl1V23eb08GyYe33U40Heu9NXPzDqw_ITfq9op0kiBK681WrElDzxo9cplK8AGiTmbxf43c4kT08ODl02Civuyd_L0hZCfy5ghRsNWYtZjuPUk6T_6S0kgPUEr3ieIoMFOk4i47rgGbM8_-35E0pxQ6Hsh4ySj"
+    },
+    "envelopeHash": "3coqNKXe8AUFXvp2ggGuVxn89TiW1FzlhVARG13K5ho",
+    "signature": "AQV7hu6gi_t_AtkC2Tminhwlm-sjAFlP6N5e7q_FRWVfSXWJdjGDehRo6OEJpSRD94we6YWWxOLevLt_bFbODw"
+  },
+  "fileName": "örnek rapor.bin",
+  "name": "empty",
+  "plaintext": "byte[i] = i mod 251",
+  "protocol": 1,
+  "recipientKey": "recipient",
+  "recipientWrapPublicKey": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA0MP_Ohj4Vc9DLoUTGDda-WxZDoBDPZtcoX18OEC9db31LFS__G9L3nODPuYDAV1ohzE8ATBQPlb4bVKAN9s8xnULKWdp_F-n5JbC_iDV9dJXiHW0nG9ZG4U7KKqIObLfFB7LuGkxi0ngwV0pwy75BbS2AS6YRg2NLmAsXj22RUqCTCxSHs8Rc9WEWm_m7HfoDRUC99I5PtXBylQLLMF4v2tq-ZB6tkwseF-uvvYs8duF4abM6LJTjrFgvOGfo-K8zjEgIGg1GLvEyxmk2aAVmrMVqi1kvCOUf7diiql8ToGcaILWgDuqCFzzWKEZwkJR6RagCMDmYChEJuMMyYGabjTXm4dvN-1jD75WOsgkXEKUiDG7iqHqc8gSIeJSNgHsBH_Zb4Y-4WIlJ0EKeksG7J3SgHmpwQFlbgooy4V93f-CMN6dj1JEIhD0fXr83gWcEnwDI5jkjTX6F3uYzNEqUtg2b_RQNYFtQrIFLjvKu71nAla9r9pEdH8b5OYmsGxXAgMBAAE",
+  "sealedChunks": [],
+  "senderKey": "sender",
+  "senderSignPublicKey": "UtpC0WNLVUrmQiU1DPhSxnH1rIsALWR9fEHzzJRQyBs",
+  "sizeBytes": 0,
+  "testDek": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI"
+}

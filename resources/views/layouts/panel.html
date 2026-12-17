@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>{% block title %}Yönetim{% endblock %} · GUIDE</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/guide.css">
+  <script src="/assets/panel.js" defer></script>
+</head>
+<body>
+  {%- from "panel::partials.ui" import icon %}
+  <a class="skip" href="#icerik">İçeriğe geç</a>
+  <header class="masthead">
+    <div class="wrap">
+      <a class="brand" href="/admin">{% include "panel::partials.logo" %}<b>GUIDE</b><span>Kurum İçi Güvenli Dosya Paylaşımı</span></a>
+      {% if admin %}
+      <div class="who">
+        <span>{{ admin.display_name }} · Yönetici</span>
+        <form method="POST" action="/admin/logout">{{ csrf_field() }}<button type="submit">{{ icon("logout") }}Çıkış</button></form>
+      </div>
+      {% endif %}
+    </div>
+  </header>
+  <div class="wrap"><div class="notice err" id="baglanti" role="alert" hidden><strong>{{ icon("warning") }}Bağlantı koptu</strong>Sunucuya ulaşılamıyor. Bağlantı gelene kadar kayıt gönderilemez; bağlantı gelince sayfayı yenileyin.</div></div>
+  {% block body %}
+  <div class="wrap layout">
+    <nav class="nav" aria-label="Yönetim menüsü">
+      <h2>İzleme</h2>
+      <ul>
+        <li><a href="/admin" {% if section == "overview" %}aria-current="page"{% endif %}>{{ icon("health-ready") }}Genel bakış</a></li>
+        <li><a href="/admin/transfers" {% if section == "transfers" %}aria-current="page"{% endif %}>{{ icon("route-store") }}Aktarımlar</a></li>
+        <li><a href="/admin/audit" {% if section == "audit" %}aria-current="page"{% endif %}>{{ icon("audit-log") }}Denetim izi</a></li>
+      </ul>
+      <h2>Yönetim</h2>
+      <ul>
+        <li><a href="/admin/users" {% if section == "users" %}aria-current="page"{% endif %}>{{ icon("user-group") }}Kullanıcılar</a></li>
+        <li><a href="/admin/devices" {% if section == "devices" %}aria-current="page"{% endif %}>{{ icon("device") }}Cihazlar</a></li>
+        <li><a href="/admin/settings" {% if section == "settings" %}aria-current="page"{% endif %}>{{ icon("settings") }}Güvenlik ve ayarlar</a></li>
+        <li><a href="/admin/service-keys" {% if section == "service_keys" %}aria-current="page"{% endif %}>{{ icon("service-key") }}Servis anahtarları</a></li>
+      </ul>
+    </nav>
+    <main id="icerik" tabindex="-1">
+      <p class="notice info" id="yukleniyor" role="status" hidden><strong>{{ icon("refresh") }}Yükleniyor</strong>İşlem sürüyor, lütfen bekleyin.</p>
+      {% if flash_ok %}<div class="notice ok" role="status"><strong>{{ icon("accept") }}İşlem tamamlandı</strong>{{ flash_ok }}</div>{% endif %}
+      {% if flash_err %}<div class="notice err" role="alert"><strong>{{ icon("warning") }}İşlem yapılamadı</strong>{{ flash_err }}</div>{% endif %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+  {% endblock %}
+  <footer class="wrap foot">GUIDE · Düğüm {{ node_id|default("—") }} · Tüm saatler yerel saatle gösterilir, kayıtlar UTC tutulur.</footer>
+</body>
+</html>

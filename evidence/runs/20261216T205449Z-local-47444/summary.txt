@@ -1,0 +1,8 @@
+GUIDE kabul koşusu 20261216T205449Z-local-47444
+komut: acceptance --case T04 --case T05B
+ağaç özeti: d6133eb87021de87a6e7df32070e2233be5939a8e463656da719dd93fba41284 (133 dosya)
+
+T04    KISMİ            İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil
+T05B   KISMİ            T05 ek: P2P aktarım ortasında kesilir → TCP, aynı transferId, doğru dosya
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil

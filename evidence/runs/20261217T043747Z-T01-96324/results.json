@@ -1,0 +1,36 @@
+{
+  "runId": "20261217T043747Z-T01-96324",
+  "command": "cargo test -p guide-system T01",
+  "startedAt": "2026-12-17T04:37:47.151436Z",
+  "endedAt": "2026-12-17T04:37:52.154681Z",
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "value": "6ae9cfd858165b787eaa6805c7977bf50274503d78fca617120456a89a9ed85f",
+    "files": 146
+  },
+  "environment": {
+    "os": "27.2.1",
+    "kernel": "Darwin 27.2.0 arm64",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "host": "127.0.0.1 (loopback)"
+  },
+  "exitCode": null,
+  "summary": {
+    "pass": 1,
+    "fail": 0,
+    "notRun": 0,
+    "partial": 0
+  },
+  "results": [
+    {
+      "case": "T01",
+      "title": "Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok",
+      "status": "GEÇTİ",
+      "error": null,
+      "partial": null,
+      "checks": 9,
+      "failedChecks": [],
+      "detail": "T01/result.json"
+    }
+  ]
+}

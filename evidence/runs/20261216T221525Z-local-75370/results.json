@@ -1,0 +1,126 @@
+{
+  "command": "acceptance --suite local --report",
+  "endedAt": "2026-12-16T22:25:08.09601Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": null,
+  "results": [
+    {
+      "case": "T01",
+      "checks": 9,
+      "detail": "T01/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok"
+    },
+    {
+      "case": "T02",
+      "checks": 24,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    },
+    {
+      "case": "T03",
+      "checks": 34,
+      "detail": "T03/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması"
+    },
+    {
+      "case": "T04",
+      "checks": 21,
+      "detail": "T04/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "aynı makinede loopback; iki gerçek cihaz/LAN değil",
+      "status": "KISMİ",
+      "title": "İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz"
+    },
+    {
+      "case": "T05",
+      "checks": 10,
+      "detail": "T05/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz"
+    },
+    {
+      "case": "T05B",
+      "checks": 17,
+      "detail": "T05B/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "aynı makinede loopback; iki gerçek cihaz/LAN değil",
+      "status": "KISMİ",
+      "title": "T05 ek: P2P aktarım ortasında kesilir → TCP, aynı transferId, doğru dosya"
+    },
+    {
+      "case": "T06",
+      "checks": 16,
+      "detail": "T06/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik"
+    },
+    {
+      "case": "T07",
+      "checks": 16,
+      "detail": "T07/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "TTL sınırı (enjekte saat) ve işçi durdurma"
+    },
+    {
+      "case": "T08",
+      "checks": 12,
+      "detail": "T08/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Bozuk parça: istemci yayınlamaz, makbuz yok"
+    },
+    {
+      "case": "T09",
+      "checks": 17,
+      "detail": "T09/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Ret, iptal, kira alma/yenileme/eşzamanlı kira, idempotent oluşturma"
+    }
+  ],
+  "runId": "20261216T221525Z-local-75370",
+  "startedAt": "2026-12-16T22:15:25.410983Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 2,
+    "pass": 8
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 137,
+    "value": "c27683c6743ebdffd07b8bb3fbbe0c935676ef81dd80a9e552f4be06fe156876"
+  }
+}

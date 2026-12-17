@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T193013Z-T09-20752
+komut: cargo test -p guide-system T09
+ağaç özeti: a7e216d52be9c4a5d13b882d7b58d2c24780797d6603596d00fc5de1d40cadb7 (113 dosya)
+
+T09    GEÇTİ            Ret, iptal, kira alma/yenileme/eşzamanlı kira, idempotent oluşturma

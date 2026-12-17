@@ -1,0 +1,16 @@
+GUIDE kabul koşusu 20261216T221525Z-local-75370
+komut: acceptance --suite local --report
+ağaç özeti: c27683c6743ebdffd07b8bb3fbbe0c935676ef81dd80a9e552f4be06fe156876 (137 dosya)
+
+T01    GEÇTİ            Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret
+T03    GEÇTİ            Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması
+T04    KISMİ            İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil
+T05    GEÇTİ            Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz
+T05B   KISMİ            T05 ek: P2P aktarım ortasında kesilir → TCP, aynı transferId, doğru dosya
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil
+T06    GEÇTİ            K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik
+T07    GEÇTİ            TTL sınırı (enjekte saat) ve işçi durdurma
+T08    GEÇTİ            Bozuk parça: istemci yayınlamaz, makbuz yok
+T09    GEÇTİ            Ret, iptal, kira alma/yenileme/eşzamanlı kira, idempotent oluşturma

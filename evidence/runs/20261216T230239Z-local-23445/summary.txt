@@ -1,0 +1,29 @@
+GUIDE kabul koşusu 20261216T230239Z-local-23445
+komut: acceptance --suite local --report
+ağaç özeti: 7096f257d482bb43a4cb4c5f5bf358a38668bfc022bc70f9d942f08c644b04bd (137 dosya)
+
+T01    GEÇTİ            Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret
+T03    GEÇTİ            Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması
+T04    KISMİ            İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil
+T05    GEÇTİ            Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz
+T05B   KISMİ            T05 ek: P2P aktarım ortasında kesilir → TCP, aynı transferId, doğru dosya
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil
+T06    GEÇTİ            K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik
+T07    GEÇTİ            TTL sınırı (enjekte saat) ve işçi durdurma
+T08    GEÇTİ            Bozuk parça: istemci yayınlamaz, makbuz yok
+T09    GEÇTİ            Ret, iptal, kira alma/yenileme/eşzamanlı kira, idempotent oluşturma
+T10    GEÇTİ            Yönetici API ile TTL/kota, eski TTL sabit, audit:verify + kontrol noktası, izole kopyada kurcalama tespiti
+T11    GEÇTİ            Yetki matrisi alt kümesi: yanlış cihaz, izin dışı CIDR, iptal edilmiş servis anahtarı, TLS 1.2, süresi dolmuş oturum
+T12    BAŞARISIZ        Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası
+        hata: giriş: ağ hatası: error sending request
+T13    BAŞARISIZ        Yerel: lsof örneklemesiyle yalnız loopback soketleri (paket yakalama yok)
+        ✗ tüm soketler loopback — beklenen: dış uç nokta yok | gerçekleşen: 199 örnek, 28 dış: ["UDP 192.0.2.190:51802", "UDP [fd7a:115c:a1e0::6c4f:be1d]:49888", "UDP [fd7a:115c:a1e0::6c4f:be1d]:62594", "UDP 192.0.2.190:64705", "UDP 192.0.2.190:51802"]
+        kısmi: root/pcap yok: DNS/STUN/telemetri paket düzeyinde gözlenmedi; yalnız 250 ms aralıklı lsof soket örneklemesi (kısa ömürlü UDP soketleri kaçabilir). Örnekleme kurulumdan ÖNCE başlar (sürücü ve başlattığı tüm süreçler); örneklenen akışlar: kurulum/kayıt, STORE aktarımı, mesaj, yönetim, P2P (loopback test bayrağı) ve TCP yedek yolu. DNS çağrısı yokluğu yalnız kod düzeyinde denetlendi (tests/guide no_dns_resolution_outside_configured_hosts)
+M01    GEÇTİ            Kişisel mesaj çevrimiçi/çevrimdışı
+M02    GEÇTİ            Grup: 3 üye, 4 cihaz
+M03    GEÇTİ            Üye çıkarılınca yeni mesaj ona sarılmaz
+M04    GEÇTİ            Bozuk imza / özet / alıcı kümesi reddi
+M05    GEÇTİ            Tam onay sonrası edge gövdesi silinir + imha kaydı
+M06    GEÇTİ            Yönetici içerik göremez

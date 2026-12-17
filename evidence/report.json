@@ -1,0 +1,440 @@
+{
+  "currentTreeDigest": "c128f53fea487ee9232551343469ec86cc6b08092aca449451ed45a769f3639f",
+  "generatedAt": "2026-12-16T22:42:00Z",
+  "runs": [
+    {
+      "kind": "bench",
+      "path": "artifacts/runs/20261216T224029Z-bench-soak-16551/summary.json",
+      "profile": "soak",
+      "run": "20261216T224029Z-bench-soak-16551",
+      "status": "ÇALIŞTIRILAMADI",
+      "summary": null,
+      "treeDigest": "c128f53fea487ee9232551343469ec86cc6b08092aca449451ed45a769f3639f"
+    },
+    {
+      "kind": "bench",
+      "path": "artifacts/runs/20261216T224029Z-bench-pi-full-16518/summary.json",
+      "profile": "pi-full",
+      "run": "20261216T224029Z-bench-pi-full-16518",
+      "status": "ÇALIŞTIRILAMADI",
+      "summary": null,
+      "treeDigest": "c128f53fea487ee9232551343469ec86cc6b08092aca449451ed45a769f3639f"
+    },
+    {
+      "kind": "bench",
+      "path": "artifacts/runs/20261216T223736Z-bench-smoke-13881/summary.json",
+      "profile": "smoke",
+      "run": "20261216T223736Z-bench-smoke-13881",
+      "status": "GEÇTİ",
+      "summary": {
+        "P2P": {
+          "receiveMs": null,
+          "routeReported": "P2P",
+          "sendMs": 1210,
+          "sha256Equal": true,
+          "state": "DELIVERED",
+          "throughputMbitS": 66.1,
+          "totalMs": 1211
+        },
+        "STORE": {
+          "receiveMs": 188,
+          "routeReported": "STORE",
+          "sendMs": 232,
+          "sha256Equal": true,
+          "state": "DELIVERED",
+          "throughputMbitS": 190.0,
+          "totalMs": 421
+        },
+        "TCP": {
+          "receiveMs": null,
+          "routeReported": "TCP",
+          "sendMs": 267,
+          "sha256Equal": true,
+          "state": "DELIVERED",
+          "throughputMbitS": 183.1,
+          "totalMs": 437
+        }
+      },
+      "treeDigest": "c128f53fea487ee9232551343469ec86cc6b08092aca449451ed45a769f3639f"
+    },
+    {
+      "command": "acceptance --suite local --report",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T221525Z-local-75370/results.json",
+      "run": "20261216T221525Z-local-75370",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 2,
+        "pass": 8
+      },
+      "treeDigest": "c27683c6743ebdffd07b8bb3fbbe0c935676ef81dd80a9e552f4be06fe156876"
+    },
+    {
+      "command": "cargo test -p guide-system T08",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T220855Z-T08-70791/results.json",
+      "run": "20261216T220855Z-T08-70791",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "f219ef658cf2515850ed6c2e5713ead1eb01b741c74271483e82fd0c0c221e6f"
+    },
+    {
+      "command": "cargo test -p guide-system T09",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T220825Z-T09-70791/results.json",
+      "run": "20261216T220825Z-T09-70791",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "f219ef658cf2515850ed6c2e5713ead1eb01b741c74271483e82fd0c0c221e6f"
+    },
+    {
+      "command": "cargo test -p guide-system T02",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T220753Z-T02-70791/results.json",
+      "run": "20261216T220753Z-T02-70791",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "f219ef658cf2515850ed6c2e5713ead1eb01b741c74271483e82fd0c0c221e6f"
+    },
+    {
+      "command": "cargo test -p guide-system T06",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T220713Z-T06-70791/results.json",
+      "run": "20261216T220713Z-T06-70791",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "f219ef658cf2515850ed6c2e5713ead1eb01b741c74271483e82fd0c0c221e6f"
+    },
+    {
+      "command": "cargo test -p guide-system T05",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T220658Z-T05-70791/results.json",
+      "run": "20261216T220658Z-T05-70791",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "f219ef658cf2515850ed6c2e5713ead1eb01b741c74271483e82fd0c0c221e6f"
+    },
+    {
+      "command": "cargo test -p guide-system T03",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T220647Z-T03-70791/results.json",
+      "run": "20261216T220647Z-T03-70791",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "f219ef658cf2515850ed6c2e5713ead1eb01b741c74271483e82fd0c0c221e6f"
+    },
+    {
+      "command": "cargo test -p guide-system T01",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T220624Z-T01-70791/results.json",
+      "run": "20261216T220624Z-T01-70791",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "f219ef658cf2515850ed6c2e5713ead1eb01b741c74271483e82fd0c0c221e6f"
+    },
+    {
+      "command": "acceptance --suite local --report",
+      "exitCode": 0,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T213438Z-local-57181/results.json",
+      "run": "20261216T213438Z-local-57181",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 5,
+        "pass": 15
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "cargo test -p guide-system T02",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T213427Z-T02-56290/results.json",
+      "run": "20261216T213427Z-T02-56290",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "cargo test -p guide-system T09",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T213358Z-T09-56290/results.json",
+      "run": "20261216T213358Z-T09-56290",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "cargo test -p guide-system T06",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T213316Z-T06-56290/results.json",
+      "run": "20261216T213316Z-T06-56290",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "cargo test -p guide-system T05",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T213258Z-T05-56290/results.json",
+      "run": "20261216T213258Z-T05-56290",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "cargo test -p guide-system T01",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T213254Z-T01-56290/results.json",
+      "run": "20261216T213254Z-T01-56290",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "cargo test -p guide-system T08",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T213148Z-T08-56290/results.json",
+      "run": "20261216T213148Z-T08-56290",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "cargo test -p guide-system T03",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T213118Z-T03-56290/results.json",
+      "run": "20261216T213118Z-T03-56290",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "acceptance --case T12 --case T02",
+      "exitCode": 0,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T212749Z-local-55417/results.json",
+      "run": "20261216T212749Z-local-55417",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 1,
+        "pass": 1
+      },
+      "treeDigest": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+    },
+    {
+      "command": "acceptance --suite local --report",
+      "exitCode": 0,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T211127Z-local-52144/results.json",
+      "run": "20261216T211127Z-local-52144",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 5,
+        "pass": 15
+      },
+      "treeDigest": "7d9e1f604fb6026f223212b3046cda9a9088f6bdc2b915c7218f65e9dc868197"
+    },
+    {
+      "command": "cargo test -p guide-system T01",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T210836Z-T01-50934/results.json",
+      "run": "20261216T210836Z-T01-50934",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "7d9e1f604fb6026f223212b3046cda9a9088f6bdc2b915c7218f65e9dc868197"
+    },
+    {
+      "command": "cargo test -p guide-system T02",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T210828Z-T02-50934/results.json",
+      "run": "20261216T210828Z-T02-50934",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "7d9e1f604fb6026f223212b3046cda9a9088f6bdc2b915c7218f65e9dc868197"
+    },
+    {
+      "command": "cargo test -p guide-system T05",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T210814Z-T05-50934/results.json",
+      "run": "20261216T210814Z-T05-50934",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "7d9e1f604fb6026f223212b3046cda9a9088f6bdc2b915c7218f65e9dc868197"
+    },
+    {
+      "command": "cargo test -p guide-system T08",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T210713Z-T08-50934/results.json",
+      "run": "20261216T210713Z-T08-50934",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "7d9e1f604fb6026f223212b3046cda9a9088f6bdc2b915c7218f65e9dc868197"
+    },
+    {
+      "command": "cargo test -p guide-system T03",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T210701Z-T03-50934/results.json",
+      "run": "20261216T210701Z-T03-50934",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "7d9e1f604fb6026f223212b3046cda9a9088f6bdc2b915c7218f65e9dc868197"
+    },
+    {
+      "command": "cargo test -p guide-system T09",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T210633Z-T09-50934/results.json",
+      "run": "20261216T210633Z-T09-50934",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "7d9e1f604fb6026f223212b3046cda9a9088f6bdc2b915c7218f65e9dc868197"
+    },
+    {
+      "command": "cargo test -p guide-system T06",
+      "exitCode": null,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T210533Z-T06-50934/results.json",
+      "run": "20261216T210533Z-T06-50934",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 1
+      },
+      "treeDigest": "7d9e1f604fb6026f223212b3046cda9a9088f6bdc2b915c7218f65e9dc868197"
+    },
+    {
+      "command": "acceptance --case T04 --case T05B",
+      "exitCode": 0,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T205449Z-local-47444/results.json",
+      "run": "20261216T205449Z-local-47444",
+      "summary": {
+        "fail": 0,
+        "notRun": 0,
+        "partial": 2,
+        "pass": 0
+      },
+      "treeDigest": "d6133eb87021de87a6e7df32070e2233be5939a8e463656da719dd93fba41284"
+    },
+    {
+      "command": "acceptance --case T04 --case T05B",
+      "exitCode": 1,
+      "kind": "acceptance",
+      "path": "artifacts/runs/20261216T205227Z-local-47081/results.json",
+      "run": "20261216T205227Z-local-47081",
+      "summary": {
+        "fail": 2,
+        "notRun": 0,
+        "partial": 0,
+        "pass": 0
+      },
+      "treeDigest": "aae1b6fcb397ff671d6204519a93a4d23e8948ad6e6cabb1de35fdbda8a17129"
+    }
+  ],
+  "tests": []
+}

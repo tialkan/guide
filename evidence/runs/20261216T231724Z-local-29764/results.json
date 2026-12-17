@@ -1,0 +1,46 @@
+{
+  "command": "acceptance --case T12 --case T13 --report",
+  "endedAt": "2026-12-16T23:19:51.774244Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 1,
+  "results": [
+    {
+      "case": "T12",
+      "checks": 17,
+      "detail": "T12/result.json",
+      "error": "giriş: ağ hatası: error sending request",
+      "failedChecks": [],
+      "partial": null,
+      "status": "BAŞARISIZ",
+      "title": "Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası"
+    },
+    {
+      "case": "T13",
+      "checks": 7,
+      "detail": "T13/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "root/pcap yok: DNS/STUN/telemetri paket düzeyinde gözlenmedi; yalnız 250 ms aralıklı lsof soket örneklemesi (kısa ömürlü UDP soketleri kaçabilir). Örnekleme kurulumdan ÖNCE başlar (sürücü ve başlattığı tüm süreçler); örneklenen akışlar: kurulum/kayıt, STORE aktarımı, mesaj, yönetim, P2P (loopback test bayrağı) ve TCP yedek yolu. DNS çağrısı yokluğu yalnız kod düzeyinde denetlendi (tests/guide no_dns_resolution_outside_configured_hosts)",
+      "status": "KISMİ",
+      "title": "Yerel: lsof örneklemesiyle yalnız loopback soketleri (paket yakalama yok)"
+    }
+  ],
+  "runId": "20261216T231724Z-local-29764",
+  "startedAt": "2026-12-16T23:17:24.11671Z",
+  "summary": {
+    "fail": 1,
+    "notRun": 0,
+    "partial": 1,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 137,
+    "value": "905534717cf151a45698e607a1f630529a0a41a31c978064006b64d493171a9d"
+  }
+}

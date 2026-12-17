@@ -1,0 +1,226 @@
+{
+  "command": "acceptance --suite local --report",
+  "endedAt": "2026-12-16T21:44:26.901787Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 0,
+  "results": [
+    {
+      "case": "T01",
+      "checks": 9,
+      "detail": "T01/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok"
+    },
+    {
+      "case": "T02",
+      "checks": 16,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    },
+    {
+      "case": "T03",
+      "checks": 34,
+      "detail": "T03/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması"
+    },
+    {
+      "case": "T04",
+      "checks": 17,
+      "detail": "T04/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "aynı makinede loopback; iki gerçek cihaz/LAN değil",
+      "status": "KISMİ",
+      "title": "İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz"
+    },
+    {
+      "case": "T05",
+      "checks": 10,
+      "detail": "T05/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz"
+    },
+    {
+      "case": "T05B",
+      "checks": 9,
+      "detail": "T05B/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "aynı makinede loopback; iki gerçek cihaz/LAN değil",
+      "status": "KISMİ",
+      "title": "T05 ek: P2P aktarım ortasında kesilir → TCP, aynı transferId, doğru dosya"
+    },
+    {
+      "case": "T06",
+      "checks": 16,
+      "detail": "T06/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik"
+    },
+    {
+      "case": "T07",
+      "checks": 16,
+      "detail": "T07/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "TTL sınırı (enjekte saat) ve işçi durdurma"
+    },
+    {
+      "case": "T08",
+      "checks": 12,
+      "detail": "T08/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Bozuk parça: istemci yayınlamaz, makbuz yok"
+    },
+    {
+      "case": "T09",
+      "checks": 17,
+      "detail": "T09/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Ret, iptal, kira alma/yenileme/eşzamanlı kira, idempotent oluşturma"
+    },
+    {
+      "case": "T10",
+      "checks": 11,
+      "detail": "T10/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yönetici API ile TTL/kota, eski TTL sabit, audit:verify + kontrol noktası, izole kopyada kurcalama tespiti"
+    },
+    {
+      "case": "T11",
+      "checks": 11,
+      "detail": "T11/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yetki matrisi alt kümesi: yanlış cihaz, izin dışı CIDR, iptal edilmiş servis anahtarı, TLS 1.2, süresi dolmuş oturum"
+    },
+    {
+      "case": "T12",
+      "checks": 14,
+      "detail": "T12/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "YEREL PROVA: aynı makinede iki edge süreci; gerçek iki Pi ve arşivden dönüş, eşzamanlı kota ve yarım yazım bu sürücüde yok",
+      "status": "KISMİ",
+      "title": "Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası"
+    },
+    {
+      "case": "T13",
+      "checks": 3,
+      "detail": "T13/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "root/pcap yok: DNS/STUN/telemetri paket düzeyinde gözlenmedi; yalnız 250 ms aralıklı lsof soket örneklemesi (kısa ömürlü UDP soketleri kaçabilir). Örnekleme kurulum ve kayıttan SONRA başlar; örneklenen akışlar: STORE aktarımı (alıcı WS'siz), mesaj, yönetim. TCP yedek yolu ve P2P bu koşuda yok",
+      "status": "KISMİ",
+      "title": "Yerel: lsof örneklemesiyle yalnız loopback soketleri (paket yakalama yok)"
+    },
+    {
+      "case": "M01",
+      "checks": 6,
+      "detail": "M01/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Kişisel mesaj çevrimiçi/çevrimdışı"
+    },
+    {
+      "case": "M02",
+      "checks": 5,
+      "detail": "M02/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Grup: 3 üye, 4 cihaz"
+    },
+    {
+      "case": "M03",
+      "checks": 6,
+      "detail": "M03/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Üye çıkarılınca yeni mesaj ona sarılmaz"
+    },
+    {
+      "case": "M04",
+      "checks": 5,
+      "detail": "M04/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Bozuk imza / özet / alıcı kümesi reddi"
+    },
+    {
+      "case": "M05",
+      "checks": 4,
+      "detail": "M05/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "M05'in TTL kolu bu sürücüde yok (yalnız tam onay sonrası temizlik)",
+      "status": "KISMİ",
+      "title": "Tam onay sonrası edge gövdesi silinir + imha kaydı"
+    },
+    {
+      "case": "M06",
+      "checks": 6,
+      "detail": "M06/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yönetici içerik göremez"
+    }
+  ],
+  "runId": "20261216T213438Z-local-57181",
+  "startedAt": "2026-12-16T21:34:38.09587Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 5,
+    "pass": 15
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 133,
+    "value": "97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e"
+  }
+}

@@ -1,0 +1,70 @@
+# Yedek ve kurtarma (kılavuz 9)
+
+## Ne yedeklenir, ne yedeklenmez
+
+| İçerik | Yönetim yedeğinde (`backup:create`) | Not |
+|---|---|---|
+| Kullanıcılar, cihazlar, açık anahtarlar, politika, izinler, denetim zinciri | evet (tutarlı `VACUUM INTO`, şifreli) | |
+| Şifreli aktarım kuyruğu (parçalar), mesaj gövdeleri | **hayır** | geri yüklemede açık hata olarak işaretlenir |
+| Edge anahtar dosyaları (`/etc/guide/*.key`, `pki/server.key`) | hayır | ayrı anahtar kurtarma prosedürü (aşağıda) |
+| Kök CA anahtarı | hayır, edge'de hiç yok | çevrimdışı ortamın kendi yedeği |
+
+Yedek dosyası şifrelidir. Anahtar 32 ham bayt ya da en az 12 karakterlik bir paroladır (Argon2id).
+Dosya 0600 izniyle yazılır.
+
+## Yedek alma (çevrimiçi)
+
+```sh
+sudo head -c 32 /dev/urandom | sudo tee /etc/guide/backup.key >/dev/null   # yalnız ilk kez
+sudo chown root:guide /etc/guide/backup.key && sudo chmod 0640 /etc/guide/backup.key
+sudo /opt/guide/current/ops/backup.sh                    # → /var/lib/guide/backups/guide-<UTC>.gbk (+ .sha256, checkpoints-<UTC>.tar.gz)
+```
+
+`backup.sh` servisi durdurmaz; `backup:create` yazıcı kilidi almaz (ADR 0008). Yedeği, `.sha256`
+dosyasını ve kontrol noktası arşivini düğüm dışına kopyalayın. Zamanlama için
+`/etc/cron.d/guide-backup` dosyasına şu satır yazılır:
+`15 2 * * * root /opt/guide/current/ops/backup.sh --keep 14`.
+
+## Geri yükleme
+
+```sh
+sudo systemctl stop guide-edge                                   # backup:restore yazıcı kilidi ister
+sudo bash -c 'set -a; . /etc/guide/guide.env; set +a; cd /var/lib/guide; runuser -u guide -- /opt/guide/current/bin/guide-edge backup:restore --in /var/lib/guide/backups/guide-<UTC>.gbk --key-file /etc/guide/backup.key'
+sudo systemctl start guide-edge
+```
+
+Geri yükleme sırasında:
+- Tüm oturumlar ve yenileme belirteçleri iptal edilir.
+- Açık aktarımlar ve silinmemiş mesajlar `RESTORED_WITHOUT_DATA` olur. Elde olmayan kuyruk kayıtları
+  açık hata olarak görünür; sessizce kaybolmaz.
+- Silinen içerik ve süresi bitmiş izinler geri gelmez.
+
+Dış kontrol noktası yedekten ileride ise `audit:verify --checkpoint` başarısız olur. Bu beklenen
+durumdur: kayıp aralık görünür kalır.
+
+**Doğrulama kaydı (17.12.2026, macOS arm64, `APP_ENV=production`):**
+- Çalışan `serve` sırasında `backup:create` 434 229 baytlık şifreli yedek yazdı.
+- `serve` çalışırken `backup:restore` kilit nedeniyle reddedildi (beklenen davranış).
+- SIGTERM ile kapanmadan sonra `backup:restore` başarılı oldu: `{"sessionsRevoked":0,...}`.
+- Pi üzerinde ÇALIŞTIRILAMADI.
+
+## Anahtar kurtarma prosedürü (ayrı korunur)
+
+Aşağıdaki dosyalar yönetim yedeğinden **ayrı** saklanır: iki ayrı mühürlü USB ve kasada kâğıt kayıt.
+
+| Dosya | Kaybolursa |
+|---|---|
+| `/etc/guide/backup.key` | yedekler açılamaz |
+| `/etc/guide/audit.key` | yeni kontrol noktası imzalanır; eskiler eski açık anahtarla doğrulanır |
+| `/etc/guide/pki/issuing-ca.key` | yeni ara CA kesilir (operations.md) |
+| `/var/lib/guide/pki/server.key` | yeni sunucu sertifikası kesilir |
+| `APP_KEY` (`/etc/guide/guide.env`) | panel oturumları düşer |
+| kök CA dizini | tüm zincir yeniden kurulur; tüm cihazlar yeniden kayıt olur |
+
+Cihazların özel anahtarları yalnız cihazlardadır (Anahtar Zinciri, Secret Service, Credential
+Manager). Edge'de kurtarılamaz. Kaybolan cihaz yeni kayıt koduyla yeniden kaydolur (ADR 0008).
+
+## Göç öncesi yedek ve geri dönüş provası
+
+`install.sh` yeni sürümde göçten önce `pre-migrate-<sürüm>-<UTC>.gbk` alır ve yolu
+`/var/lib/guide/backups/LAST_PRE_MIGRATION` dosyasına yazar. Geri dönüş: [rollback.md](rollback.md).

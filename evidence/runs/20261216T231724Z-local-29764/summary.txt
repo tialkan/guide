@@ -1,0 +1,8 @@
+GUIDE kabul koşusu 20261216T231724Z-local-29764
+komut: acceptance --case T12 --case T13 --report
+ağaç özeti: 905534717cf151a45698e607a1f630529a0a41a31c978064006b64d493171a9d (137 dosya)
+
+T12    BAŞARISIZ        Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası
+        hata: giriş: ağ hatası: error sending request
+T13    KISMİ            Yerel: lsof örneklemesiyle yalnız loopback soketleri (paket yakalama yok)
+        kısmi: root/pcap yok: DNS/STUN/telemetri paket düzeyinde gözlenmedi; yalnız 250 ms aralıklı lsof soket örneklemesi (kısa ömürlü UDP soketleri kaçabilir). Örnekleme kurulumdan ÖNCE başlar (sürücü ve başlattığı tüm süreçler); örneklenen akışlar: kurulum/kayıt, STORE aktarımı, mesaj, yönetim, P2P (loopback test bayrağı) ve TCP yedek yolu. DNS çağrısı yokluğu yalnız kod düzeyinde denetlendi (tests/guide no_dns_resolution_outside_configured_hosts)

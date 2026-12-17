@@ -1,0 +1,6 @@
+GUIDE kabul koşusu 20261216T203607Z-T07-43780
+komut: acceptance --case T07
+ağaç özeti: 5af238793d01cb8d4e9d822d31a01c5941bd84f1a83572a94371caa031c98a75 (130 dosya)
+
+T07    BAŞARISIZ        TTL sınırı (enjekte saat) ve işçi durdurma
+        hata: edge 30 sn içinde hazır olmadı (son yanıt: {"code":"unavailable","requestId":"2ff55c20-e442-427e-89f4-f98e936142eb","retryable":true})

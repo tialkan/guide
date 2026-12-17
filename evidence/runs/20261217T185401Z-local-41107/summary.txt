@@ -1,0 +1,7 @@
+GUIDE kabul koşusu 20261217T185401Z-local-41107
+komut: acceptance --suite local --report
+ağaç özeti: bbdb64c463b5dee1f2b82b51066e6d156aade3315fcc08c15cd328e40531066b (155 dosya)
+
+T01    GEÇTİ            Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret
+T03    GEÇTİ            Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması

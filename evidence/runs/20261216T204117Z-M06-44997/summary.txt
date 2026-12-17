@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T204117Z-M06-44997
+komut: acceptance --case M06
+ağaç özeti: ad3600929ecf1f29a9ed918a53db5cd26b4ad1e57ac7ea6b34c105743e649c8c (131 dosya)
+
+M06    GEÇTİ            Yönetici içerik göremez

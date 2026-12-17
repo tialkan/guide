@@ -1,0 +1,76 @@
+{
+  "at": "2026-12-17T17:23:16Z",
+  "layers": [
+    {
+      "layer": "Yerel prototip",
+      "notes": [
+        "kabul koşusu artifacts/runs/20261217T170541Z-local-20282",
+        "T04 KISMİ yerel kapsamda kabul (loopback): aynı makinede loopback; iki gerçek cihaz/LAN değil",
+        "T12 KISMİ yerel kapsamda kabul (YEREL PROVA): YEREL PROVA: aynı makinede iki edge süreci, gerçek iki Pi değil; eşzamanlı kota ve yarım yazım süreç içi edge testinde (gerçek süreç öldürme yarım parça anında hedeflenmedi)",
+        "test-unit geçti (güncel kaynak)",
+        "test-contracts geçti (güncel kaynak)",
+        "test-integration geçti (güncel kaynak)",
+        "test-controls geçti (güncel kaynak)",
+        "bench smoke geçti: artifacts/runs/20261216T223736Z-bench-smoke-13881",
+        "bench smoke eski kaynaktan (bilgi; zorunlu değil)",
+        "guide-edge_0.1.0_arm64.tar.gz (imzasız (SHA256SUMS))",
+        "GUIDE_0.1.0_macos_arm64.zip (ad-hoc (codesign -s -), notarize edilmemiş — TEST PAKETİ)"
+      ],
+      "reasons": [
+        "T13 KISMİ: root/pcap yok: DNS/STUN/telemetri paket düzeyinde gözlenmedi; yalnız 250 ms aralıklı lsof soket örneklemesi (kısa ömürlü UDP soketleri kaçabilir). Örnekleme kurulumdan ÖNCE başlar (sürücü ve başlattığı tüm süreçler); örneklenen akışlar: kurulum/kayıt, STORE aktarımı, mesaj, yönetim, P2P (loopback test bayrağı) ve TCP yedek yolu. DNS çağrısı yokluğu yalnız kod düzeyinde denetlendi (tests/guide no_dns_resolution_outside_configured_hosts)"
+      ],
+      "status": "başarısız"
+    },
+    {
+      "layer": "Hedef platformlar",
+      "notes": [
+        "guide-edge_0.1.0_amd64.tar.gz (imzasız (SHA256SUMS))",
+        "guide-desktop_0.1.0_amd64.deb (imzasız — TEST PAKETİ)",
+        "GUIDE_0.1.0_linux_x86_64.tar.gz (imzasız — TEST PAKETİ)",
+        "GUIDE_0.1.0_windows_x86_64.zip (imzasız (Authenticode yok) — TEST PAKETİ; SmartScreen uyarısı beklenir)",
+        "Pi 5 kanıtı: artifacts/pi/evidence.json"
+      ],
+      "reasons": [
+        "T04 hedef bölümü yok: aynı makinede loopback; iki gerçek cihaz/LAN değil",
+        "T12 hedef bölümü yok: YEREL PROVA: aynı makinede iki edge süreci, gerçek iki Pi değil; eşzamanlı kota ve yarım yazım süreç içi edge testinde (gerçek süreç öldürme yarım parça anında hedeflenmedi)",
+        "GUIDE_0.1.0_linux_x86_64.tar.gz: imzasız — TEST PAKETİ",
+        "GUIDE_0.1.0_macos_arm64.dmg: ad-hoc (codesign -s -), notarize edilmemiş — TEST PAKETİ",
+        "GUIDE_0.1.0_macos_arm64.zip: ad-hoc (codesign -s -), notarize edilmemiş — TEST PAKETİ",
+        "GUIDE_0.1.0_windows_x86_64.msi: imzasız (Authenticode yok) — TEST PAKETİ",
+        "GUIDE_0.1.0_windows_x86_64.zip: imzasız (Authenticode yok) — TEST PAKETİ; SmartScreen uyarısı beklenir",
+        "guide-desktop_0.1.0_amd64.deb: imzasız — TEST PAKETİ",
+        "guide-edge_0.1.0_amd64.tar.gz: imzasız (SHA256SUMS)",
+        "guide-edge_0.1.0_arm64.tar.gz: imzasız (SHA256SUMS)",
+        "T12 KISMİ YEREL PROVA: aynı makinede iki edge süreci, gerçek iki Pi değil; eşzamanlı kota ve yarım yazım süreç içi edge testinde (gerçek süreç öldürme yarım parça anında hedeflenmedi)",
+        "T14 çalıştırılmadı (gerçek iki düğüm / hedef cihazlar)",
+        "üç platformda kur/aç/aktar/güncelle/kaldır kanıtı yok (artifacts/desktop/platform-tests.json)"
+      ],
+      "status": "başarısız"
+    },
+    {
+      "layer": "Araştırma",
+      "notes": [],
+      "reasons": [
+        "bench pi-full ÇALIŞTIRILAMADI: pi-full hedef donanım ister (Raspberry Pi 5 8 GB + NVMe, LAN üzerinde iki gerçek istemci); bu makine: Darwin 27.2.0 arm64 (artifacts/runs/20261216T224029Z-bench-pi-full-16518)",
+        "T16 çalıştırılamadı (ölçüm yok)",
+        "T17 çalıştırılamadı (ölçüm yok)",
+        "T18 çalıştırılamadı (ölçüm yok)",
+        "T19 çalıştırılamadı (ölçüm yok)"
+      ],
+      "status": "çalıştırılamadı"
+    },
+    {
+      "layer": "Kurum pilotu",
+      "notes": [
+        "açık bulgular: docs/security/findings.md"
+      ],
+      "reasons": [
+        "T15 çalıştırılamadı; kurum yetkisi ve işletim incelemesi kaydı yok"
+      ],
+      "status": "çalıştırılamadı"
+    }
+  ],
+  "scope": "full",
+  "treeDigest": "8574239c2f19e064722c719ba4bd62d80e3663ba7e15fc37f7fdbe8fd65a3770",
+  "version": "0.1.0"
+}

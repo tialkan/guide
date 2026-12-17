@@ -1,0 +1,3 @@
+{% from "panel::partials.ui" import icon, tag, empty %}<div class="table-wrap"><table><thead><tr><th scope="col">İşlem</th><th scope="col">Durum</th><th scope="col">Rota</th><th scope="col" class="num">Boyut</th><th scope="col">Son değişim</th><th scope="col">Süre sonu</th></tr></thead><tbody>
+{% for t in rows %}<tr><td class="mono">{{ t.reference }}</td><td>{{ tag(t.tone, t.state, t.icon) }}</td><td>{% if t.route_icon %}<span class="with-ico">{{ icon(t.route_icon) }}{{ t.route }}</span>{% else %}{{ t.route }}{% endif %}</td><td class="num">{{ t.size }}</td><td>{{ t.updated }}</td><td>{{ t.expires }}</td></tr>
+{% endfor %}</tbody></table></div>

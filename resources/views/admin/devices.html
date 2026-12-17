@@ -1,0 +1,40 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Cihazlar{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+<div class="page-head"><div><h1>Cihazlar</h1><p class="lead">Onay bekleyenler, kayıt kodu ve iptal</p></div></div>
+{% if failed %}{% include "panel::partials.failed" %}{% else %}
+{% if code %}
+<section class="panel" aria-labelledby="kod-baslik"><h2 id="kod-baslik">{{ icon("enrollment-code") }}Kayıt kodu · {{ code.user }}</h2>
+<div class="notice warn" role="status"><strong>Yalnız bir kez gösterilir</strong>Bu kod sunucuda yalnız özet olarak tutulur; bu sayfadan ayrıldığınızda yeniden görüntülenemez. Kullanıcıya ayrı kanaldan iletin. Son geçerlilik: {{ code.expires }}.</div>
+<p class="secret" aria-label="Kayıt kodu">{{ code.code }}</p></section>
+{% endif %}
+<section class="panel" aria-labelledby="bekleyen"><h2 id="bekleyen">Onay bekleyen cihazlar</h2>
+<div class="notice info"><strong>{{ icon("fingerprint") }}Onaydan önce parmak izini karşılaştırın</strong>Çalışanın kendi ekranında (masaüstü uygulaması · Cihaz bilgisi) görünen <b>anahtar parmak izini</b> telefon veya yüz yüze gibi ayrı bir kanaldan isteyin ve aşağıya eksiksiz yazın. Sunucudaki izle birebir eşleşmezse cihaz onaylanmaz. Bu sayfadaki kısaltılmış iz yalnız doğru cihazı bulmanız içindir; kopyalayıp yapıştırmayın.</div>
+{% if pending %}
+<div class="table-wrap"><table><thead><tr><th scope="col">Cihaz</th><th scope="col">Kullanıcı</th><th scope="col">Durum</th><th scope="col">Sunucudaki iz</th><th scope="col">Kayıt</th><th scope="col">Doğrula ve onayla</th></tr></thead><tbody>
+{% for d in pending %}<tr><td>{{ d.name }}</td><td class="mono">{{ d.username }}</td><td>{{ tag(d.tone, d.status_label, d.icon) }}</td><td class="mono">{{ d.key_hint }} (v{{ d.key_version }})</td><td>{{ d.created }}</td>
+<td><form class="row-actions" method="POST" action="/admin/devices/{{ d.id }}/approve">{{ csrf_field() }}
+<label for="fp-{{ d.id }}">{{ icon("fingerprint") }}Çalışanın ekranındaki iz (zorunlu)</label>
+<input id="fp-{{ d.id }}" name="key_fingerprint" required autocomplete="off" spellcheck="false" class="mono">
+<button type="submit">{{ icon("accept") }}Eşleşiyorsa onayla</button></form>
+<form method="POST" action="/admin/devices/{{ d.id }}/revoke">{{ csrf_field() }}<button type="submit" class="danger">{{ icon("reject") }}Reddet / iptal et</button></form></td></tr>
+{% endfor %}</tbody></table></div>
+{% else %}{{ empty("Onay bekleyen cihaz yok.") }}{% endif %}</section>
+
+<section class="panel" aria-labelledby="kayit"><h2 id="kayit">{{ icon("enrollment-code") }}Kayıt kodu üret</h2>
+{% if eligible %}
+<form class="form inline" method="POST" action="/admin/enrollments">{{ csrf_field() }}
+<div><label for="user_id">Kullanıcı</label><select id="user_id" name="user_id" required>{% for u in eligible %}<option value="{{ u.id }}">{{ u.label }}</option>{% endfor %}</select></div>
+<div class="actions"><button type="submit">{{ icon("enrollment-code") }}Tek kullanımlık kod üret</button></div></form>
+<p class="hint">Kod 15 dakika geçerlidir ve bir kez kullanılabilir.</p>
+{% else %}<div class="empty"><span class="empty-art" aria-hidden="true"></span><p>Kayıt kodu üretilebilecek etkin kullanıcı yok. Önce <a href="/admin/users">kullanıcı oluşturun</a>.</p></div>{% endif %}</section>
+
+<section class="panel" aria-labelledby="tum"><h2 id="tum">Kayıtlı cihazlar</h2>
+{% if others %}
+<div class="table-wrap"><table><thead><tr><th scope="col">Cihaz</th><th scope="col">Kullanıcı</th><th scope="col">Durum</th><th scope="col">Anahtar</th><th scope="col">Onay</th><th scope="col">İşlem</th></tr></thead><tbody>
+{% for d in others %}<tr><td>{{ d.name }}</td><td class="mono">{{ d.username }}</td><td>{{ tag(d.tone, d.status_label, d.icon) }}</td><td class="mono">{{ d.key_hint }} (v{{ d.key_version }})</td><td>{{ d.approved }}</td>
+<td>{% if d.status == "ACTIVE" %}<form method="POST" action="/admin/devices/{{ d.id }}/revoke">{{ csrf_field() }}<button type="submit" class="danger">{{ icon("cancel") }}İptal et</button></form>{% else %}—{% endif %}</td></tr>
+{% endfor %}</tbody></table></div>
+{% else %}{{ empty("Henüz onaylanmış veya iptal edilmiş cihaz yok.") }}{% endif %}</section>
+{% endif %}
+{% endblock %}

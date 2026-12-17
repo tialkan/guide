@@ -1,0 +1,10 @@
+GUIDE kabul koşusu 20261216T205111Z-T04-46927
+komut: acceptance --case T04
+ağaç özeti: be45e0c5076343ba7b9818287614eba4352edef7f6b30adcacfe0389b1bf82a9 (133 dosya)
+
+T04    BAŞARISIZ        İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz
+        ✗ 10 MB: alice (sender) seçili ICE çifti ve kanal sayaçları — beklenen: yerel çift, kanal baytı ≥ 10000000 | gerçekleşen: null:null (null) ↔ null:null (null) kanal gönderilen=null alınan=null ice gönderilen=null alınan=null parça=null sonuç=null
+        ✗ 10 MB: bob (recipient) seçili ICE çifti ve kanal sayaçları — beklenen: yerel çift, kanal baytı ≥ 10000000 | gerçekleşen: null:null (null) ↔ null:null (null) kanal gönderilen=null alınan=null ice gönderilen=null alınan=null parça=null sonuç=null
+        ✗ 100 MB: alice (sender) seçili ICE çifti ve kanal sayaçları — beklenen: yerel çift, kanal baytı ≥ 100000000 | gerçekleşen: null:null (null) ↔ null:null (null) kanal gönderilen=null alınan=null ice gönderilen=null alınan=null parça=null sonuç=null
+        ✗ 100 MB: bob (recipient) seçili ICE çifti ve kanal sayaçları — beklenen: yerel çift, kanal baytı ≥ 100000000 | gerçekleşen: null:null (null) ↔ null:null (null) kanal gönderilen=null alınan=null ice gönderilen=null alınan=null parça=null sonuç=null
+        kısmi: aynı makinede loopback; iki gerçek cihaz/LAN değil

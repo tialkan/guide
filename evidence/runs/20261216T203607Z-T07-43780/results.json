@@ -1,0 +1,36 @@
+{
+  "command": "acceptance --case T07",
+  "endedAt": "2026-12-16T20:36:41.562018Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 1,
+  "results": [
+    {
+      "case": "T07",
+      "checks": 0,
+      "detail": "T07/result.json",
+      "error": "edge 30 sn içinde hazır olmadı (son yanıt: {\"code\":\"unavailable\",\"requestId\":\"2ff55c20-e442-427e-89f4-f98e936142eb\",\"retryable\":true})",
+      "failedChecks": [],
+      "partial": null,
+      "status": "BAŞARISIZ",
+      "title": "TTL sınırı (enjekte saat) ve işçi durdurma"
+    }
+  ],
+  "runId": "20261216T203607Z-T07-43780",
+  "startedAt": "2026-12-16T20:36:07.23349Z",
+  "summary": {
+    "fail": 1,
+    "notRun": 0,
+    "partial": 0,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 130,
+    "value": "5af238793d01cb8d4e9d822d31a01c5941bd84f1a83572a94371caa031c98a75"
+  }
+}

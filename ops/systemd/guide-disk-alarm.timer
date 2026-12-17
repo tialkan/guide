@@ -1,0 +1,9 @@
+[Unit]
+Description=GUIDE disk alarmı (5 dakikada bir)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

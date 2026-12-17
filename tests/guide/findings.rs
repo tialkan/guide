@@ -1,0 +1,641 @@
+//! Last findings round: F-06, F-07, F-14, F-15, F-17, F-18, F-21, F-27.
+
+use laravel::testing::prelude::*;
+use serde_json::json;
+
+use crate::support::World;
+
+fn node() -> Application {
+    app::testing::node()
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// F-27: `/me` carries the organisation P2P policy; the administrator may only narrow it.
+#[laravel::test(app = node)]
+async fn me_carries_the_p2p_policy_and_it_only_narrows(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let me = alice.client.get("/api/v1/me").await;
+    me.expect(200);
+    let policy = &me.json()["p2pPolicy"];
+    assert_eq!(
+        policy["allowedCidrs"],
+        json!(guide_contracts::DEFAULT_PRIVATE_CIDRS),
+        "empty allow-list: ADR 0006 default"
+    );
+    assert_eq!(policy["allowMdns"], false);
+    // The admin session has no device: no policy.
+    assert!(world.admin.get("/api/v1/me").await.json().get("p2pPolicy").is_none());
+
+    let version = world.admin.get("/api/v1/admin/settings").await.json()["version"]
+        .as_i64()
+        .unwrap();
+    let outside = world
+        .admin
+        .patch(
+            "/api/v1/admin/settings",
+            json!({"expectedVersion": version, "p2pCidrs": ["8.8.8.0/24"]}),
+        )
+        .await;
+    outside.expect(400);
+    assert_eq!(outside.code(), "p2p_cidr_outside_allowed");
+    let wider = world
+        .admin
+        .patch(
+            "/api/v1/admin/settings",
+            json!({"expectedVersion": version, "p2pCidrs": ["10.0.0.0/7"]}),
+        )
+        .await;
+    wider.expect(400);
+    world
+        .admin
+        .patch(
+            "/api/v1/admin/settings",
+            json!({"expectedVersion": version, "p2pCidrs": ["127.0.0.0/8", "10.20.0.0/16"], "p2pAllowMdns": true}),
+        )
+        .await
+        .expect(200);
+    let policy = alice.client.get("/api/v1/me").await.json()["p2pPolicy"].clone();
+    assert_eq!(policy["allowedCidrs"], json!(["127.0.0.0/8", "10.20.0.0/16"]));
+    assert_eq!(policy["allowMdns"], true);
+    assert_eq!(policy["version"], version + 1);
+
+    // Narrowing the edge allow-list later drops P2P entries outside it (never kept wider).
+    let version = version + 1;
+    world
+        .admin
+        .patch(
+            "/api/v1/admin/settings",
+            json!({"expectedVersion": version, "allowedCidrs": ["127.0.0.0/8"]}),
+        )
+        .await
+        .expect(200);
+    let policy = alice.client.get("/api/v1/me").await.json()["p2pPolicy"].clone();
+    assert_eq!(policy["allowedCidrs"], json!(["127.0.0.0/8"]));
+}
+
+/// F-06: retention settings are bounded; the worker archives the expired audit period under a
+/// signed close, the remaining chain still verifies and keeps growing, and disposal records
+/// are removed only after their period (never by a plain DELETE).
+#[laravel::test(app = node)]
+async fn retention_archives_audit_periods_and_keeps_disposal_records_for_their_period(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let bob = world.member("bob").await;
+    let delivered = crate::transfers::create(&alice, &bob, 10).await;
+    let id = delivered.transfer_id.to_string();
+    let version = world.admin.get("/api/v1/admin/settings").await.json()["version"]
+        .as_i64()
+        .unwrap();
+    let short = world
+        .admin
+        .patch(
+            "/api/v1/admin/settings",
+            json!({"expectedVersion": version, "auditRetentionDays": 30}),
+        )
+        .await;
+    short.expect(400);
+    assert_eq!(short.code(), "invalid_audit_retention");
+    world
+        .admin
+        .patch(
+            "/api/v1/admin/settings",
+            json!({"expectedVersion": version, "disposalRetentionDays": 100}),
+        )
+        .await
+        .expect(400);
+    let view = world.admin.get("/api/v1/admin/settings").await.json();
+    assert_eq!(view["auditRetentionDays"], 1095);
+    assert_eq!(view["disposalRetentionDays"], 1095);
+
+    let now = app::services::support::now_ms();
+    laravel::db::query!(
+        "INSERT INTO disposal_records (subject_kind, transfer_id, method, objects, bytes, verified, result, created_at)
+         VALUES ('transfer', 'tx-old', 'unlink', 1, 1, 1, 'ok', {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+    laravel::db::query!("UPDATE transfers SET state = 'DELIVERED', terminal_at = {now} WHERE id = {id}")
+        .update()
+        .await
+        .unwrap();
+    laravel::db::query!(
+        "INSERT INTO receipts (transfer_id, envelope_hash, recipient_device_id, key_version, receipt, received_at)
+         VALUES ({id}, 'h', {bob.device_id}, 1, '{{}}', {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+    assert!(
+        laravel::db::query!("DELETE FROM disposal_records")
+            .delete()
+            .await
+            .is_err(),
+        "append-only without a permit"
+    );
+    assert!(
+        laravel::db::query!("DELETE FROM receipts").delete().await.is_err(),
+        "append-only without a permit"
+    );
+    assert!(
+        laravel::db::query!("DELETE FROM audit_events WHERE seq = 1")
+            .delete()
+            .await
+            .is_err(),
+        "no period covers it"
+    );
+
+    // Within the period nothing moves.
+    let kept = app::services::retention::enforce(now + 1000 * DAY_MS).await.unwrap();
+    assert_eq!(kept, app::services::retention::RetentionReport::default());
+    let before = laravel::db::query!("SELECT MAX(seq) FROM audit_events")
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap();
+
+    let report = app::services::retention::enforce(now + 1096 * DAY_MS).await.unwrap();
+    assert_eq!(report.audit_archived, Some((1, before)));
+    assert_eq!(report.disposal_records_removed, 1);
+    assert_eq!(report.receipts_removed, 1);
+    // The transfer itself stays readable; its receipt is gone; the worker still runs cleanly.
+    let seen = bob.client.get(&format!("/api/v1/transfers/{id}")).await;
+    seen.expect(200);
+    assert_eq!(seen.json()["state"], "DELIVERED");
+    bob.client
+        .get(&format!("/api/v1/transfers/{id}/receipt"))
+        .await
+        .expect(404);
+    app::transfers::cleanup::run_once().await.unwrap();
+    // A second pass right away closes no new period (at most one per day).
+    let again = app::services::retention::enforce(now + 1096 * DAY_MS).await.unwrap();
+    assert_eq!(again.audit_archived, None);
+    let archive = app::services::support::data_dir()
+        .join("audit-archive")
+        .join(format!("period-{:012}-{before:012}.jsonl", 1));
+    assert_eq!(
+        std::fs::read_to_string(&archive).unwrap().lines().count() as i64,
+        before
+    );
+    let first = laravel::db::query!("SELECT MIN(seq) FROM audit_events")
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, before + 1, "the close event and later rows stay");
+    let verified = app::services::audit::verify(None).await.unwrap();
+    assert!(verified.ok(), "{:?}", verified.problems);
+    assert_eq!(verified.archived_to, Some(before));
+
+    world.member("carol").await;
+    app::services::audit::checkpoint().await.unwrap();
+    assert!(app::services::audit::verify(None).await.unwrap().ok());
+    // A forged period (wrong signature) breaks verification.
+    laravel::db::query!(
+        "INSERT INTO audit_periods (first_seq, last_seq, last_hash, archive_sha256, signature, key_id, closed_at)
+         VALUES ({before} + 1, {before} + 2, 'x', 'y', 'AAAA', 'AAAA', 0)"
+    )
+    .insert()
+    .await
+    .unwrap();
+    assert!(!app::services::audit::verify(None).await.unwrap().ok());
+}
+
+/// F-07: `audit:checkpoint --export-dir` refuses a missing target, writes atomically, checks
+/// continuity of what is already there; `audit:verify --checkpoint-dir` checks every file.
+#[laravel::test(app = node)]
+async fn checkpoints_are_exported_off_node_and_verified_as_a_set(app: Application) {
+    let world = World::new(&app).await;
+    world.member("alice").await;
+    let target = app::testing::fresh_dir();
+    app.command(&format!("audit:checkpoint --export-dir {}", target.display()))
+        .await
+        .assert_failed();
+    assert!(!target.exists(), "the target is never created");
+    std::fs::create_dir_all(&target).unwrap();
+    app.command(&format!("audit:checkpoint --export-dir {}", target.display()))
+        .await
+        .assert_successful();
+    world.member("bob").await;
+    app.command(&format!("audit:checkpoint --export-dir {}", target.display()))
+        .await
+        .assert_successful();
+    let files: Vec<_> = std::fs::read_dir(&target).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(files.len(), 2);
+    assert!(
+        files.iter().all(|f| f.extension().unwrap() == "json"),
+        "no temporary file left"
+    );
+    app.command(&format!("audit:verify --checkpoint-dir {}", target.display()))
+        .await
+        .assert_successful();
+
+    // A foreign or altered checkpoint in the target: export and verification refuse.
+    let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+    doc["headHash"] = json!("AAAA");
+    std::fs::write(target.join("000000000001.json"), doc.to_string()).unwrap();
+    app.command(&format!("audit:verify --checkpoint-dir {}", target.display()))
+        .await
+        .assert_failed();
+    app.command(&format!("audit:checkpoint --export-dir {}", target.display()))
+        .await
+        .assert_failed();
+    std::fs::write(target.join("000000000001.json"), "{not json").unwrap();
+    app.command(&format!("audit:verify --checkpoint-dir {}", target.display()))
+        .await
+        .assert_failed();
+}
+
+async fn settings_patch(world: &World, body: serde_json::Value) {
+    let version = world.admin.get("/api/v1/admin/settings").await.json()["version"]
+        .as_i64()
+        .unwrap();
+    let mut body = body;
+    body["expectedVersion"] = json!(version);
+    world.admin.patch("/api/v1/admin/settings", body).await.expect(200);
+}
+
+/// F-14: `directory_scope = same_group` hides and refuses recipients outside the sender's
+/// group on every path (directory, new transfer, conversation), not only in the listing.
+#[laravel::test(app = node)]
+async fn same_group_scope_refuses_recipients_outside_the_group(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let bob = world.member("bob").await;
+    let carol = world.member("carol").await;
+    assert_eq!(
+        alice
+            .client
+            .get("/api/v1/directory")
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "default scope: all"
+    );
+    let bad = world.admin.get("/api/v1/admin/settings").await.json()["version"]
+        .as_i64()
+        .unwrap();
+    world
+        .admin
+        .patch(
+            "/api/v1/admin/settings",
+            json!({"expectedVersion": bad, "directoryScope": "everyone"}),
+        )
+        .await
+        .expect(400);
+    settings_patch(&world, json!({"directoryScope": "same_group"})).await;
+
+    // No group yet: nobody is reachable.
+    assert!(
+        alice
+            .client
+            .get("/api/v1/directory")
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let refused = alice
+        .client
+        .post(
+            "/api/v1/transfers",
+            json!({"recipientDeviceId": bob.device_id, "sizeBytes": 10, "recipientKeyVersion": 1}),
+        )
+        .await;
+    refused.expect(404);
+    alice
+        .client
+        .post(
+            "/api/v1/conversations",
+            json!({"kind": "DIRECT", "memberUserIds": [bob.user_id]}),
+        )
+        .await
+        .expect(404);
+    alice
+        .client
+        .get(&format!("/api/v1/devices/{}/keys/1", bob.device_id))
+        .await
+        .expect(404);
+
+    for (member, group) in [(&alice, "Muhasebe"), (&bob, "muhasebe"), (&carol, "hukuk")] {
+        world
+            .admin
+            .patch(
+                &format!("/api/v1/admin/users/{}", member.user_id),
+                json!({"directoryGroup": group}),
+            )
+            .await
+            .expect(200);
+    }
+    let alice = crate::support::Member {
+        client: world.node.client(Some(&alice.identity)).login("alice").await,
+        ..alice
+    };
+    let listed = alice.client.get("/api/v1/directory").await.json();
+    let ids: Vec<_> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["deviceId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec![bob.device_id.clone()]);
+    crate::transfers::create(&alice, &bob, 10).await;
+    alice
+        .client
+        .post(
+            "/api/v1/transfers",
+            json!({"recipientDeviceId": carol.device_id, "sizeBytes": 10, "recipientKeyVersion": 1}),
+        )
+        .await
+        .expect(404);
+    alice
+        .client
+        .post(
+            "/api/v1/conversations",
+            json!({"kind": "DIRECT", "memberUserIds": [carol.user_id]}),
+        )
+        .await
+        .expect(404);
+    alice
+        .client
+        .get(&format!("/api/v1/devices/{}/keys/1", carol.device_id))
+        .await
+        .expect(404);
+    alice
+        .client
+        .get(&format!("/api/v1/devices/{}/keys/1", bob.device_id))
+        .await
+        .expect(200);
+    // Bob moves to another group: the existing transfer keeps his key verifiable for alice.
+    world
+        .admin
+        .patch(
+            &format!("/api/v1/admin/users/{}", bob.user_id),
+            json!({"directoryGroup": "hukuk"}),
+        )
+        .await
+        .expect(200);
+    alice
+        .client
+        .get(&format!("/api/v1/devices/{}/keys/1", bob.device_id))
+        .await
+        .expect(200);
+    assert!(
+        alice
+            .client
+            .get("/api/v1/directory")
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// F-15: keyset pages on /transfers, /admin/users and /admin/devices; filters before the
+/// limit; requests without paging keep the bare array.
+#[laravel::test(app = node)]
+async fn list_endpoints_page_with_cursor_and_keep_the_bare_array(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let bob = world.member("bob").await;
+    for _ in 0..3 {
+        crate::transfers::create(&alice, &bob, 10).await;
+    }
+    assert_eq!(
+        alice
+            .client
+            .get("/api/v1/transfers")
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let first = alice.client.get("/api/v1/transfers?limit=2").await.json();
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    let cursor = first["nextCursor"].as_str().unwrap().to_string();
+    let second = alice
+        .client
+        .get(&format!("/api/v1/transfers?limit=2&cursor={cursor}"))
+        .await
+        .json();
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["nextCursor"].is_null());
+    let mut seen: Vec<_> = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second["items"].as_array().unwrap())
+        .map(|t| t["transferId"].clone())
+        .collect();
+    seen.dedup();
+    assert_eq!(seen.len(), 3);
+    let incoming = alice
+        .client
+        .get("/api/v1/transfers?direction=incoming&limit=1")
+        .await
+        .json();
+    assert!(incoming["items"].as_array().unwrap().is_empty() && incoming["nextCursor"].is_null());
+    assert_eq!(
+        bob.client
+            .get("/api/v1/transfers?direction=incoming&limit=5")
+            .await
+            .json()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    alice.client.get("/api/v1/transfers?cursor=garbage").await.expect(400);
+
+    assert_eq!(
+        world
+            .admin
+            .get("/api/v1/admin/users")
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let users = world.admin.get("/api/v1/admin/users?limit=2").await.json();
+    assert_eq!(users["items"].as_array().unwrap().len(), 2);
+    let rest = world
+        .admin
+        .get(&format!(
+            "/api/v1/admin/users?limit=2&cursor={}",
+            users["nextCursor"].as_str().unwrap()
+        ))
+        .await
+        .json();
+    assert_eq!(rest["items"].as_array().unwrap().len(), 1);
+    let devices = world.admin.get("/api/v1/admin/devices?limit=1").await.json();
+    assert_eq!(devices["items"].as_array().unwrap().len(), 1);
+    let more = world
+        .admin
+        .get(&format!(
+            "/api/v1/admin/devices?limit=1&cursor={}",
+            devices["nextCursor"].as_str().unwrap()
+        ))
+        .await
+        .json();
+    assert_eq!(more["items"].as_array().unwrap().len(), 1);
+    assert_ne!(more["items"][0]["id"], devices["items"][0]["id"]);
+    assert!(more["nextCursor"].is_null());
+}
+
+/// F-17 (negative): locking a user fails their open transfers with USER_LOCKED and ends the
+/// session; the locked account can neither continue nor log in.
+#[laravel::test(app = node)]
+async fn locking_a_user_fails_their_open_transfers(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let bob = world.member("bob").await;
+    let t = crate::transfers::create(&alice, &bob, 10).await;
+    world
+        .admin
+        .patch(
+            &format!("/api/v1/admin/users/{}", alice.user_id),
+            json!({"status": "LOCKED"}),
+        )
+        .await
+        .expect(200);
+    let seen = bob
+        .client
+        .get(&format!("/api/v1/transfers/{}", t.transfer_id))
+        .await
+        .json();
+    assert_eq!(seen["state"], "FAILED");
+    assert_eq!(seen["reason"], "USER_LOCKED");
+    alice
+        .client
+        .get(&format!("/api/v1/transfers/{}", t.transfer_id))
+        .await
+        .expect(401);
+    let again = world
+        .node
+        .client(Some(&alice.identity))
+        .post(
+            "/api/v1/auth/login",
+            json!({"username": "alice", "password": crate::support::PASSWORD}),
+        )
+        .await;
+    assert!(
+        again.status == 401 || again.status == 403 || again.status == 423,
+        "locked login refused: {}",
+        again.status
+    );
+    alice
+        .client
+        .post(
+            "/api/v1/transfers",
+            json!({"recipientDeviceId": bob.device_id, "sizeBytes": 10, "recipientKeyVersion": 1}),
+        )
+        .await
+        .expect(401);
+}
+
+/// F-18: at most eight signaling sockets per user; the ninth upgrade is refused with 429.
+#[laravel::test(app = node)]
+async fn websocket_connections_are_limited_per_user(app: Application) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let mut open = Vec::new();
+    for _ in 0..app::signaling::MAX_CONNECTIONS_PER_USER {
+        open.push(crate::transfers::ws_connect(&world.node, &alice).await);
+    }
+    let tls = alice.client.connect().await.unwrap();
+    let mut request = "wss://localhost/api/v1/ws".into_client_request().unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", alice.client.token.as_deref().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    match tokio_tungstenite::client_async(request, tls).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => assert_eq!(response.status(), 429),
+        other => panic!("ninth socket must be refused: {:?}", other.map(|_| ())),
+    }
+    drop(open.pop());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let _again = crate::transfers::ws_connect(&world.node, &alice).await;
+}
+
+/// F-19: the API grants no cross-origin access (no CORS headers, preflight or simple request).
+#[laravel::test(app = node)]
+async fn the_api_answers_no_cross_origin_request(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let token = format!("Bearer {}", alice.client.token.as_deref().unwrap());
+    let _ = token;
+    let simple = alice
+        .client
+        .send("GET", "/api/v1/me", &[("origin", "https://evil.example")], Vec::new())
+        .await;
+    simple.expect(200);
+    let preflight = alice
+        .client
+        .send(
+            "OPTIONS",
+            "/api/v1/me",
+            &[
+                ("origin", "https://evil.example"),
+                ("access-control-request-method", "GET"),
+            ],
+            Vec::new(),
+        )
+        .await;
+    for response in [&simple, &preflight] {
+        assert!(
+            response.headers.get("access-control-allow-origin").is_none(),
+            "{:?}",
+            response.headers
+        );
+    }
+}
+
+/// F-21: `.env` stays out of the repository and the example names no external service and
+/// every GUIDE_* variable the edge reads.
+#[test]
+fn env_files_stay_local_and_the_example_is_current() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ignore = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert!(ignore.lines().any(|l| l.trim() == ".env"), ".env must be ignored");
+    assert!(
+        !ignore.lines().any(|l| l.trim() == "!.env"),
+        ".env must not be re-included"
+    );
+    let example = std::fs::read_to_string(root.join(".env.example")).unwrap();
+    let keys: Vec<&str> = example
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
+        .collect();
+    for prefix in [
+        "REVERB_", "VITE_", "RESEND_", "TELNYX_", "SLACK_", "AWS_", "SQS_", "OTEL_", "REDIS_", "INERTIA_",
+    ] {
+        assert!(
+            !keys.iter().any(|k| k.starts_with(prefix)),
+            "external service key {prefix}* in .env.example"
+        );
+    }
+    assert!(!example.contains("sentry"), "no external telemetry endpoint");
+    let config = std::fs::read_to_string(root.join("src/config/guide.rs")).unwrap();
+    for name in config
+        .split("#[env(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+    {
+        assert!(keys.contains(&name), "{name} missing from .env.example");
+    }
+}

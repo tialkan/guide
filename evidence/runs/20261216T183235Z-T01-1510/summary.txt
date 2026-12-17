@@ -1,0 +1,6 @@
+GUIDE kabul koşusu 20261216T183235Z-T01-1510
+komut: acceptance --case T01
+ağaç özeti: ffce1850475c802a90ff331326fcc03cd316656209dd2edb60bde3eaf6a84f41 (97 dosya)
+
+T01    BAŞARISIZ        Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok
+        hata: sqlite3: Parse error in 3rd command line argument: unable to open database file (14)

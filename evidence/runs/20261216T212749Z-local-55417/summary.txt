@@ -1,0 +1,7 @@
+GUIDE kabul koşusu 20261216T212749Z-local-55417
+komut: acceptance --case T12 --case T02
+ağaç özeti: 97ea819b22cf3ef91482497fac60cc11956b033097b8fd24a6354c2484ab022e (133 dosya)
+
+T12    KISMİ            Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası
+        kısmi: YEREL PROVA: aynı makinede iki edge süreci; gerçek iki Pi ve arşivden dönüş, eşzamanlı kota ve yarım yazım bu sürücüde yok
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret

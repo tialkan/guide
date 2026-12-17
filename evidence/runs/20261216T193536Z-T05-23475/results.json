@@ -1,0 +1,34 @@
+{
+  "command": "cargo test -p guide-system T05",
+  "endedAt": "2026-12-16T19:36:15.830178Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": null,
+  "results": [
+    {
+      "case": "T05",
+      "checks": 10,
+      "detail": "T05/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz"
+    }
+  ],
+  "runId": "20261216T193536Z-T05-23475",
+  "startedAt": "2026-12-16T19:35:36.769964Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "pass": 1
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 115,
+    "value": "bfecc4339b2a11b9d75e8ff52527ce2bb9a3c73fbbd548c8fc07b8833cd63797"
+  }
+}

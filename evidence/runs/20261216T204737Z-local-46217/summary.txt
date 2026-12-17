@@ -1,0 +1,8 @@
+GUIDE kabul koşusu 20261216T204737Z-local-46217
+komut: acceptance --case T10 --case T11 --case T12
+ağaç özeti: 3acb1bde1a4286619847743c9e80bbbd2d3fe7bf4ab7ac42a55e4683218ac575 (132 dosya)
+
+T10    GEÇTİ            Yönetici API ile TTL/kota, eski TTL sabit, audit:verify + kontrol noktası, izole kopyada kurcalama tespiti
+T11    GEÇTİ            Yetki matrisi alt kümesi: yanlış cihaz, izin dışı CIDR, iptal edilmiş servis anahtarı, TLS 1.2, süresi dolmuş oturum
+T12    KISMİ            Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası
+        kısmi: YEREL PROVA: aynı makinede iki edge süreci; gerçek iki Pi ve arşivden dönüş, eşzamanlı kota ve yarım yazım bu sürücüde yok

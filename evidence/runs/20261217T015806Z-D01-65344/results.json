@@ -1,0 +1,36 @@
+{
+  "command": "acceptance --case D01 --report",
+  "endedAt": "2026-12-17T01:58:30.818754Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 0,
+  "results": [
+    {
+      "case": "D01",
+      "checks": 28,
+      "detail": "D01/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Masaüstü (guide-desktop worker) uçtan uca: sihirbaz, onay, dosya, makbuz, kişisel/grup mesaj, çıkış"
+    }
+  ],
+  "runId": "20261217T015806Z-D01-65344",
+  "startedAt": "2026-12-17T01:58:06.809567Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 0,
+    "pass": 1
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 140,
+    "value": "adfc261bbc4f8d1d03ce610c19e97894c4741863e0d36020adccd7096da39038"
+  }
+}

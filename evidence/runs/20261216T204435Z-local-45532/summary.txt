@@ -1,0 +1,13 @@
+GUIDE kabul koşusu 20261216T204435Z-local-45532
+komut: acceptance --case T10 --case T11 --case T12 --case T13
+ağaç özeti: 7ad02cf43e2b3a58498d8feaf43cd9bad8e589dc5048bf269261c08613af8447 (132 dosya)
+
+T10    BAŞARISIZ        Yönetici API ile TTL/kota, eski TTL sabit, audit:verify + kontrol noktası, izole kopyada kurcalama tespiti
+        hata: sqlite3: Error in 2nd command line argument: audit log is append-only
+T11    BAŞARISIZ        Yetki matrisi alt kümesi: yanlış cihaz, izin dışı CIDR, iptal edilmiş servis anahtarı, TLS 1.2, süresi dolmuş oturum
+        ✗ gönderici alıcı zarfını indiremez (yalnız hedef cihaz) — beklenen: 403/404 | gerçekleşen: 200
+T12    BAŞARISIZ        Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası
+        ✗ ikinci teslim yok — beklenen: hata (terminal) | gerçekleşen: Ok
+        kısmi: YEREL PROVA: aynı makinede iki edge süreci; gerçek iki Pi ve arşivden dönüş, eşzamanlı kota ve yarım yazım bu sürücüde yok
+T13    KISMİ            Yerel: lsof örneklemesiyle yalnız loopback soketleri (paket yakalama yok)
+        kısmi: root/pcap yok: DNS/STUN/telemetri paket düzeyinde gözlenmedi; yalnız 250 ms aralıklı lsof soket örneklemesi (kısa ömürlü UDP soketleri kaçabilir). P2P akışı bu koşuda yok (T04 ayrı)

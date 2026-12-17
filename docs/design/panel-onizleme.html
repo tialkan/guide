@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Genel bakış · GUIDE (tasarım önizlemesi)</title>
+<link rel="stylesheet" href="/docs/design/onizleme.css"></head>
+<body>
+<header class="masthead"><div class="wrap">
+<a class="brand" href="#"><svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8C9.6 4.4 6.8 5.4 4 6.1L4 10.2C4 15.1 6.6 18.3 12 21.2C17.4 18.3 20 15.1 20 10.2L20 6.1C17.2 5.4 14.4 4.4 12 2.8Z"/><path d="M8.125 9H13.125A1.5 1.5 0 0 1 13.125 12H11.25A1.5 1.5 0 0 0 11.25 15H15.875"/><path d="M8.125 9L8.125 9" stroke-width="2.25"/><path d="M15.875 15L15.875 15" stroke-width="2.25"/></g></svg><b>GUIDE</b><span>Kurum İçi Güvenli Dosya Paylaşımı</span></a>
+<div class="who"><span>Sistem Yöneticisi · Yönetici</span><form><button type="button">Çıkış</button></form></div>
+</div></header>
+<div class="wrap layout">
+<nav class="nav" aria-label="Yönetim menüsü">
+<h2>İzleme</h2><ul><li><a href="#" aria-current="page">Genel bakış</a></li><li><a href="#">Aktarımlar</a></li><li><a href="#">Denetim izi</a></li></ul>
+<h2>Yönetim</h2><ul><li><a href="#">Kullanıcılar</a></li><li><a href="#">Cihazlar</a></li><li><a href="#">Güvenlik ve ayarlar</a></li><li><a href="#">Servis anahtarları</a></li></ul>
+</nav>
+<main>
+<div class="notice info"><strong>Tasarım önizlemesi</strong>Bu sayfa örnek verilerle hazırlanmış statik bir görünümdür; panel gerçek API'ye bağlandığında aynı bileşenleri kullanır.</div>
+<div class="page-head"><div><h1>Genel bakış</h1><p class="lead">Düğüm guide-01 · Son ölçüm 16.12.2026 18:42:05</p></div>
+<div class="actions"><button class="secondary" type="button">Yenile</button></div></div>
+<dl class="stats">
+<div class="stat"><dt>Etkin cihaz</dt><dd>12</dd></div>
+<div class="stat"><dt>Kuyrukta</dt><dd>3 <small>· 1,24 GB</small></dd></div>
+<div class="stat"><dt>En eski bekleyen</dt><dd>4 sa <small>12 dk</small></dd></div>
+<div class="stat"><dt>P2P / TCP</dt><dd>%86 <small>/ %14</small></dd></div>
+<div class="stat"><dt>Disk boş</dt><dd>812 <small>GB · %87</small></dd></div>
+<div class="stat"><dt>CPU / RAM</dt><dd>%7 <small>/ 1,1 GiB</small></dd></div>
+<div class="stat"><dt>Sıcaklık</dt><dd>Ölçülemiyor</dd></div>
+<div class="stat"><dt>Temizlik gecikmesi</dt><dd>14 <small>sn</small></dd></div>
+</dl>
+<section class="panel"><h2>Son aktarımlar</h2>
+<div class="table-wrap"><table><thead><tr><th>İşlem</th><th>Durum</th><th>Rota</th><th class="num">Boyut</th><th>Son değişim</th><th>Süre sonu</th></tr></thead><tbody>
+<tr><td class="mono">7f3a…c21e</td><td><span class="tag ok">Teslim edildi</span></td><td>P2P</td><td class="num">10,0 MB</td><td>18:40</td><td>—</td></tr>
+<tr><td class="mono">b9d0…41fa</td><td><span class="tag info">Kuyrukta</span></td><td>Depola</td><td class="num">100,0 MB</td><td>18:12</td><td>17.12.2026 18:12</td></tr>
+<tr><td class="mono">0c55…9e03</td><td><span class="tag warn">Gönderici bekleniyor</span></td><td>TCP</td><td class="num">1,0 GB</td><td>17:58</td><td>17.12.2026 17:58</td></tr>
+<tr><td class="mono">e117…a6b2</td><td><span class="tag err">Süresi doldu</span></td><td>Depola</td><td class="num">4,2 MB</td><td>15.12.2026</td><td>15.12.2026 09:00</td></tr>
+<tr><td class="mono">5ab8…07cd</td><td><span class="tag mute">İptal edildi</span></td><td>—</td><td class="num">0 B</td><td>14.12.2026</td><td>—</td></tr>
+</tbody></table></div></section>
+<section class="panel"><h2>Yeni kullanıcı</h2>
+<form class="form"><div><label for="u">Kullanıcı adı</label><input id="u" value="a.yilmaz"><p class="hint">Küçük harf, rakam ve nokta.</p></div>
+<div><label for="d">Görünen ad</label><input id="d" aria-invalid="true" value=""><p class="field-error">Görünen ad zorunludur.</p></div>
+<div><label for="r">Rol</label><select id="r"><option>Kullanıcı</option><option>Yönetici</option></select></div>
+<div class="actions"><button type="button">Kullanıcıyı oluştur</button><button type="button" class="secondary">Vazgeç</button></div></form></section>
+</main></div>
+<footer class="wrap foot">GUIDE · Düğüm guide-01 · Tüm saatler yerel saatle gösterilir, kayıtlar UTC tutulur.</footer>
+</body></html>

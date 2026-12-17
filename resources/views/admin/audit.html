@@ -1,0 +1,32 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Denetim izi{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+<div class="page-head"><div><h1>Denetim izi</h1><p class="lead">Salt okunur · maskeli · dosya adı ve içerik yok</p></div></div>
+{% if failed %}{% include "panel::partials.failed" %}{% else %}
+<section class="panel" aria-labelledby="zincir"><h2 id="zincir">Zincir durumu</h2>
+{% if chain %}
+{% if chain.ok %}<p>{{ tag("ok", "Tutarlı", "audit-verified") }} {{ chain.events }} olay{% if chain.checkpoint %} · son kontrol noktası #{{ chain.checkpoint }}{% endif %} · doğrulama {{ chain.at }}</p>
+{% else %}<div class="notice err" role="alert"><strong>{{ icon("status-integrity-failed") }}Tutarsızlık bulundu</strong>{{ chain.problems }} sorun. Ayrıntı için sunucuda <code>guide-edge audit:verify</code> çalıştırın.</div>{% endif %}
+{% else %}<p>Zincir doğrulaması tüm kaydı okur; bu nedenle yalnız istek üzerine çalışır (sonuç 1 dakika saklanır).</p>{% endif %}
+<form method="GET" action="/admin/audit"><input type="hidden" name="verify" value="1"><button type="submit" class="secondary">{{ icon("audit-verified") }}Zinciri şimdi doğrula</button></form>
+</section>
+<form class="form inline" method="GET" action="/admin/audit" aria-label="Denetim filtresi">
+<div><label for="from">Başlangıç</label><input id="from" name="from" type="date" value="{{ filters.from|default('', true) }}"></div>
+<div><label for="to">Bitiş</label><input id="to" name="to" type="date" value="{{ filters.to|default('', true) }}"></div>
+<div><label for="type">Olay</label><select id="type" name="type"><option value="">Tümü</option>{% for t in types %}<option value="{{ t }}" {% if t == filters.type %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></div>
+<div><label for="result">Sonuç</label><select id="result" name="result"><option value="">Tümü</option><option value="ok" {% if filters.result == "ok" %}selected{% endif %}>Başarılı</option><option value="denied" {% if filters.result == "denied" %}selected{% endif %}>Reddedildi</option></select></div>
+<div><label for="transfer">İşlem referansı</label><input id="transfer" name="transfer" class="mono" value="{{ filters.transfer }}" autocomplete="off" spellcheck="false"></div>
+<div class="actions"><button type="submit">{{ icon("filter") }}Filtrele</button><a class="btn secondary" href="/admin/audit">{{ icon("cancel") }}Temizle</a></div>
+</form>
+<p></p>
+{% if items %}
+<div class="table-wrap"><table><thead><tr><th scope="col" class="num">Sıra</th><th scope="col">Zaman</th><th scope="col">Olay</th><th scope="col">Sonuç</th><th scope="col">Aktör</th><th scope="col">Cihaz</th><th scope="col">İşlem</th><th scope="col">Neden</th></tr></thead><tbody>
+{% for e in items %}<tr><td class="num">{{ e.seq }}</td><td>{{ e.at }}</td><td class="mono">{{ e.type }}</td><td>{% if e.result == "ok" %}{{ tag(e.tone, "Başarılı", "accept") }}{% elif e.result == "denied" %}{{ tag(e.tone, "Reddedildi", "reject") }}{% else %}{{ tag(e.tone, e.result) }}{% endif %}</td><td class="mono">{{ e.actor }}</td><td class="mono">{{ e.device }}</td><td class="mono">{{ e.transfer }}</td><td class="mono">{{ e.reason }}</td></tr>
+{% endfor %}</tbody></table></div>
+<p class="meta">Maskeli değerler takma kimliktir (anonim değildir). Kayıtlar değiştirilemez.</p>
+{% else %}{% if filters.type or filters.result or filters.transfer or filters.from or filters.to or paged %}{{ empty("Bu filtreyle eşleşen kayıt yok.") }}{% else %}{{ empty("Henüz denetim kaydı yok.") }}{% endif %}{% endif %}
+{% set q = "from=" ~ (filters.from|default("", true)|urlencode) ~ "&to=" ~ (filters.to|default("", true)|urlencode) ~ "&type=" ~ (filters.type|urlencode) ~ "&result=" ~ (filters.result|urlencode) ~ "&transfer=" ~ (filters.transfer|urlencode) %}
+<div class="pager">{% if paged %}<a href="/admin/audit?{{ q }}">« En yeniye dön</a>{% else %}<span></span>{% endif %}
+{% if next %}<a href="/admin/audit?{{ q }}&amp;before={{ next }}" rel="next">Daha eski »</a>{% endif %}</div>
+{% endif %}
+{% endblock %}

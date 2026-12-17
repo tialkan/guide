@@ -1,0 +1,18 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Aktarımlar{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+<div class="page-head"><div><h1>Aktarımlar</h1><p class="lead">Maskeli liste · dosya adı, içerik ve kişi bilgisi gösterilmez</p></div></div>
+{% if failed %}{% include "panel::partials.failed" %}{% else %}
+<form class="form inline" method="GET" action="/admin/transfers" aria-label="Aktarım filtresi">
+  <div><label for="state">Durum</label><select id="state" name="state"><option value="">Tümü</option>{% for s in states %}<option value="{{ s.value }}" {% if s.value == state %}selected{% endif %}>{{ s.label }}</option>{% endfor %}</select></div>
+  <div><label for="route">Rota</label><select id="route" name="route"><option value="">Tümü</option>
+    <option value="P2P" {% if route == "P2P" %}selected{% endif %}>P2P</option><option value="TCP" {% if route == "TCP" %}selected{% endif %}>TCP</option><option value="STORE" {% if route == "STORE" %}selected{% endif %}>Depola</option></select></div>
+  <div class="actions"><button type="submit">{{ icon("filter") }}Filtrele</button><a class="btn secondary" href="/admin/transfers">{{ icon("cancel") }}Temizle</a></div>
+</form>
+<p></p>
+{% if items %}{% with rows = items %}{% include "panel::partials.transfer_rows" %}{% endwith %}
+{% else %}{% if state or route or paged %}{{ empty("Bu filtreyle eşleşen aktarım yok.") }}{% else %}{{ empty("Henüz aktarım yok.") }}{% endif %}{% endif %}
+<div class="pager">{% if paged %}<a href="/admin/transfers?state={{ state|urlencode }}&amp;route={{ route|urlencode }}">« En yeniye dön</a>{% else %}<span></span>{% endif %}
+{% if next %}<a href="/admin/transfers?state={{ state|urlencode }}&amp;route={{ route|urlencode }}&amp;before={{ next|urlencode }}">Daha eski »</a>{% endif %}</div>
+{% endif %}
+{% endblock %}

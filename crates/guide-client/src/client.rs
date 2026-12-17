@@ -1,0 +1,2090 @@
+//! High-level client facade: the entry points a CLI or desktop GUI calls.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use guide_contracts::*;
+use guide_crypto::DeviceKeys;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::api::{ApiClient, Direction};
+use crate::error::{ClientError, Result};
+use crate::fsutil::{now_rfc3339, parse_rfc3339};
+use crate::journal::{Journal, JournalEntry, Stage};
+use crate::keystore::{
+    ITEM_DEVICE_KEYS, ITEM_DEVICE_KEYS_PREVIOUS, ITEM_ENROLLMENT_ID, ITEM_POLL_SECRET, ITEM_REFRESH, ITEM_TLS_CSR_NEXT,
+    ITEM_TLS_KEY, ITEM_TLS_KEY_NEXT, KeyStore,
+};
+use crate::localstore::{
+    LocalDirection, LocalRecord, LocalState, LocalStore, SenderTrust, StoredMessage, TransferMeta,
+};
+use crate::messaging::{self, Approvals, Me, SyncReport};
+use crate::profile::{Config, Profile, TrustDecision, TrustStore};
+use crate::publish;
+use crate::recv::{self, ChunkSource};
+use crate::spool;
+use crate::transport::{DirectOutcome, DirectTransport};
+use crate::{backoff, tls, ws};
+
+mod direct;
+
+/// Progress/lifecycle events for UIs.
+// `DirectPath` carries the evidence by value: boxing it would change the public enum that
+// guide-desktop matches on (outside this crate's owner).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum Progress {
+    Sealing {
+        transfer_id: Uuid,
+        done: u64,
+        total: u64,
+    },
+    Uploading {
+        transfer_id: Uuid,
+        done: u64,
+        total: u64,
+    },
+    Downloading {
+        transfer_id: Uuid,
+        done: u64,
+        total: u64,
+    },
+    State {
+        transfer_id: Uuid,
+        state: TransferState,
+        route: Route,
+    },
+    RouteFallback {
+        transfer_id: Uuid,
+        reason: RouteReason,
+    },
+    Published {
+        transfer_id: Uuid,
+        path: PathBuf,
+    },
+    ReceiptSent {
+        transfer_id: Uuid,
+    },
+    /// "Kaydedildi, teslim onayı alınamadı"
+    ReceiptPending {
+        transfer_id: Uuid,
+        error: String,
+    },
+    Event {
+        kind: String,
+        transfer_id: Option<Uuid>,
+    },
+    Reconnecting {
+        attempt: u32,
+        delay_ms: u64,
+    },
+    /// Auto-accept/receive failed; not retried automatically for verification errors.
+    ReceiveFailed {
+        transfer_id: Uuid,
+        code: String,
+        suggestion: &'static str,
+    },
+    /// Send started: the transfer id is known before sealing/upload begins.
+    SendStarted {
+        transfer_id: Uuid,
+        file_name: String,
+        recipient: String,
+    },
+    /// Inbound messages verified, stored locally and acked.
+    MessagesSynced {
+        new: Vec<Uuid>,
+        conversations: Vec<Uuid>,
+        failed: usize,
+    },
+    MessageSent {
+        conversation_id: Uuid,
+        message_id: Uuid,
+    },
+    /// Delivery or read state of own messages in a conversation changed (`receipts` pulled).
+    ReceiptsChanged {
+        conversation_id: Uuid,
+    },
+    /// A conversation's membership/title changed (realtime hint).
+    ConversationChanged {
+        conversation_id: Option<Uuid>,
+    },
+    /// Direct (P2P) attempt finished: selected ICE pair and channel counters (T04 evidence).
+    /// `outcome` is `DELIVERED_DIRECT` or the fallback reason.
+    DirectPath {
+        evidence: crate::p2p::DirectEvidence,
+    },
+}
+
+pub type ProgressSink = Arc<dyn Fn(&Progress) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct ReceiveOutcome {
+    pub transfer_id: Uuid,
+    pub path: PathBuf,
+    pub receipt_sent: bool,
+    pub status: &'static str,
+}
+
+pub struct Guide {
+    pub profile: Profile,
+    pub config: Config,
+    store: Arc<dyn KeyStore>,
+    pub api: Arc<ApiClient>,
+    tls: Arc<rustls::ClientConfig>,
+    direct: Option<Arc<dyn DirectTransport>>,
+    /// Built-in WebRTC engine (`with_p2p`); used when no custom `direct` is set.
+    p2p: Option<crate::p2p::P2pConfig>,
+    hub: Arc<direct::SignalHub>,
+    progress: ProgressSink,
+    journal_lock: Mutex<()>,
+    failed: std::sync::Mutex<std::collections::HashSet<Uuid>>,
+    local: std::sync::OnceLock<Arc<LocalStore>>,
+    read_setting: std::sync::Mutex<Option<ReadReceiptsSetting>>,
+    msg_lock: Mutex<()>,
+}
+
+/// A prepared outgoing transfer: created on the edge (id known), not yet sealed/uploaded.
+#[derive(Debug, Clone)]
+pub struct SendHandle {
+    pub transfer: TransferView,
+    pub file_name: String,
+    path: PathBuf,
+    to: DirectoryEntry,
+}
+
+/// A conversation with its locally tracked unread count.
+#[derive(Debug, Clone)]
+pub struct ChatSummary {
+    pub view: ConversationView,
+    pub unread: u64,
+    pub last_text: Option<String>,
+}
+
+impl Guide {
+    // ------------------------------------------------------------ setup (no network)
+
+    /// Write config.json after validating the CA file.
+    pub fn init(profile: &Profile, edge_url: &str, ca_path: &Path) -> Result<Config> {
+        let url =
+            reqwest::Url::parse(edge_url).map_err(|e| ClientError::Profile(format!("edge adresi geçersiz: {e}")))?;
+        if url.scheme() != "https" {
+            return Err(ClientError::Profile("edge adresi https:// ile başlamalı".into()));
+        }
+        let ca_abs = ca_path
+            .canonicalize()
+            .map_err(|_| ClientError::Profile("CA dosyası bulunamadı".into()))?;
+        tls::load_ca(&std::fs::read(&ca_abs)?)?;
+        let mut cfg = profile.load_config().unwrap_or(Config {
+            edge_url: String::new(),
+            ca_path: PathBuf::new(),
+            username: None,
+            user_id: None,
+            device_id: None,
+            key_version: 1,
+            device_fingerprint: None,
+        });
+        cfg.edge_url = edge_url.trim_end_matches('/').to_owned();
+        cfg.ca_path = ca_abs;
+        profile.save_config(&cfg)?;
+        Ok(cfg)
+    }
+
+    /// Generate the device TLS key in the KeyStore (once) and write the CSR file.
+    /// The CSR must be signed by the institution CA (`pki:issue-device` or the CA tool),
+    /// then imported with [`Guide::import_cert`].
+    pub fn ensure_tls_csr(profile: &Profile, store: &dyn KeyStore) -> Result<PathBuf> {
+        let csr_path = profile.csr_path();
+        if store.get(ITEM_TLS_KEY)?.is_some() && csr_path.exists() {
+            return Ok(csr_path);
+        }
+        let (key, csr) = tls::generate_tls_key_and_csr(&format!("guide-device-{}", profile.name))?;
+        store.put(ITEM_TLS_KEY, &key)?;
+        crate::fsutil::write_atomic(&csr_path, csr.as_bytes())?;
+        Ok(csr_path)
+    }
+
+    /// Import the signed device certificate; checks it pairs with the stored key.
+    pub fn import_cert(profile: &Profile, store: &dyn KeyStore, cert_file: &Path) -> Result<String> {
+        let cfg = profile.load_config()?;
+        let pem = std::fs::read(cert_file)?;
+        let key = store
+            .get(ITEM_TLS_KEY)?
+            .ok_or_else(|| ClientError::Tls("TLS anahtarı yok; önce `guide csr`".into()))?;
+        let ca = std::fs::read(&cfg.ca_path)?;
+        tls::client_config(&ca, Some((&pem, &key)))?;
+        crate::fsutil::write_atomic(&profile.cert_path(), &pem)?;
+        tls::cert_fingerprint(&pem)
+    }
+
+    // ------------------------------------------------------------ open
+
+    pub async fn open(profile: Profile, store: Arc<dyn KeyStore>) -> Result<Self> {
+        let config = profile.load_config()?;
+        let ca = std::fs::read(&config.ca_path).map_err(|_| ClientError::Profile("CA dosyası okunamadı".into()))?;
+        let cert = std::fs::read(profile.cert_path()).ok();
+        Self::promote_renewal_candidate(&ca, cert.as_deref(), store.as_ref())?;
+        let key = store.get(ITEM_TLS_KEY)?;
+        let tls = match (&cert, &key) {
+            (Some(c), Some(k)) => tls::client_config(&ca, Some((c, k)))?,
+            _ => tls::client_config(&ca, None)?,
+        };
+        let api = Self::build_api(&config, &store, tls.clone()).await?;
+        Ok(Self {
+            profile,
+            config,
+            store,
+            api: Arc::new(api),
+            tls,
+            direct: None,
+            p2p: None,
+            hub: Default::default(),
+            progress: Arc::new(|_| {}),
+            journal_lock: Mutex::new(()),
+            failed: Default::default(),
+            local: Default::default(),
+            read_setting: Default::default(),
+            msg_lock: Mutex::new(()),
+        })
+    }
+
+    /// Crash recovery for [`Guide::renew_certificate`]: the installed certificate pairs with the
+    /// candidate key, not the current one → the candidate becomes the current key.
+    pub(crate) fn promote_renewal_candidate(ca: &[u8], cert: Option<&[u8]>, store: &dyn KeyStore) -> Result<()> {
+        let (Some(cert), Some(next)) = (cert, store.get(ITEM_TLS_KEY_NEXT)?) else {
+            return Ok(());
+        };
+        let current_ok = store
+            .get(ITEM_TLS_KEY)?
+            .is_some_and(|k| tls::client_config(ca, Some((cert, &k))).is_ok());
+        if current_ok {
+            // With its CSR the candidate is a pending renewal whose response may have been lost
+            // (ADR 0008): keep it for `recover_renewal`. Without one it is a stale leftover.
+            if store.get(ITEM_TLS_CSR_NEXT)?.is_none() {
+                store.delete(ITEM_TLS_KEY_NEXT)?;
+            }
+        } else if tls::client_config(ca, Some((cert, &next))).is_ok() {
+            store.put(ITEM_TLS_KEY, &next)?;
+            store.delete(ITEM_TLS_KEY_NEXT)?;
+            store.delete(ITEM_TLS_CSR_NEXT)?;
+        }
+        Ok(())
+    }
+
+    async fn build_api(
+        config: &Config,
+        store: &Arc<dyn KeyStore>,
+        tls: Arc<rustls::ClientConfig>,
+    ) -> Result<ApiClient> {
+        let sink_store = store.clone();
+        let src_store = store.clone();
+        let api = ApiClient::new(&config.edge_url, tls.clone())?
+            .with_refresh_sink(Arc::new(move |rt: Option<&str>| {
+                let _ = match rt {
+                    Some(t) => sink_store.put(ITEM_REFRESH, t.as_bytes()),
+                    None => sink_store.delete(ITEM_REFRESH),
+                };
+            }))
+            .with_refresh_source(Arc::new(move || {
+                src_store
+                    .get(ITEM_REFRESH)
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b.to_vec()).ok())
+            }));
+        if let Some(rt) = store.get(ITEM_REFRESH)?
+            && let Ok(s) = std::str::from_utf8(&rt)
+        {
+            api.set_refresh_token(s.to_owned()).await;
+        }
+        Ok(api)
+    }
+
+    /// Rebuild the TLS config and API client from the profile (after a certificate change).
+    async fn reload_tls(&mut self) -> Result<()> {
+        let ca = std::fs::read(&self.config.ca_path)?;
+        let cert = std::fs::read(self.profile.cert_path())?;
+        let key = self
+            .store
+            .get(ITEM_TLS_KEY)?
+            .ok_or_else(|| ClientError::Tls("TLS anahtarı yok".into()))?;
+        self.tls = tls::client_config(&ca, Some((&cert, &key)))?;
+        self.api = Arc::new(Self::build_api(&self.config, &self.store, self.tls.clone()).await?);
+        Ok(())
+    }
+
+    /// Current TLS client configuration (CA roots + device certificate), e.g. for a raw WS.
+    pub fn tls_config(&self) -> Arc<rustls::ClientConfig> {
+        self.tls.clone()
+    }
+
+    pub fn with_progress(mut self, p: ProgressSink) -> Self {
+        self.progress = p;
+        self
+    }
+
+    /// Enable the built-in WebRTC direct path (sender and, under `watch --auto-accept`, recipient).
+    pub fn with_p2p(mut self, cfg: crate::p2p::P2pConfig) -> Self {
+        self.p2p = Some(cfg);
+        self
+    }
+
+    pub fn with_direct_transport(mut self, d: Arc<dyn DirectTransport>) -> Self {
+        self.direct = Some(d);
+        self
+    }
+
+    fn emit(&self, p: Progress) {
+        (self.progress)(&p)
+    }
+
+    pub fn keystore_name(&self) -> &'static str {
+        self.store.describe()
+    }
+
+    fn keys(&self) -> Result<DeviceKeys> {
+        let b = self
+            .store
+            .get(ITEM_DEVICE_KEYS)?
+            .ok_or_else(|| ClientError::Profile("cihaz anahtarı yok; önce `guide enroll`".into()))?;
+        Ok(DeviceKeys::from_pkcs8_bundle(&b)?)
+    }
+
+    fn my_device(&self) -> Result<Uuid> {
+        self.config
+            .device_id
+            .ok_or_else(|| ClientError::Profile("cihaz kimliği bilinmiyor; `guide whoami` çalıştırın".into()))
+    }
+
+    pub fn device_fingerprint(&self) -> Result<String> {
+        Ok(self.keys()?.fingerprint())
+    }
+
+    // ------------------------------------------------------------ identity
+
+    /// Device enrollment. Keys are generated on the device and stored only in the KeyStore.
+    pub async fn enroll(
+        &mut self,
+        code: &str,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> Result<serde_json::Value> {
+        let cert = std::fs::read(self.profile.cert_path())
+            .map_err(|_| ClientError::Tls("cihaz sertifikası yok; `guide csr` ve `guide import-cert`".into()))?;
+        let cert_fp = tls::cert_fingerprint(&cert)?;
+        self.enroll_bound(code, username, password, device_name, &cert_fp, None)
+            .await
+    }
+
+    async fn ensure_device_keys(&self) -> Result<DeviceKeys> {
+        match self.store.get(ITEM_DEVICE_KEYS)? {
+            Some(b) => Ok(DeviceKeys::from_pkcs8_bundle(&b)?),
+            None => {
+                let k = tokio::task::spawn_blocking(DeviceKeys::generate)
+                    .await
+                    .map_err(|e| ClientError::Other(e.to_string()))?;
+                self.store.put(ITEM_DEVICE_KEYS, &k.to_pkcs8_bundle())?;
+                Ok(k)
+            }
+        }
+    }
+
+    /// ADR 0005 enrollment: the TLS key and CSR are generated on the device, the challenge
+    /// signature binds the CSR fingerprint, and the edge returns `enrollmentId`/`pollSecret`.
+    /// The poll secret is stored only in the KeyStore. Continue with [`Guide::poll_enrollment`].
+    pub async fn enroll_csr(
+        &mut self,
+        code: &str,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> Result<EnrollResult> {
+        let csr_path = Self::ensure_tls_csr(&self.profile, self.store.as_ref())?;
+        let csr = std::fs::read_to_string(&csr_path)?;
+        let csr_fp = tls::csr_fingerprint(&csr)?;
+        let resp = self
+            .enroll_bound(code, username, password, device_name, &csr_fp, Some(csr))
+            .await?;
+        let r: EnrollResult =
+            serde_json::from_value(resp).map_err(|e| ClientError::Other(format!("kayıt yanıtı okunamadı: {e}")))?;
+        match (&r.enrollment_id, &r.poll_secret) {
+            (Some(id), Some(secret)) => {
+                self.store.put(ITEM_ENROLLMENT_ID, id.as_bytes())?;
+                self.store.put(ITEM_POLL_SECRET, secret.as_bytes())?;
+            }
+            _ => {
+                return Err(ClientError::Other(
+                    "edge CSR kaydı için yoklama bilgisi döndürmedi".into(),
+                ));
+            }
+        }
+        Ok(r)
+    }
+
+    /// Whether a CSR enrollment is waiting for approval in this profile.
+    pub fn enrollment_pending(&self) -> Result<bool> {
+        Ok(self.store.get(ITEM_POLL_SECRET)?.is_some())
+    }
+
+    /// One poll of `GET /devices/enrollment/{id}`. On APPROVED the leaf + issuing CA are written
+    /// to the profile, the TLS client is rebuilt and the poll secret is deleted. On REJECTED the
+    /// poll secret is deleted too.
+    pub async fn poll_enrollment(&mut self) -> Result<EnrollmentState> {
+        let id = self
+            .store
+            .get(ITEM_ENROLLMENT_ID)?
+            .ok_or_else(|| ClientError::Profile("bekleyen kayıt yok; önce `guide enroll`".into()))?;
+        let secret = self
+            .store
+            .get(ITEM_POLL_SECRET)?
+            .ok_or_else(|| ClientError::Profile("yoklama sırrı yok; önce `guide enroll`".into()))?;
+        let id = String::from_utf8(id.to_vec()).map_err(|e| ClientError::Other(e.to_string()))?;
+        let secret = std::str::from_utf8(&secret).map_err(|e| ClientError::Other(e.to_string()))?;
+        let st = self.api.enrollment_status(&id, secret).await?;
+        match st.state {
+            EnrollmentState::Pending => {}
+            EnrollmentState::Approved => {
+                let (Some(leaf), Some(chain)) = (&st.certificate_pem, &st.chain_pem) else {
+                    return Err(ClientError::Other("onaylı kayıtta sertifika yok".into()));
+                };
+                self.install_certificate(ITEM_TLS_KEY, leaf, chain)?;
+                self.store.delete(ITEM_POLL_SECRET)?;
+                self.store.delete(ITEM_ENROLLMENT_ID)?;
+                self.reload_tls().await?;
+            }
+            EnrollmentState::Rejected => {
+                self.store.delete(ITEM_POLL_SECRET)?;
+                self.store.delete(ITEM_ENROLLMENT_ID)?;
+                // Back to "enroll": a new code starts a new enrollment (same device keys).
+                self.config.device_id = None;
+                self.config.device_fingerprint = None;
+                self.profile.save_config(&self.config)?;
+            }
+        }
+        Ok(st.state)
+    }
+
+    /// Poll until APPROVED/REJECTED or `timeout` (edge limit: 30 polls/min per address).
+    pub async fn wait_enrollment(&mut self, interval: Duration, timeout: Duration) -> Result<EnrollmentState> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let s = self.poll_enrollment().await?;
+            if s != EnrollmentState::Pending || tokio::time::Instant::now() + interval > deadline {
+                return Ok(s);
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    /// Check the leaf pairs with the key in `key_item`, then write leaf + issuing CA (root
+    /// excluded) to the profile.
+    fn install_certificate(&self, key_item: &str, leaf: &str, chain: &str) -> Result<String> {
+        let presented = tls::presented_chain(leaf, chain)?;
+        let key = self
+            .store
+            .get(key_item)?
+            .ok_or_else(|| ClientError::Tls("TLS anahtarı yok".into()))?;
+        let ca = std::fs::read(&self.config.ca_path)?;
+        tls::client_config(&ca, Some((presented.as_bytes(), &key)))?;
+        crate::fsutil::write_atomic(&self.profile.cert_path(), presented.as_bytes())?;
+        tls::cert_fingerprint(presented.as_bytes())
+    }
+
+    /// Renew the device certificate over the current mTLS session.
+    ///
+    /// Response loss (ADR 0008): the edge binds the new certificate and revokes the old one in
+    /// the same transaction. The candidate key *and its CSR* are stored before the request, so a
+    /// lost response is recovered by asking the edge, without a client certificate, for the
+    /// certificate issued to that same CSR (`/devices/certificate/recover`, signed with the
+    /// device key, 5 minute window). A pending candidate is always tried that way first; only
+    /// when the edge has no renewal for it is a renewal sent, and always with the same CSR.
+    /// [`Guide::open`] promotes the candidate if the process stopped between writing the
+    /// certificate and swapping the key. Past the window, [`Guide::reenroll`] is the way back.
+    pub async fn renew_certificate(&mut self) -> Result<String> {
+        let (key, csr) = match (self.store.get(ITEM_TLS_KEY_NEXT)?, self.store.get(ITEM_TLS_CSR_NEXT)?) {
+            (Some(key), Some(csr)) => {
+                let csr = String::from_utf8(csr.to_vec()).map_err(|e| ClientError::Other(e.to_string()))?;
+                if let Ok(fp) = self.recover_renewal_with(&key, &csr).await {
+                    return Ok(fp);
+                }
+                (key, csr)
+            }
+            _ => {
+                let (key, csr) = tls::generate_tls_key_and_csr(&format!("guide-device-{}", self.profile.name))?;
+                self.store.put(ITEM_TLS_KEY_NEXT, &key)?;
+                self.store.put(ITEM_TLS_CSR_NEXT, csr.as_bytes())?;
+                (key, csr)
+            }
+        };
+        match self.api.renew_certificate(&csr).await {
+            Ok(st) => self.finish_renewal(&key, &csr, &st).await,
+            Err(error) => match self.recover_renewal_with(&key, &csr).await {
+                Ok(fp) => Ok(fp),
+                Err(_) => Err(error),
+            },
+        }
+    }
+
+    /// Fetch the certificate the edge issued for the pending candidate (ADR 0008).
+    pub async fn recover_renewal(&mut self) -> Result<String> {
+        let key = self
+            .store
+            .get(ITEM_TLS_KEY_NEXT)?
+            .ok_or_else(|| ClientError::Profile("bekleyen yenileme yok".into()))?;
+        let csr = self
+            .store
+            .get(ITEM_TLS_CSR_NEXT)?
+            .ok_or_else(|| ClientError::Profile("bekleyen yenileme yok".into()))?;
+        let csr = String::from_utf8(csr.to_vec()).map_err(|e| ClientError::Other(e.to_string()))?;
+        self.recover_renewal_with(&key, &csr).await
+    }
+
+    async fn recover_renewal_with(&mut self, key: &[u8], csr: &str) -> Result<String> {
+        let device_id = self
+            .config
+            .device_id
+            .ok_or_else(|| ClientError::Profile("cihaz kimliği yok".into()))?;
+        let keys = self.keys()?;
+        let request = guide_contracts::CertificateRecoverRequest {
+            device_id,
+            csr: csr.to_string(),
+            signature: keys.sign(&guide_contracts::renewal_recover_bytes(
+                device_id,
+                &tls::csr_fingerprint(csr)?,
+            )),
+        };
+        let ca = std::fs::read(&self.config.ca_path)?;
+        let anonymous = Self::build_api(&self.config, &self.store, tls::client_config(&ca, None)?).await?;
+        let st = anonymous.recover_certificate(&request).await?;
+        self.finish_renewal(key, csr, &st).await
+    }
+
+    async fn finish_renewal(&mut self, key: &[u8], csr: &str, st: &EnrollmentStatus) -> Result<String> {
+        let (Some(leaf), Some(chain)) = (&st.certificate_pem, &st.chain_pem) else {
+            return Err(ClientError::Other("yenileme yanıtında sertifika yok".into()));
+        };
+        let old_cert = std::fs::read(self.profile.cert_path()).ok();
+        let fp = self.install_certificate(ITEM_TLS_KEY_NEXT, leaf, chain)?;
+        if let Err(e) = self.store.put(ITEM_TLS_KEY, key) {
+            if let Some(c) = old_cert {
+                crate::fsutil::write_atomic(&self.profile.cert_path(), &c)?;
+            }
+            return Err(e);
+        }
+        self.store.delete(ITEM_TLS_KEY_NEXT)?;
+        self.store.delete(ITEM_TLS_CSR_NEXT)?;
+        crate::fsutil::write_atomic(&self.profile.csr_path(), csr.as_bytes())?;
+        self.reload_tls().await?;
+        Ok(fp)
+    }
+
+    /// Enroll this profile again after the administrator revoked its device (lost or revoked
+    /// certificate, renewal window missed). The old TLS key, certificate, CSR, session and
+    /// pending renewal are discarded; new device keys are generated (the revoked device's keys
+    /// are not reused) and the previous ones are kept under `device-keys-previous` so local
+    /// history stays readable. Continue with [`Guide::wait_enrollment`] as for a first
+    /// enrollment; the administrator compares the new key fingerprint.
+    pub async fn reenroll(
+        &mut self,
+        code: &str,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> Result<EnrollResult> {
+        if let Some(previous) = self.store.get(ITEM_DEVICE_KEYS)? {
+            self.store.put(ITEM_DEVICE_KEYS_PREVIOUS, &previous)?;
+            self.store.delete(ITEM_DEVICE_KEYS)?;
+        }
+        for item in [
+            ITEM_TLS_KEY,
+            ITEM_TLS_KEY_NEXT,
+            ITEM_TLS_CSR_NEXT,
+            ITEM_REFRESH,
+            ITEM_POLL_SECRET,
+            ITEM_ENROLLMENT_ID,
+        ] {
+            self.store.delete(item)?;
+        }
+        for path in [self.profile.cert_path(), self.profile.csr_path()] {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        self.config.device_id = None;
+        self.config.device_fingerprint = None;
+        self.profile.save_config(&self.config)?;
+        let ca = std::fs::read(&self.config.ca_path)?;
+        self.tls = tls::client_config(&ca, None)?;
+        self.api = Arc::new(Self::build_api(&self.config, &self.store, self.tls.clone()).await?);
+        self.enroll_csr(code, username, password, device_name).await
+    }
+
+    async fn enroll_bound(
+        &mut self,
+        code: &str,
+        username: &str,
+        password: &str,
+        device_name: &str,
+        bound_fp: &str,
+        csr: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let keys = self.ensure_device_keys().await?;
+        let ch = self.api.challenge().await?;
+        let sig = keys.sign(&guide_crypto::enroll_challenge_bytes(&ch.challenge, bound_fp)?);
+        let req = EnrollRequest {
+            code: code.into(),
+            username: username.into(),
+            password: password.into(),
+            device_name: device_name.into(),
+            sign_public_key: keys.sign_public_b64(),
+            wrap_public_key: keys.wrap_public_b64(),
+            challenge_id: ch.challenge_id,
+            challenge_signature: sig,
+            csr,
+        };
+        let resp = self.api.enroll(&req).await?;
+        if let Some(d) = resp
+            .get("deviceId")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+        {
+            self.config.device_id = Some(d);
+        }
+        if let Some(v) = resp.get("keyVersion").and_then(|v| v.as_u64()) {
+            self.config.key_version = v as u32;
+        }
+        self.config.username = Some(username.into());
+        self.config.device_fingerprint = Some(keys.fingerprint());
+        self.profile.save_config(&self.config)?;
+        Ok(resp)
+    }
+
+    pub async fn login(&mut self, username: &str, password: &str) -> Result<MeView> {
+        self.api.login(username, password).await?;
+        self.config.username = Some(username.into());
+        self.whoami().await
+    }
+
+    pub async fn logout(&self) -> Result<()> {
+        self.api.logout().await
+    }
+
+    /// `GET /me`; also records user/device ids in config.json.
+    pub async fn whoami(&mut self) -> Result<MeView> {
+        let me = self.api.me().await?;
+        let changed = self.config.user_id != Some(me.user_id)
+            || (me.device_id.is_some() && self.config.device_id != me.device_id);
+        self.config.user_id = Some(me.user_id);
+        if me.device_id.is_some() {
+            self.config.device_id = me.device_id;
+        }
+        if changed {
+            self.profile.save_config(&self.config)?;
+        }
+        Ok(me)
+    }
+
+    pub async fn directory(&self, q: Option<&str>) -> Result<Vec<DirectoryEntry>> {
+        self.api.directory(q).await
+    }
+
+    /// Resolve `--to`: device id, or a unique display/device name match.
+    pub async fn resolve_recipient(&self, to: &str) -> Result<DirectoryEntry> {
+        let all = self.api.directory(None).await?;
+        if let Ok(id) = to.parse::<Uuid>() {
+            return all
+                .into_iter()
+                .find(|e| e.device_id == id)
+                .ok_or_else(|| ClientError::NotFound("alıcı cihaz dizinde yok".into()));
+        }
+        let m: Vec<_> = all
+            .into_iter()
+            .filter(|e| {
+                e.display_name.eq_ignore_ascii_case(to)
+                    || e.device_name.eq_ignore_ascii_case(to)
+                    || e.user_id.to_string() == to
+            })
+            .collect();
+        match m.len() {
+            1 => Ok(m.into_iter().next().unwrap()),
+            0 => Err(ClientError::NotFound(format!("'{to}' dizinde bulunamadı"))),
+            _ => Err(ClientError::Other(format!(
+                "'{to}' birden çok cihazla eşleşti; cihaz kimliği verin"
+            ))),
+        }
+    }
+
+    pub fn trust_status(&self, e: &DirectoryEntry) -> Result<crate::profile::TrustStatus> {
+        Ok(TrustStore::load(&self.profile.trust_path())?.status(e))
+    }
+
+    // ------------------------------------------------------------ send
+
+    /// Full send: trust check, size check, create, seal to spool, envelope, route/upload, commit.
+    pub async fn send_file(&self, to: &DirectoryEntry, trust: TrustDecision, path: &Path) -> Result<TransferView> {
+        let h = self.begin_send(to, trust, path, None).await?;
+        self.finish_send(h).await
+    }
+
+    /// Phase 1 of a send (returns quickly with the transfer id): trust and size checks,
+    /// `POST /transfers`, local-only metadata (file name, recipient name; never sent to the
+    /// edge). Emits `Progress::SendStarted`. Several sends may run concurrently.
+    pub async fn begin_send(
+        &self,
+        to: &DirectoryEntry,
+        trust: TrustDecision,
+        path: &Path,
+        conversation: Option<Uuid>,
+    ) -> Result<SendHandle> {
+        let tp = self.profile.trust_path();
+        TrustStore::load(&tp)?.check(&tp, to, trust)?;
+        let size = spool::check_source(path)?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| ClientError::Other("dosya adı UTF-8 değil".into()))?;
+        let file_name = guide_crypto::safe_file_name(file_name)?;
+        crate::fsutil::ensure_space(&self.profile.tmp_dir(), spool::spool_bytes(size))?;
+        self.keys()?;
+        let req = CreateTransferRequest {
+            recipient_device_id: to.device_id,
+            size_bytes: size,
+            recipient_key_version: to.key_version,
+        };
+        let v = self
+            .api
+            .create_transfer(&req, &crate::api::new_idempotency_key())
+            .await?;
+        if v.size_bytes != size
+            || v.chunk_count != chunk_count(size)
+            || v.recipient_device_id != to.device_id
+            || v.recipient_key_version != to.key_version
+        {
+            return Err(ClientError::State("edge yanıtı istekle uyuşmuyor".into()));
+        }
+        let _ = self.record_transfer(TransferMeta {
+            transfer_id: v.transfer_id,
+            direction: LocalDirection::Out,
+            file_name: file_name.clone(),
+            peer_name: Some(format!("{} ({})", to.display_name, to.device_name)),
+            peer_device_id: Some(to.device_id),
+            conversation_id: conversation,
+            recorded_at: now_rfc3339(),
+        });
+        self.emit(Progress::SendStarted {
+            transfer_id: v.transfer_id,
+            file_name: file_name.clone(),
+            recipient: to.display_name.clone(),
+        });
+        self.emit(Progress::State {
+            transfer_id: v.transfer_id,
+            state: v.state,
+            route: v.route,
+        });
+        Ok(SendHandle {
+            transfer: v,
+            file_name,
+            path: path.to_owned(),
+            to: to.clone(),
+        })
+    }
+
+    /// Phase 2: seal to the spool, pin the envelope, route/upload, commit.
+    pub async fn finish_send(&self, h: SendHandle) -> Result<TransferView> {
+        let SendHandle {
+            transfer: v,
+            file_name,
+            path,
+            to,
+        } = h;
+        let size = v.size_bytes;
+        let keys = self.keys()?;
+        let header = Header {
+            protocol: PROTOCOL_VERSION,
+            transfer_id: v.transfer_id,
+            sender_user_id: v.sender_user_id,
+            sender_device_id: v.sender_device_id,
+            sender_key_version: v.sender_key_version,
+            recipient_user_id: v.recipient_user_id,
+            recipient_device_id: v.recipient_device_id,
+            recipient_key_version: v.recipient_key_version,
+            size_bytes: size,
+            chunk_count: v.chunk_count,
+            expires_at: v.expires_at.clone(),
+            nonce_prefix: guide_crypto::random_nonce_prefix(),
+        };
+        let dir = self.profile.send_spool(v.transfer_id);
+        crate::fsutil::private_dir(&dir)?;
+        // Live-process marker: `resume` must not cancel a spool that is still being sealed.
+        crate::fsutil::write_atomic(&dir.join("sealing.pid"), std::process::id().to_string().as_bytes())?;
+        let (src, wrap, id) = (path, to.wrap_public_key.clone(), v.transfer_id);
+        let prog = self.progress.clone();
+        let dir2 = dir.clone();
+        let sealed = tokio::task::spawn_blocking(move || {
+            spool::seal_to_spool(&src, &file_name, header, &wrap, &keys, &dir2, |d, t| {
+                prog(&Progress::Sealing {
+                    transfer_id: id,
+                    done: d,
+                    total: t,
+                })
+            })
+        })
+        .await
+        .map_err(|e| ClientError::Other(e.to_string()))?;
+        if let Err(e) = sealed {
+            spool::remove_spool(&dir);
+            let _ = self.api.cancel(id, v.version).await;
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(dir.join("sealing.pid"));
+        self.drive_upload(id).await
+    }
+
+    /// Drive a prepared transfer to QUEUED (or terminal) using the local spool. Safe to call
+    /// again after a crash (`guide resume`): uploads only chunks the edge lacks.
+    pub async fn drive_upload(&self, id: Uuid) -> Result<TransferView> {
+        let dir = self.profile.send_spool(id);
+        let env = spool::read_envelope(&dir)?;
+        let mut preparing_polls = 0;
+        let mut direct_tried = false;
+        let (mut direct_done, mut direct_wait) = (false, 0u32);
+        for _ in 0..200 {
+            let v = self.api.get_transfer(id).await?;
+            self.emit(Progress::State {
+                transfer_id: id,
+                state: v.state,
+                route: v.route,
+            });
+            match v.state {
+                TransferState::Preparing => {
+                    if preparing_polls == 0 {
+                        // (Re-)pin the envelope from the spool; identical bytes, so a replay is harmless.
+                        match self.api.put_envelope(id, &env).await {
+                            Ok(_) => {}
+                            Err(e) if e.status() == Some(409) => {}
+                            Err(e) => return Err(e),
+                        }
+                        preparing_polls = 1;
+                        continue;
+                    }
+                    preparing_polls += 1;
+                    if preparing_polls > 30 {
+                        return Err(ClientError::State("edge aktarımı hazırlıkta bekletiyor".into()));
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                TransferState::Negotiating | TransferState::Direct => {
+                    if direct_done {
+                        // All chunks acknowledged directly: wait for the recipient's receipt,
+                        // never fall back (no second copy through the edge).
+                        if direct_wait > 60 {
+                            return Err(ClientError::State(
+                                "doğrudan aktarım tamamlandı, teslim onayı bekleniyor".into(),
+                            ));
+                        }
+                        direct_wait += 1;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    let outcome = if direct_tried {
+                        None
+                    } else if let Some(d) = &self.direct {
+                        direct_tried = true;
+                        Some(d.attempt(&v, &env, &dir).await)
+                    } else if self.p2p.is_some() && v.state == TransferState::Negotiating {
+                        direct_tried = true;
+                        Some(self.attempt_direct(&v, &env, &dir).await)
+                    } else {
+                        None
+                    };
+                    let reason = match outcome {
+                        Some(Ok(DirectOutcome::Completed)) => {
+                            direct_done = true;
+                            continue;
+                        }
+                        Some(Ok(DirectOutcome::Fallback(r))) => r,
+                        Some(Err(_)) => RouteReason::ConnectFailed,
+                        None if v.state == TransferState::Direct => RouteReason::ProgressTimeout,
+                        None => RouteReason::ConnectFailed,
+                    };
+                    self.emit(Progress::RouteFallback {
+                        transfer_id: id,
+                        reason,
+                    });
+                    // The attempt may have moved the version (DIRECT_READY): re-read first.
+                    let v = self.api.get_transfer(id).await?;
+                    if !matches!(v.state, TransferState::Negotiating | TransferState::Direct) {
+                        continue;
+                    }
+                    match self
+                        .api
+                        .route(
+                            id,
+                            &RouteRequest {
+                                expected_version: v.version,
+                                reason,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(e) if e.status() == Some(409) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                TransferState::Uploading => {
+                    let have: std::collections::HashSet<u64> = v.stored_chunks.iter().copied().collect();
+                    let n = v.chunk_count;
+                    let base = have.len() as u64;
+                    for (k, i) in (1..=n).filter(|i| !have.contains(i)).enumerate() {
+                        let b = spool::read_chunk(&dir, &env, i)?;
+                        self.api.put_chunk(id, i, Arc::new(b)).await?;
+                        let done = base + k as u64 + 1;
+                        self.emit(Progress::Uploading {
+                            transfer_id: id,
+                            done,
+                            total: n,
+                        });
+                    }
+                    let v2 = self.api.get_transfer(id).await?;
+                    if v2.state == TransferState::Uploading && v2.stored_chunks.len() as u64 >= n {
+                        match self.api.commit(id, v2.version).await {
+                            Ok(_) => {}
+                            Err(e) if e.status() == Some(409) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                TransferState::Queued | TransferState::Downloading | TransferState::Delivered => {
+                    spool::remove_spool(&dir);
+                    return Ok(v);
+                }
+                s => {
+                    spool::remove_spool(&dir);
+                    return Err(ClientError::State(format!(
+                        "aktarım {} ({})",
+                        s.as_str(),
+                        v.reason.unwrap_or_default()
+                    )));
+                }
+            }
+        }
+        Err(ClientError::State("aktarım ilerlemiyor".into()))
+    }
+
+    pub async fn cancel(&self, id: Uuid) -> Result<TransferView> {
+        let v = self.api.get_transfer(id).await?;
+        self.api.cancel(id, v.version).await?;
+        spool::remove_spool(&self.profile.send_spool(id));
+        self.api.get_transfer(id).await
+    }
+
+    // ------------------------------------------------------------ receive
+
+    pub async fn inbox(&self) -> Result<Vec<TransferView>> {
+        let me = self.config.device_id;
+        Ok(self
+            .api
+            .list_transfers(Some(Direction::Incoming))
+            .await?
+            .into_iter()
+            .filter(|t| me.is_none_or(|d| t.recipient_device_id == d))
+            .collect())
+    }
+
+    pub async fn outbox(&self) -> Result<Vec<TransferView>> {
+        self.api.list_transfers(Some(Direction::Outgoing)).await
+    }
+
+    pub async fn status(&self, id: Uuid) -> Result<TransferView> {
+        self.api.get_transfer(id).await
+    }
+
+    pub fn journal(&self) -> Result<Journal> {
+        Journal::load(&self.profile.journal_path())
+    }
+
+    pub async fn reject(&self, id: Uuid) -> Result<TransferView> {
+        let v = self.api.get_transfer(id).await?;
+        self.api.reject(id, v.version).await?;
+        self.api.get_transfer(id).await
+    }
+
+    fn check_open(v: &TransferView, me: Uuid) -> Result<()> {
+        if v.recipient_device_id != me {
+            return Err(ClientError::State("aktarım bu cihaza ait değil".into()));
+        }
+        if v.state.is_terminal() {
+            return Err(ClientError::State(format!("aktarım {}", v.state.as_str())));
+        }
+        if let Some(exp) = parse_rfc3339(&v.expires_at)
+            && time::OffsetDateTime::now_utc() >= exp
+        {
+            return Err(ClientError::State("aktarımın süresi doldu".into()));
+        }
+        Ok(())
+    }
+
+    /// Accept (download lease), verify, publish without overwrite, sign and send receipt.
+    pub async fn receive(&self, id: Uuid, dest_dir: &Path) -> Result<ReceiveOutcome> {
+        self.receive_via(id, dest_dir, None).await
+    }
+
+    /// `link`: chunks come over an open direct channel (post DIRECT_READY, direct permit)
+    /// instead of the edge (download permit). Same sidecar, so a TCP fallback resumes.
+    async fn receive_via(
+        &self,
+        id: Uuid,
+        dest_dir: &Path,
+        link: Option<&mut crate::p2p::Link>,
+    ) -> Result<ReceiveOutcome> {
+        let _g = self.journal_lock.lock().await;
+        let dest = publish::check_dest_dir(dest_dir)?;
+        let me = self.my_device()?;
+        let keys = self.keys()?;
+        let mut journal = self.journal()?;
+        if let Some(e) = journal.get(id).cloned()
+            && matches!(e.stage, Stage::Published | Stage::ReceiptSent | Stage::Verified)
+        {
+            drop(_g);
+            return self.resume_entry(e).await;
+        }
+        let v = self.api.get_transfer(id).await?;
+        Self::check_open(&v, me)?;
+        let env = self.api.get_envelope(id).await?;
+        let h = &env.body.header;
+        if h.transfer_id != id
+            || h.size_bytes != v.size_bytes
+            || h.chunk_count != v.chunk_count
+            || h.sender_device_id != v.sender_device_id
+            || h.recipient_key_version != v.recipient_key_version
+            || h.recipient_key_version != self.config.key_version
+            || h.expires_at != v.expires_at
+        {
+            let e = ClientError::Crypto(guide_crypto::CryptoError::Header("edge kaydıyla uyuşmuyor"));
+            self.report_integrity(id, &e).await;
+            return Err(e);
+        }
+        crate::fsutil::ensure_space(&dest, v.size_bytes)?;
+        let sidecar = self.profile.tmp_dir().join(format!("recv-{id}"));
+        let have = std::fs::metadata(sidecar.join(recv::SIDECAR_SEALED))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let cipher_total = guide_crypto::cipher_len(v.size_bytes) + v.chunk_count.saturating_sub(1) * TAG_LEN;
+        crate::fsutil::private_dir(&self.profile.tmp_dir())?;
+        crate::fsutil::ensure_space(&self.profile.tmp_dir(), cipher_total.saturating_sub(have))?;
+        let sender = self.api.device_keys(h.sender_device_id, h.sender_key_version).await?;
+        let mut entry = JournalEntry {
+            transfer_id: id,
+            dest_dir: dest.clone(),
+            stage: Stage::Downloading,
+            envelope_hash: env.envelope_hash.clone(),
+            file_name: None,
+            temp_path: None,
+            final_path: None,
+            temp_identity: None,
+            size_bytes: v.size_bytes,
+            file_hash: None,
+            receipt: None,
+            updated_at: String::new(),
+        };
+        let (kind, version) = match link {
+            None => (LeaseKind::Download, v.version),
+            Some(_) => {
+                self.api
+                    .route(
+                        id,
+                        &RouteRequest {
+                            expected_version: v.version,
+                            reason: RouteReason::DirectReady,
+                        },
+                    )
+                    .await?;
+                (LeaseKind::Direct, self.api.get_transfer(id).await?.version)
+            }
+        };
+        let lease = self
+            .api
+            .lease(
+                id,
+                &LeaseRequest {
+                    kind,
+                    expected_version: version,
+                    lease_id: None,
+                },
+            )
+            .await?;
+        journal.put(entry.clone())?;
+        let lease = Arc::new(Mutex::new(lease));
+        let lost = Arc::new(AtomicBool::new(false));
+        let renew = self.spawn_lease_renewal(id, kind, lease.clone(), lost.clone());
+        let prog = self.progress.clone();
+        let progress = |d, t| {
+            prog(&Progress::Downloading {
+                transfer_id: id,
+                done: d,
+                total: t,
+            })
+        };
+        let opened = match link {
+            None => {
+                let mut src = EdgeChunks {
+                    api: &self.api,
+                    id,
+                    lease: lease.clone(),
+                    lost: lost.clone(),
+                };
+                recv::open_verify_resumable(
+                    &env,
+                    &sender.sign_public_key,
+                    &keys,
+                    me,
+                    &mut src,
+                    &dest,
+                    Some(&sidecar),
+                    progress,
+                )
+                .await
+            }
+            Some(link) => {
+                let stall = self
+                    .p2p
+                    .as_ref()
+                    .map(|c| c.stall)
+                    .unwrap_or(Duration::from_secs(guide_contracts::DIRECT_STALL_SECS));
+                let mut src = crate::p2p::DirectChunks::new(link, stall, id, v.size_bytes, v.chunk_count, lost.clone());
+                let r = recv::open_verify_resumable(
+                    &env,
+                    &sender.sign_public_key,
+                    &keys,
+                    me,
+                    &mut src,
+                    &dest,
+                    Some(&sidecar),
+                    progress,
+                )
+                .await;
+                match &r {
+                    // ACK of the last chunk = whole file verified; the sender then waits for the receipt.
+                    Ok(_) => src.finish().await?,
+                    Err(ClientError::Crypto(_)) => src.abort(crate::p2p::abort::VERIFY_FAILED).await,
+                    Err(_) => src.abort(crate::p2p::abort::STOP).await,
+                }
+                r
+            }
+        };
+        let (tmp, manifest) = match opened {
+            Ok(o) => (o.temp, o.manifest),
+            Err(e) => {
+                renew.abort();
+                if matches!(e, ClientError::Crypto(_)) {
+                    // Edge-supplied data failed verification: forget progress, tell the edge.
+                    journal.entries.remove(&id);
+                    journal.save()?;
+                    self.report_integrity(id, &e).await;
+                } else if e.is_permanent_transfer_error() {
+                    // Edge closed the transfer for good (e.g. 422 stored_chunk_corrupt): drop the
+                    // journal entry and the sealed prefix; the `.part` is already removed. No receipt.
+                    journal.entries.remove(&id);
+                    journal.save()?;
+                    let _ = std::fs::remove_dir_all(&sidecar);
+                }
+                // Otherwise (network, lease): keep the journal entry and the verified
+                // sealed prefix so `resume` continues without re-downloading it.
+                return Err(e);
+            }
+        };
+        let _ = self.record_transfer(TransferMeta {
+            transfer_id: id,
+            direction: LocalDirection::In,
+            file_name: manifest.file_name.clone(),
+            peer_name: None,
+            peer_device_id: Some(h.sender_device_id),
+            conversation_id: None,
+            recorded_at: now_rfc3339(),
+        });
+        entry.stage = Stage::Verified;
+        entry.file_name = Some(manifest.file_name.clone());
+        entry.temp_path = Some(tmp.clone());
+        entry.file_hash = Some(manifest.file_hash.clone());
+        journal.put(entry.clone())?;
+        let _ = std::fs::remove_dir_all(&sidecar);
+
+        let out = self.publish_and_receipt(&mut journal, entry, &keys, &env).await;
+        renew.abort();
+        out
+    }
+
+    async fn publish_and_receipt(
+        &self,
+        journal: &mut Journal,
+        mut entry: JournalEntry,
+        keys: &DeviceKeys,
+        env: &Envelope,
+    ) -> Result<ReceiveOutcome> {
+        let id = entry.transfer_id;
+        let me = self.my_device()?;
+        let tmp = entry
+            .temp_path
+            .clone()
+            .ok_or_else(|| ClientError::State("geçici dosya yok".into()))?;
+        let name = entry
+            .file_name
+            .clone()
+            .ok_or_else(|| ClientError::State("dosya adı yok".into()))?;
+        let final_path = match publish::find_published(
+            &tmp,
+            entry.temp_identity,
+            Some(entry.size_bytes),
+            &entry.dest_dir,
+            &name,
+        ) {
+            Some(p) => p,
+            None => {
+                // Re-check authorization/TTL right before publishing.
+                let v = self.api.get_transfer(id).await?;
+                if let Err(e) = Self::check_open(&v, me) {
+                    let _ = std::fs::remove_file(&tmp);
+                    journal.entries.remove(&id);
+                    journal.save()?;
+                    return Err(e);
+                }
+                if entry.temp_identity.is_none() {
+                    entry.temp_identity = publish::identity(&tmp);
+                    journal.put(entry.clone())?;
+                }
+                publish::publish_no_clobber(&tmp, &entry.dest_dir, &name)?
+            }
+        };
+        entry.final_path = Some(final_path.clone());
+        entry.stage = Stage::Published;
+        entry.receipt = Some(recv::make_receipt(keys, env, me, now_rfc3339())?);
+        journal.put(entry.clone())?;
+        let _ = std::fs::remove_file(&tmp);
+        self.emit(Progress::Published {
+            transfer_id: id,
+            path: final_path.clone(),
+        });
+        self.send_receipt(journal, entry).await
+    }
+
+    async fn send_receipt(&self, journal: &mut Journal, mut entry: JournalEntry) -> Result<ReceiveOutcome> {
+        let id = entry.transfer_id;
+        let path = entry.final_path.clone().unwrap_or_default();
+        let r = entry
+            .receipt
+            .clone()
+            .ok_or_else(|| ClientError::State("makbuz yok".into()))?;
+        match self.api.post_receipt(id, &r).await {
+            Ok(_) => {
+                entry.stage = Stage::ReceiptSent;
+                journal.put(entry.clone())?;
+                self.emit(Progress::ReceiptSent { transfer_id: id });
+                Ok(ReceiveOutcome {
+                    transfer_id: id,
+                    path,
+                    receipt_sent: true,
+                    status: entry.status_text(),
+                })
+            }
+            Err(e) => {
+                self.emit(Progress::ReceiptPending {
+                    transfer_id: id,
+                    error: e.to_string(),
+                });
+                Ok(ReceiveOutcome {
+                    transfer_id: id,
+                    path,
+                    receipt_sent: false,
+                    status: entry.status_text(),
+                })
+            }
+        }
+    }
+
+    /// Continue one journal entry after restart: verify the existing file and resend the
+    /// stored receipt; never create a second copy.
+    pub async fn resume_entry(&self, entry: JournalEntry) -> Result<ReceiveOutcome> {
+        let _g = self.journal_lock.try_lock();
+        let mut journal = self.journal()?;
+        match entry.stage {
+            Stage::ReceiptSent | Stage::Published => {
+                let p = entry
+                    .final_path
+                    .clone()
+                    .ok_or_else(|| ClientError::State("yayın yolu yok".into()))?;
+                recv::verify_file(&p, entry.size_bytes, entry.file_hash.as_deref().unwrap_or(""))?;
+                if entry.stage == Stage::ReceiptSent {
+                    return Ok(ReceiveOutcome {
+                        transfer_id: entry.transfer_id,
+                        path: p,
+                        receipt_sent: true,
+                        status: entry.status_text(),
+                    });
+                }
+                self.send_receipt(&mut journal, entry).await
+            }
+            Stage::Verified => {
+                let tmp = entry
+                    .temp_path
+                    .clone()
+                    .ok_or_else(|| ClientError::State("geçici dosya yok".into()))?;
+                recv::verify_file(&tmp, entry.size_bytes, entry.file_hash.as_deref().unwrap_or(""))?;
+                let env = self.api.get_envelope(entry.transfer_id).await?;
+                if env.envelope_hash != entry.envelope_hash {
+                    return Err(ClientError::Crypto(guide_crypto::CryptoError::EnvelopeHash));
+                }
+                let keys = self.keys()?;
+                self.publish_and_receipt(&mut journal, entry, &keys, &env).await
+            }
+            Stage::Downloading => {
+                // The plaintext `.part` is rebuilt from the verified sealed sidecar.
+                let (id, dir) = (entry.transfer_id, entry.dest_dir.clone());
+                let _ = std::fs::remove_file(dir.join(format!(".guide-{id}.part")));
+                drop(_g);
+                Box::pin(self.receive(id, &dir)).await
+            }
+        }
+    }
+
+    /// Resume all unfinished receive journal entries and sender spools.
+    pub async fn resume(&self) -> Vec<(Uuid, Result<String>)> {
+        let mut out = vec![];
+        if let Ok(j) = self.journal() {
+            for e in j.pending() {
+                let id = e.transfer_id;
+                out.push((
+                    id,
+                    self.resume_entry(e)
+                        .await
+                        .map(|o| format!("{} — {}", o.status, o.path.display())),
+                ));
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(self.profile.tmp_dir()) {
+            for d in rd.flatten() {
+                let name = d.file_name().to_string_lossy().to_string();
+                if let Some(id) = name.strip_prefix("send-").and_then(|s| s.parse::<Uuid>().ok()) {
+                    if sealing_alive(&d.path()) {
+                        continue;
+                    }
+                    let r = if spool::read_envelope(&d.path()).is_ok() {
+                        self.drive_upload(id)
+                            .await
+                            .map(|v| format!("gönderim {}", v.state.as_str()))
+                    } else {
+                        // Incomplete preparation: close the old transfer, never re-encrypt it.
+                        spool::remove_spool(&d.path());
+                        match self.api.get_transfer(id).await {
+                            Ok(v) if !v.state.is_terminal() => self
+                                .api
+                                .cancel(id, v.version)
+                                .await
+                                .map(|_| "eksik hazırlık iptal edildi; yeniden gönderin".into()),
+                            Ok(v) => Ok(format!("gönderim {}", v.state.as_str())),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    out.push((id, r));
+                }
+            }
+        }
+        out
+    }
+
+    fn spawn_lease_renewal(
+        &self,
+        id: Uuid,
+        kind: LeaseKind,
+        lease: Arc<Mutex<LeaseView>>,
+        lost: Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let api = self.api.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(LEASE_RENEW_SECS)).await;
+                let cur = lease.lock().await.clone();
+                let req = LeaseRequest {
+                    kind,
+                    expected_version: cur.version,
+                    lease_id: Some(cur.lease_id),
+                };
+                match api.lease(id, &req).await {
+                    Ok(l) => *lease.lock().await = l,
+                    Err(_) => {
+                        lost.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+        })
+    }
+
+    // ------------------------------------------------------------ realtime
+
+    /// Stay online: presence.ready, listen for hints, re-read state, optionally auto-receive.
+    /// Returns only on session revocation or a non-retryable error.
+    pub async fn watch(&self, auto_accept: Option<&Path>) -> Result<()> {
+        let mut attempt = 0u32;
+        loop {
+            let res: Result<()> = async {
+                let token = self.api.access_token().await?;
+                let mut conn = match ws::connect(&self.config.edge_url, self.tls.clone(), &token).await {
+                    Err(e) if e.status() == Some(401) => {
+                        let t = self.api.refresh_now(&token).await?;
+                        ws::connect(&self.config.edge_url, self.tls.clone(), &t).await?
+                    }
+                    r => r?,
+                };
+                ws::send_event(&mut conn, &ws::presence_ready()).await?;
+                attempt = 0;
+                let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<EventEnvelope>();
+                self.hub.attach(out_tx);
+                // Events may have been missed: reconcile from the API first.
+                self.reconcile(auto_accept).await;
+                let (mut sink, mut stream) = futures_util::StreamExt::split(conn);
+                // At most one direct receive runs next to the event pump (it needs the pump for signaling).
+                let mut job: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>> = None;
+                let r: Result<()> = loop {
+                    use futures_util::{SinkExt, StreamExt};
+                    use tokio_tungstenite::tungstenite::Message;
+                    tokio::select! {
+                        Some(o) = out_rx.recv() => {
+                            if let Err(e) = sink.send(Message::Text(serde_json::to_string(&o).expect("json").into())).await {
+                                break Err(ClientError::Network(e.to_string()));
+                            }
+                        }
+                        _ = async { job.as_mut().expect("guarded").await }, if job.is_some() => { job = None; }
+                        m = stream.next() => {
+                            let ev = match m {
+                                None | Some(Ok(Message::Close(_))) => break Ok(()),
+                                Some(Err(e)) => break Err(ClientError::Network(e.to_string())),
+                                Some(Ok(Message::Ping(p))) => { let _ = sink.send(Message::Pong(p)).await; continue }
+                                Some(Ok(Message::Text(t))) => match serde_json::from_str::<EventEnvelope>(&t) {
+                                    Ok(ev) if ev.v == PROTOCOL_VERSION => ev,
+                                    _ => continue,
+                                },
+                                Some(Ok(_)) => continue,
+                            };
+                            if ev.kind.starts_with("rtc.") {
+                                if !self.hub.deliver(&ev) && ev.kind == events::RTC_OFFER {
+                                    match (auto_accept, job.is_none(), self.p2p.is_some()) {
+                                        (Some(dir), true, true) => job = Some(Box::pin(self.direct_receive(ev, dir))),
+                                        _ => self.hub.refuse(&ev),
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Err(e) = self.handle_event(ev, auto_accept).await {
+                                break Err(e);
+                            }
+                        }
+                    }
+                };
+                self.hub.detach();
+                r
+            }
+            .await;
+            match res {
+                Err(e) if !(e.is_retryable() || matches!(e, ClientError::Network(_))) => return Err(e),
+                _ => {}
+            }
+            let d = backoff::delay(attempt);
+            self.emit(Progress::Reconnecting {
+                attempt,
+                delay_ms: d.as_millis() as u64,
+            });
+            tokio::time::sleep(d).await;
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
+    async fn handle_event(&self, ev: EventEnvelope, auto_accept: Option<&Path>) -> Result<()> {
+        self.emit(Progress::Event {
+            kind: ev.kind.clone(),
+            transfer_id: ev.transfer_id,
+        });
+        match ev.kind.as_str() {
+            events::SESSION_REVOKED => return Err(ClientError::NotLoggedIn),
+            // Payload shape is not part of the contract: always pull.
+            message_events::MESSAGE_NEW => {
+                let _ = self.sync_messages().await;
+            }
+            message_events::MESSAGE_DELIVERED | message_events::MESSAGE_READ => {
+                if ev.kind == message_events::MESSAGE_DELIVERED {
+                    let _ = self.sync_messages().await;
+                }
+                if let Some(conv) = ev
+                    .payload
+                    .get("conversationId")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                {
+                    let _ = self.refresh_receipts(conv).await;
+                }
+            }
+            events::POLICY_CHANGED => {
+                *self.read_setting.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
+            message_events::CONVERSATION_CHANGED => {
+                let conversation_id = ev
+                    .payload
+                    .get("conversationId")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok());
+                self.emit(Progress::ConversationChanged { conversation_id });
+            }
+            events::TRANSFER_AVAILABLE | events::TRANSFER_CHANGED => {
+                if let Some(id) = ev.transfer_id
+                    && let Ok(v) = self.api.get_transfer(id).await
+                {
+                    self.emit(Progress::State {
+                        transfer_id: id,
+                        state: v.state,
+                        route: v.route,
+                    });
+                    if let Some(dir) = auto_accept
+                        && self.config.device_id == Some(v.recipient_device_id)
+                        && v.state == TransferState::Queued
+                    {
+                        self.auto_receive(id, dir).await;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    /// Reconcile after (re)connect: finish journaled receives, then pick up queued items.
+    /// Sender spools are left to the explicit `resume` command.
+    async fn reconcile(&self, auto_accept: Option<&Path>) {
+        let _ = self.sync_messages().await;
+        if let Ok(j) = self.journal() {
+            for e in j.pending() {
+                let id = e.transfer_id;
+                if let Err(err) = self.resume_entry(e).await {
+                    self.report_failure(id, &err);
+                }
+            }
+        }
+        if let (Some(dir), Ok(list)) = (auto_accept, self.inbox().await) {
+            for t in list.into_iter().filter(|t| t.state == TransferState::Queued) {
+                self.auto_receive(t.transfer_id, dir).await;
+            }
+        }
+    }
+
+    async fn auto_receive(&self, id: Uuid, dir: &Path) {
+        if self.failed.lock().unwrap().contains(&id) {
+            return;
+        }
+        if let Err(e) = self.receive(id, dir).await {
+            self.report_failure(id, &e);
+        }
+    }
+
+    fn report_failure(&self, id: Uuid, e: &ClientError) {
+        if matches!(e, ClientError::Crypto(_)) {
+            self.failed.lock().unwrap().insert(id);
+        }
+        self.emit(Progress::ReceiveFailed {
+            transfer_id: id,
+            code: e.code(),
+            suggestion: e.suggestion(),
+        });
+    }
+}
+
+/// True if the spool carries a `sealing.pid` of a live process.
+fn sealing_alive(dir: &Path) -> bool {
+    let Ok(s) = std::fs::read_to_string(dir.join("sealing.pid")) else {
+        return false;
+    };
+    let Ok(pid) = s.trim().parse::<i32>() else { return false };
+    pid > 0 && process_alive(pid as u32)
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks for existence/permission.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: handle checked for null and closed; out-pointer valid.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+}
+
+struct EdgeChunks<'a> {
+    api: &'a ApiClient,
+    id: Uuid,
+    lease: Arc<Mutex<LeaseView>>,
+    lost: Arc<AtomicBool>,
+}
+
+impl ChunkSource for EdgeChunks<'_> {
+    async fn fetch(&mut self, n: u64) -> Result<Vec<u8>> {
+        if self.lost.load(Ordering::SeqCst) {
+            return Err(ClientError::State("indirme kirası kaybedildi".into()));
+        }
+        let lid = self.lease.lock().await.lease_id;
+        self.api.get_chunk(self.id, n, lid).await
+    }
+}
+
+// ------------------------------------------------------------------ local store, messaging
+
+impl Guide {
+    /// The encrypted local store (key in the KeyStore), opened on first use.
+    pub fn local_store(&self) -> Result<Arc<LocalStore>> {
+        if let Some(s) = self.local.get() {
+            return Ok(s.clone());
+        }
+        let s = Arc::new(LocalStore::open(self.profile.local_store_path(), &*self.store)?);
+        Ok(self.local.get_or_init(|| s).clone())
+    }
+
+    pub fn local_state(&self) -> Result<LocalState> {
+        self.local_store()?.load()
+    }
+
+    fn record_transfer(&self, m: TransferMeta) -> Result<()> {
+        self.local_store()?.append(&[LocalRecord::Transfer(m)])
+    }
+
+    /// Best-effort `reject {reason: INTEGRITY_FAILED}`; never masks the original error.
+    async fn report_integrity(&self, id: Uuid, e: &ClientError) {
+        if matches!(e, ClientError::Crypto(guide_crypto::CryptoError::WrongRecipient)) {
+            return;
+        }
+        if let Ok(v) = self.api.get_transfer(id).await
+            && !v.state.is_terminal()
+        {
+            let _ = self
+                .api
+                .reject_with(id, v.version, Some(RejectReason::IntegrityFailed))
+                .await;
+        }
+    }
+
+    fn my_user(&self) -> Result<Uuid> {
+        self.config
+            .user_id
+            .ok_or_else(|| ClientError::Profile("kullanıcı kimliği bilinmiyor; önce giriş yapın".into()))
+    }
+
+    /// Conversations with locally tracked unread counts, newest activity first.
+    pub async fn conversations(&self) -> Result<Vec<ChatSummary>> {
+        let list = self.api.conversations().await?;
+        let st = self.local_state().unwrap_or_default();
+        let changed: Vec<LocalRecord> = list
+            .iter()
+            .filter(|v| {
+                st.conversations
+                    .get(&v.conversation_id)
+                    .is_none_or(|o| o.version != v.version || o.title != v.title || o.members != v.members)
+            })
+            .map(|v| {
+                let mut v = v.clone();
+                v.unread = 0;
+                LocalRecord::Conversation(v)
+            })
+            .collect();
+        if let Ok(l) = self.local_store() {
+            let _ = l.append(&changed);
+        }
+        let mut out: Vec<ChatSummary> = list
+            .into_iter()
+            .map(|v| {
+                let id = v.conversation_id;
+                let last_text = st.conversation(id).last().map(|m| m.text.clone());
+                ChatSummary {
+                    unread: st.unread(id),
+                    view: v,
+                    last_text,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.view
+                .last_message_at
+                .cmp(&a.view.last_message_at)
+                .then(b.view.created_at.cmp(&a.view.created_at))
+        });
+        Ok(out)
+    }
+
+    pub async fn create_direct(&self, user_id: Uuid) -> Result<ConversationView> {
+        self.api
+            .create_conversation(&CreateConversationRequest {
+                kind: ConversationKind::Direct,
+                member_user_ids: vec![user_id],
+                title: None,
+            })
+            .await
+    }
+
+    pub async fn create_group(&self, title: &str, members: Vec<Uuid>) -> Result<ConversationView> {
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > MAX_GROUP_TITLE_CHARS {
+            return Err(ClientError::Other(format!(
+                "grup adı 1–{MAX_GROUP_TITLE_CHARS} karakter olmalı"
+            )));
+        }
+        if members.len() + 1 > MAX_GROUP_MEMBERS {
+            return Err(ClientError::Other(format!(
+                "grup en çok {MAX_GROUP_MEMBERS} üyeli olabilir"
+            )));
+        }
+        self.api
+            .create_conversation(&CreateConversationRequest {
+                kind: ConversationKind::Group,
+                member_user_ids: members,
+                title: Some(title.into()),
+            })
+            .await
+    }
+
+    pub async fn conversation(&self, id: Uuid) -> Result<ConversationView> {
+        self.api.conversation(id).await
+    }
+
+    /// Owner only; version-checked (re-reads once on 409).
+    pub async fn update_members(
+        &self,
+        id: Uuid,
+        add: Vec<Uuid>,
+        remove: Vec<Uuid>,
+        title: Option<String>,
+    ) -> Result<ConversationView> {
+        for attempt in 0..2 {
+            let cur = self.api.conversation(id).await?;
+            let req = UpdateMembersRequest {
+                expected_version: cur.version,
+                add_user_ids: add.clone(),
+                remove_user_ids: remove.clone(),
+                title: title.clone(),
+            };
+            match self.api.update_members(id, &req).await {
+                Err(e) if attempt == 0 && e.status() == Some(409) => continue,
+                r => return r,
+            }
+        }
+        unreachable!()
+    }
+
+    pub async fn leave_conversation(&self, id: Uuid) -> Result<()> {
+        self.api.leave_conversation(id).await
+    }
+
+    /// Resolve a user by user id, username-like display name or device name (directory).
+    pub async fn resolve_user(&self, who: &str) -> Result<(Uuid, String)> {
+        if let Ok(id) = who.parse::<Uuid>() {
+            return Ok((id, who.into()));
+        }
+        let mut m: Vec<(Uuid, String)> = self
+            .api
+            .directory(None)
+            .await?
+            .into_iter()
+            .filter(|e| e.display_name.eq_ignore_ascii_case(who) || e.device_name.eq_ignore_ascii_case(who))
+            .map(|e| (e.user_id, e.display_name))
+            .collect();
+        m.sort();
+        m.dedup();
+        match m.len() {
+            1 => Ok(m.remove(0)),
+            0 => Err(ClientError::NotFound(format!("'{who}' dizinde bulunamadı"))),
+            _ => Err(ClientError::Other(format!(
+                "'{who}' birden çok kullanıcıyla eşleşti; kullanıcı kimliği verin"
+            ))),
+        }
+    }
+
+    /// Seal for every active device of every member (own devices included) after TOFU,
+    /// post with the re-seal rule (see `messaging`), store the sent copy locally.
+    pub async fn send_message(
+        &self,
+        conv: Uuid,
+        text: &str,
+        reply_to: Option<Uuid>,
+        transfer_ids: Vec<Uuid>,
+        approvals: &Approvals,
+    ) -> Result<StoredMessage> {
+        let keys = self.keys()?;
+        let me = Me {
+            user_id: self.my_user()?,
+            device_id: self.my_device()?,
+            key_version: self.config.key_version,
+            keys: &keys,
+        };
+        let plain = MessagePlain {
+            text: text.to_owned(),
+            reply_to,
+            transfer_ids,
+        };
+        let (v, sealed) =
+            messaging::send_sealed(&*self.api, &self.profile.trust_path(), &me, approvals, conv, &plain).await?;
+        let m = StoredMessage {
+            message_id: v.message_id,
+            conversation_id: conv,
+            sender_user_id: me.user_id,
+            sender_device_id: me.device_id,
+            sent_at: sealed.body.header.sent_at.clone(),
+            received_at: v.received_at.clone(),
+            text: plain.text,
+            reply_to: plain.reply_to,
+            transfer_ids: plain.transfer_ids,
+            outgoing: true,
+            sender_trust: SenderTrust::Known,
+            delivered_devices: v.delivered_devices,
+            recipient_devices: v.recipient_devices,
+            read_users: 0,
+            recipient_users: 0,
+        };
+        let local = self.local_store()?;
+        local.append(&[
+            LocalRecord::Message(m.clone()),
+            LocalRecord::Read {
+                conversation_id: conv,
+                up_to: v.received_at.clone(),
+            },
+        ])?;
+        self.emit(Progress::MessageSent {
+            conversation_id: conv,
+            message_id: m.message_id,
+        });
+        Ok(m)
+    }
+
+    /// Check a conversation's device set for fingerprints that need confirmation, without sending.
+    pub async fn conversation_trust(&self, conv: Uuid) -> Result<Vec<crate::error::PendingTrust>> {
+        let keys = self.keys()?;
+        let me = Me {
+            user_id: self.my_user()?,
+            device_id: self.my_device()?,
+            key_version: self.config.key_version,
+            keys: &keys,
+        };
+        let devs = self.api.conversation_devices(conv).await?;
+        let tmp = self
+            .profile
+            .tmp_dir()
+            .join(format!("trust-probe-{}.json", Uuid::new_v4()));
+        let _ = std::fs::copy(self.profile.trust_path(), &tmp);
+        let r = messaging::check_devices(&tmp, &devs.devices, &me, &[]);
+        let _ = std::fs::remove_file(&tmp);
+        match r {
+            Ok(()) => Ok(vec![]),
+            Err(ClientError::TrustRequired(p)) => Ok(p),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Share a file in a conversation: one normal transfer per recipient device (own other
+    /// devices included, this device excluded), then one message carrying all transfer ids.
+    pub async fn share_file_in_conversation(
+        &self,
+        conv: Uuid,
+        path: &Path,
+        text: &str,
+        approvals: &Approvals,
+    ) -> Result<StoredMessage> {
+        let keys = self.keys()?;
+        let my_device = self.my_device()?;
+        let me = Me {
+            user_id: self.my_user()?,
+            device_id: my_device,
+            key_version: self.config.key_version,
+            keys: &keys,
+        };
+        let devs = self.api.conversation_devices(conv).await?;
+        messaging::check_devices(&self.profile.trust_path(), &devs.devices, &me, approvals)?;
+        let mut ids = vec![];
+        let mut handles = vec![];
+        for d in devs.devices.iter().filter(|d| d.device_id != my_device) {
+            // Already confirmed by the conversation TOFU above.
+            let h = self.begin_send(d, TrustDecision::default(), path, Some(conv)).await?;
+            ids.push(h.transfer.transfer_id);
+            handles.push(h);
+        }
+        for h in handles {
+            self.finish_send(h).await?;
+        }
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let text = if text.trim().is_empty() {
+            format!("📎 {name}")
+        } else {
+            text.to_owned()
+        };
+        self.send_message(conv, &text, None, ids, approvals).await
+    }
+
+    /// Pull pending messages for this device, verify, store, ack.
+    pub async fn sync_messages(&self) -> Result<SyncReport> {
+        let _g = self.msg_lock.lock().await;
+        let keys = self.keys()?;
+        let views = self.api.pending_messages().await?;
+        let r = messaging::ingest(
+            &*self.api,
+            &*self.local_store()?,
+            &self.profile.trust_path(),
+            &keys,
+            self.my_device()?,
+            views,
+        )
+        .await?;
+        if !r.new_messages.is_empty() || !r.failed.is_empty() {
+            self.emit(Progress::MessagesSynced {
+                new: r.new_messages.clone(),
+                conversations: r.conversations.clone(),
+                failed: r.failed.len(),
+            });
+        }
+        Ok(r)
+    }
+
+    /// Pull a conversation's history (also refreshes delivery counts of known messages).
+    pub async fn sync_conversation(&self, conv: Uuid) -> Result<SyncReport> {
+        let _g = self.msg_lock.lock().await;
+        let keys = self.keys()?;
+        let r = messaging::sync_conversation(
+            &*self.api,
+            &*self.local_store()?,
+            &self.profile.trust_path(),
+            &keys,
+            self.my_device()?,
+            conv,
+        )
+        .await?;
+        // Purged ciphertext is no longer in the page: delivery and read state come from here.
+        let _ = self.refresh_receipts(conv).await;
+        self.emit(Progress::MessagesSynced {
+            new: r.new_messages.clone(),
+            conversations: vec![conv],
+            failed: r.failed.len(),
+        });
+        Ok(r)
+    }
+
+    /// Local messages of a conversation, oldest first.
+    pub fn conversation_messages(&self, conv: Uuid) -> Result<Vec<StoredMessage>> {
+        Ok(self.local_state()?.conversation(conv).into_iter().cloned().collect())
+    }
+
+    /// Organisation policy and own preference for read receipts (cached; refreshed on `policy.changed`).
+    pub async fn read_receipts(&self) -> Result<ReadReceiptsSetting> {
+        if let Some(s) = *self.read_setting.lock().unwrap_or_else(|p| p.into_inner()) {
+            return Ok(s);
+        }
+        let s = self.api.me().await?.read_receipts.unwrap_or(ReadReceiptsSetting {
+            enabled: false,
+            organization_enabled: false,
+        });
+        *self.read_setting.lock().unwrap_or_else(|p| p.into_inner()) = Some(s);
+        Ok(s)
+    }
+
+    pub async fn set_read_receipts(&self, enabled: bool) -> Result<ReadReceiptsSetting> {
+        let s = self.api.update_preferences(enabled).await?;
+        *self.read_setting.lock().unwrap_or_else(|p| p.into_inner()) = Some(s);
+        Ok(s)
+    }
+
+    /// Pull delivery and read state of own messages and store what changed.
+    pub async fn refresh_receipts(&self, conv: Uuid) -> Result<()> {
+        let r = self.api.receipts(conv).await?;
+        let st = self.local_state()?;
+        let recs: Vec<LocalRecord> = r
+            .receipts
+            .into_iter()
+            .filter(|x| {
+                st.messages.get(&x.message_id).is_some_and(|m| {
+                    (
+                        m.delivered_devices,
+                        m.recipient_devices,
+                        m.read_users,
+                        m.recipient_users,
+                    ) != (
+                        x.delivered_devices,
+                        x.recipient_devices,
+                        x.read_users,
+                        x.recipient_users,
+                    )
+                })
+            })
+            .map(|x| LocalRecord::Receipt {
+                message_id: x.message_id,
+                delivered: x.delivered_devices,
+                total: x.recipient_devices,
+                read_users: x.read_users,
+                recipient_users: x.recipient_users,
+            })
+            .collect();
+        if !recs.is_empty() {
+            self.local_store()?.append(&recs)?;
+            self.emit(Progress::ReceiptsChanged { conversation_id: conv });
+        }
+        Ok(())
+    }
+
+    /// Tell the edge the open conversation has been read, once per new incoming message and only
+    /// when policy and preference allow. Callers invoke it only while the chat is on screen and the
+    /// app is in the foreground; failures (offline, policy) are left for the next open.
+    pub async fn report_read(&self, conv: Uuid) -> Result<bool> {
+        let st = self.local_state()?;
+        let me = self.my_user()?;
+        let Some(last_in) = st
+            .conversation(conv)
+            .into_iter()
+            .rfind(|m| m.sender_user_id != me)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if st.reported.get(&conv).is_some_and(|r| *r >= last_in.received_at) {
+            return Ok(false);
+        }
+        if !self.read_receipts().await?.effective() {
+            return Ok(false);
+        }
+        self.api.read_messages(conv, last_in.message_id).await?;
+        self.local_store()?.append(&[LocalRecord::ReadReported {
+            conversation_id: conv,
+            up_to: last_in.received_at,
+        }])?;
+        Ok(true)
+    }
+
+    pub fn mark_read(&self, conv: Uuid) -> Result<()> {
+        let st = self.local_state()?;
+        if let Some(last) = st.conversation(conv).last() {
+            self.local_store()?.append(&[LocalRecord::Read {
+                conversation_id: conv,
+                up_to: last.received_at.clone(),
+            }])?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,8 @@
+GUIDE kabul koşusu 20261216T183501Z-local-3185
+komut: acceptance --case T02 --case T06
+ağaç özeti: 06beec4eadf3d4e8e6c8a5ebdfbfb1c806074eb99da91d2ebd48dec6d57bcf0f (99 dosya)
+
+T02    BAŞARISIZ        Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret
+        ✗ USER rolüyle POST /admin/users — beklenen: 403 | gerçekleşen: 401
+T06    BAŞARISIZ        K2: çevrimdışı alıcı, 10 MB, gönderici ve edge kapanır, edge yeniden başlar, teslim, temizlik
+        ✗ teslim sonrası zarf erişimi kapalı — beklenen: 404 veya 410 | gerçekleşen: terminal (409)

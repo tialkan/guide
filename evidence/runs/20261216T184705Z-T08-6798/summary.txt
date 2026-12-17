@@ -1,0 +1,6 @@
+GUIDE kabul koşusu 20261216T184705Z-T08-6798
+komut: acceptance --case T08
+ağaç özeti: 4668a85443d5476ebfbdfaddfc87b7256e52c0246eebe65068fe60df63fa0e10 (103 dosya)
+
+T08    BAŞARISIZ        Bozuk parça: istemci yayınlamaz, makbuz yok
+        ✗ A: bozuk kuyruk kira düştükten sonra teslim edilebilir (QUEUED) gösterilmez — beklenen: FAILED vb., QUEUED değil | gerçekleşen: QUEUED

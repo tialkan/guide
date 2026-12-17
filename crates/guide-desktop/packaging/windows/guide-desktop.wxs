@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- GUIDE masaüstü MSI tanımı (WiX v4). Windows'ta, zip açıldıktan sonra:
+       wix build packaging\guide-desktop.wxs -d BinDir=. -d Version=0.1.0 -o GUIDE.msi
+     Bu dosya macOS'ta derlenemedi (MSI: ÇALIŞTIRILAMADI). İmza: signtool ile Authenticode (kurum sertifikası) gerekir;
+     imzasız MSI TEST PAKETİdir. Anahtarlar Windows Kimlik Bilgisi Yöneticisi'nde (keyring windows-native) tutulur;
+     profil %LOCALAPPDATA%\GUIDE altındadır ve kaldırmada silinmez. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="GUIDE" Manufacturer="GUIDE" Version="$(var.Version)" UpgradeCode="5D7A3C2E-9B1F-4E52-8C1A-6F0B2D4E7A91" Language="1055" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="Daha yeni bir GUIDE sürümü kurulu." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="GUIDE">
+        <Component Id="MainExe" Guid="*">
+          <File Id="GuideDesktopExe" Source="$(var.BinDir)\guide-desktop.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="CliExe" Guid="*">
+          <File Id="GuideCliExe" Source="$(var.BinDir)\guide.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="Readme" Guid="*">
+          <File Id="ReadmeTxt" Source="$(var.BinDir)\README-TEST-PAKETI.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="*">
+        <Shortcut Id="GuideShortcut" Name="GUIDE" Description="Kurum içi güvenli dosya paylaşımı" Target="[INSTALLFOLDER]guide-desktop.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\GUIDE" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Main" Title="GUIDE">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="CliExe" />
+      <ComponentRef Id="Readme" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Package>
+</Wix>

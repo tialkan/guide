@@ -1,0 +1,36 @@
+{
+  "command": "acceptance --case T02",
+  "endedAt": "2026-12-16T20:29:39.40156Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 1,
+  "results": [
+    {
+      "case": "T02",
+      "checks": 15,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [
+        "cihaz iptali sonrası mevcut bağlantıda sonraki istek"
+      ],
+      "status": "BAŞARISIZ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    }
+  ],
+  "runId": "20261216T202928Z-T02-40670",
+  "startedAt": "2026-12-16T20:29:28.370026Z",
+  "summary": {
+    "fail": 1,
+    "notRun": 0,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 130,
+    "value": "a5155c7b05b461e11efc32c170f249d65f19b097ee14d746b126ec823522f137"
+  }
+}

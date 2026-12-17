@@ -1,0 +1,17 @@
+[Unit]
+Description=GUIDE denetim kontrol noktası (audit:checkpoint)
+Requires=guide-edge.service
+After=guide-edge.service
+
+[Service]
+Type=oneshot
+User=guide
+Group=guide
+EnvironmentFile=/etc/guide/guide.env
+WorkingDirectory=/var/lib/guide
+ExecStart=/opt/guide/current/bin/guide-edge audit:checkpoint
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/guide
+ProtectHome=yes
+PrivateTmp=yes

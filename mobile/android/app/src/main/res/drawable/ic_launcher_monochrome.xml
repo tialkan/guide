@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 13 temalı ikon: aynı glif, düz tek renk. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt" android:width="108dp" android:height="108dp" android:viewportWidth="1024" android:viewportHeight="1024">
+  <path android:pathData="M346 251H506L652 397V694Q652 746 600 746H346Q294 746 294 694V303Q294 251 346 251Z" android:strokeColor="#FFFFFFFF" android:strokeWidth="32" android:strokeLineJoin="round" android:strokeLineCap="round"/>
+  <path android:pathData="M488 251V378Q488 416 526 416H652" android:strokeColor="#FFFFFFFF" android:strokeWidth="32" android:strokeLineJoin="round" android:strokeLineCap="round"/>
+  <path android:pathData="M374 502H574M374 570H574M374 638H574" android:strokeColor="#FFFFFFFF" android:strokeWidth="32" android:strokeLineJoin="round" android:strokeLineCap="round"/>
+  <path android:pathData="M655 548L746 580Q760 585 760 600V678C760 728 716 764 655 792C594 764 550 728 550 678V600Q550 585 564 580Z" android:fillColor="#FFFFFFFF"/>
+</vector>

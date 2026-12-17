@@ -1,0 +1,15 @@
+Package: guide-desktop
+Version: __VERSION__
+Section: net
+Priority: optional
+Architecture: amd64
+Installed-Size: __INSTALLED_SIZE__
+Depends: __DEPENDS__
+Recommends: libegl1 | libgl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxrandr2, libxi6, libwayland-client0, xdg-desktop-portal, gnome-keyring | kwalletmanager
+Maintainer: GUIDE <guide@kurum.invalid>
+Homepage: https://guide.test/
+Description: GUIDE masaüstü istemcisi ve guide CLI (TEST PAKETİ, imzasız)
+ Kurum içi uçtan uca şifreli dosya paylaşımı. Cihaz anahtarları Secret Service
+ (org.freedesktop.secrets: GNOME Keyring veya KWallet) içinde saklanır; servis
+ yoksa uygulama açık metne düşmez, kurulum yardımı gösterir. Grafik ve pencere
+ kitaplıkları çalışma anında dlopen ile yüklenir (Recommends).

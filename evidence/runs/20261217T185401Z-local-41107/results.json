@@ -1,0 +1,56 @@
+{
+  "command": "acceptance --suite local --report",
+  "endedAt": "2026-12-17T18:55:24.786703Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": null,
+  "results": [
+    {
+      "case": "T01",
+      "checks": 9,
+      "detail": "T01/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok"
+    },
+    {
+      "case": "T02",
+      "checks": 24,
+      "detail": "T02/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret"
+    },
+    {
+      "case": "T03",
+      "checks": 34,
+      "detail": "T03/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "Boyut sınırları, 1 GB+1 reddi, Unicode ad, ad çakışması"
+    }
+  ],
+  "runId": "20261217T185401Z-local-41107",
+  "startedAt": "2026-12-17T18:54:01.09358Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 0,
+    "pass": 3
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 155,
+    "value": "bbdb64c463b5dee1f2b82b51066e6d156aade3315fcc08c15cd328e40531066b"
+  }
+}

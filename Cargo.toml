@@ -1,0 +1,96 @@
+[package]
+name = "guide"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "EUPL-1.2"
+description = "GUIDE edge node: KVKK-compliant in-house secure file sharing"
+
+# Keep `app` as the library name when renaming the package.
+[lib]
+name = "app"
+
+[[bin]]
+name = "guide-edge"
+path = "src/main.rs"
+
+[workspace]
+members = [".", "crates/*", "tests/system", "tests/field", "xtask"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+license = "EUPL-1.2"
+version = "0.1.0"
+
+[workspace.dependencies]
+guide-contracts = { path = "crates/guide-contracts" }
+guide-crypto = { path = "crates/guide-crypto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net", "time", "sync"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+sha2 = "0.11"
+hex = "0.4"
+
+[features]
+# Injected clock for acceptance test T07 (GUIDE_TEST_CLOCK). Never enable in a production build.
+test-clock = []
+# `app::testing` (F-26). Enabled only by this package's own dev-dependency below, so integration
+# tests get it and `cargo build --bin guide-edge` does not.
+testing = []
+
+[dependencies]
+laravel-rust = { version = "0.3", default-features = false, features = ["database-sqlite", "minijinja"] }
+mimalloc = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing = "0.1"
+guide-contracts.workspace = true
+guide-crypto.workspace = true
+guide-pki = { path = "crates/guide-pki" }
+uuid.workspace = true
+base64.workspace = true
+sha2.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+jsonwebtoken = { version = "9", default-features = false }
+ed25519-dalek = "3"
+getrandom = "0.4"
+ipnet = "2"
+libc = "0.2"
+futures-util = "0.3"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+
+[dev-dependencies]
+guide = { path = ".", features = ["testing"] }
+tokio-tungstenite = "0.29"
+# In-process LDAPv3 test directory (L01–L06); MPL-2.0, test-only.
+ldap3_proto = "0.9"
+tokio-util = { version = "0.7", features = ["codec"] }
+
+# Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
+[profile.dev]
+debug = false
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 4

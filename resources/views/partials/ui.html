@@ -1,0 +1,7 @@
+{#- Gömülü ikonlar (CSP img-src 'self': harici istek yok). İkon her zaman metnin yanında, aria-hidden. -#}
+{% macro icon(name) %}{% include "panel::partials.icons." ~ name %}{% endmacro %}
+{% macro tag(tone, label, name=none) -%}
+{%- set fallback = {"ok": "status-delivered", "err": "status-failed", "warn": "warning", "info": "info", "mute": "status-cancelled"} -%}
+<span class="tag {{ tone }}">{{ icon(name or fallback[tone] or "info") }}{{ label }}</span>
+{%- endmacro %}
+{% macro empty(text) %}<div class="empty"><span class="empty-art" aria-hidden="true"></span><p>{{ text }}</p></div>{% endmacro %}

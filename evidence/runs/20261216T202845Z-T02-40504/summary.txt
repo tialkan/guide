@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T202845Z-T02-40504
+komut: acceptance --case T02
+ağaç özeti: 54566d55af6848904a79b4daf4035a9eeb8e6efb795dc5060fcad4a34a950f10 (130 dosya)
+
+T02    GEÇTİ            Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret

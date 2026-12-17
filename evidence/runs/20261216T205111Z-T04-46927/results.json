@@ -1,0 +1,41 @@
+{
+  "command": "acceptance --case T04",
+  "endedAt": "2026-12-16T20:52:12.149782Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 1,
+  "results": [
+    {
+      "case": "T04",
+      "checks": 17,
+      "detail": "T04/result.json",
+      "error": null,
+      "failedChecks": [
+        "10 MB: alice (sender) seçili ICE çifti ve kanal sayaçları",
+        "10 MB: bob (recipient) seçili ICE çifti ve kanal sayaçları",
+        "100 MB: alice (sender) seçili ICE çifti ve kanal sayaçları",
+        "100 MB: bob (recipient) seçili ICE çifti ve kanal sayaçları"
+      ],
+      "partial": "aynı makinede loopback; iki gerçek cihaz/LAN değil",
+      "status": "BAŞARISIZ",
+      "title": "İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz"
+    }
+  ],
+  "runId": "20261216T205111Z-T04-46927",
+  "startedAt": "2026-12-16T20:51:11.919785Z",
+  "summary": {
+    "fail": 1,
+    "notRun": 0,
+    "partial": 0,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 133,
+    "value": "be45e0c5076343ba7b9818287614eba4352edef7f6b30adcacfe0389b1bf82a9"
+  }
+}

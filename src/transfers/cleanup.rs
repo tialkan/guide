@@ -1,0 +1,375 @@
+//! Cleanup worker (≤60 s tick) and start-up reconciliation (sections 6.2.3–6.2.5).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+
+use guide_contracts::TransferState as S;
+use laravel::db;
+use serde::Serialize;
+
+use super::{Transfer, load, settle, store};
+use crate::services::audit::{self, Event};
+use crate::services::support::{ApiResult, now_ms, tx};
+
+static LAST_RUN: LazyLock<Mutex<HashMap<PathBuf, i64>>> = LazyLock::new(Default::default);
+
+/// Last successful worker run (ms) for this node's data directory, for readiness.
+pub fn last_run() -> i64 {
+    LAST_RUN
+        .lock()
+        .unwrap()
+        .get(&crate::services::support::data_dir())
+        .copied()
+        .unwrap_or(0)
+}
+pub const INTERVAL_SECS: u64 = 30;
+
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the periodic worker runs in this process (`serve --no-cleanup` turns it off).
+pub fn enabled() -> bool {
+    ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Fold the WAL into the main file and truncate it, so overwritten pages (secure_delete) are
+/// not kept in the log. Returns an error when readers kept the checkpoint from completing.
+pub async fn checkpoint_wal() -> laravel::Result<()> {
+    let row = db::query!("PRAGMA wal_checkpoint(TRUNCATE)").select_one().await?;
+    let busy: i64 = match row {
+        Some(row) => row.try_get::<i64>("busy").unwrap_or(1),
+        None => 0,
+    };
+    if busy != 0 {
+        return Err(laravel::Error::from(std::io::Error::other("wal checkpoint busy")));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupReport {
+    pub expired: usize,
+    pub leases_released: usize,
+    pub disposed: usize,
+    pub retried: usize,
+    pub messages_purged: usize,
+    pub reads_purged: u64,
+}
+
+/// One worker pass: expire, release dead leases, dispose terminal transfers, checkpoint audit.
+pub async fn run_once() -> ApiResult<CleanupReport> {
+    let mut report = CleanupReport {
+        expired: expire_due().await?,
+        ..Default::default()
+    };
+    report.leases_released = release_dead_leases().await?;
+    let jobs = db::query!("SELECT id, transfer_id FROM outbox WHERE kind = 'cleanup' AND state IN ('PENDING','RETRY') ORDER BY id LIMIT 100")
+        .select()
+        .await?;
+    for row in jobs {
+        let (job, transfer): (i64, String) = (row.try_get("id")?, row.try_get("transfer_id")?);
+        match dispose(job, &transfer).await {
+            Ok(()) => report.disposed += 1,
+            Err(error) => {
+                report.retried += 1;
+                let (now, message) = (now_ms(), error.to_string().chars().take(200).collect::<String>());
+                db::query!(
+                    "UPDATE outbox SET state = 'RETRY', attempts = attempts + 1, last_error = {message}, updated_at = {now} WHERE id = {job}"
+                )
+                .update()
+                .await?;
+            }
+        }
+    }
+    let purged = crate::services::messaging::purge_due().await?;
+    if !purged.is_empty() {
+        let physical = checkpoint_wal().await.is_ok();
+        crate::services::messaging::record_purged(&purged, physical).await?;
+        report.messages_purged = purged.len();
+    }
+    report.reads_purged = crate::services::messaging::purge_expired_reads().await?;
+    super::flush_notifications().await;
+    prune_ephemeral().await?;
+    crate::services::retention::enforce(now_ms()).await?;
+    maybe_checkpoint().await?;
+    LAST_RUN
+        .lock()
+        .unwrap()
+        .insert(crate::services::support::data_dir(), now_ms());
+    Ok(report)
+}
+
+/// Expire every open transfer whose TTL has passed.
+pub async fn expire_due() -> ApiResult<usize> {
+    let now = now_ms();
+    let ids = db::query!(
+        "SELECT id FROM transfers WHERE expires_at <= {now} AND state NOT IN ('DELIVERED','EXPIRED','CANCELLED','REJECTED','FAILED')"
+    )
+    .select_as::<String>()
+    .await?;
+    let count = ids.len();
+    for id in ids {
+        tx(async |_| {
+            if let Some(t) = load(&id).await? {
+                settle(t).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(count)
+}
+
+/// DOWNLOADING with an expired lease returns to QUEUED (partial progress kept client-side).
+async fn release_dead_leases() -> ApiResult<usize> {
+    let now = now_ms();
+    let ids = db::query!(
+        "SELECT t.id FROM transfers t WHERE t.state = 'DOWNLOADING'
+         AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.transfer_id = t.id AND l.active = 1 AND l.expires_at > {now})"
+    )
+    .select_as::<String>()
+    .await?;
+    let count = ids.len();
+    for id in ids {
+        tx(async |_| {
+            let Some(t) = load(&id).await? else { return Ok(()) };
+            if t.state() == S::Downloading {
+                db::query!("UPDATE leases SET active = 0 WHERE transfer_id = {id} AND active = 1")
+                    .update()
+                    .await?;
+                super::transition(&t, S::Queued, t.route(), Some("LEASE_EXPIRED"), None).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    db::query!("UPDATE leases SET active = 0 WHERE active = 1 AND expires_at <= {now} AND kind = 'direct'")
+        .update()
+        .await?;
+    Ok(count)
+}
+
+/// PENDING → RUNNING → DONE only after deletion is verified on disk.
+async fn dispose(job: i64, transfer: &str) -> ApiResult<()> {
+    let now = now_ms();
+    db::query!("UPDATE outbox SET state = 'RUNNING', updated_at = {now} WHERE id = {job}")
+        .update()
+        .await?;
+    db::query!("UPDATE transfers SET cleanup_state = 'RUNNING' WHERE id = {transfer}")
+        .update()
+        .await?;
+    let keys = db::query!("SELECT object_key FROM chunks WHERE transfer_id = {transfer}")
+        .select_as::<String>()
+        .await?;
+    let bytes = db::query!("SELECT COALESCE(SUM(cipher_len), 0) FROM chunks WHERE transfer_id = {transfer}")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    let owned = (transfer.to_string(), keys.clone());
+    let verified = laravel::task::spawn_blocking(move || -> std::io::Result<bool> {
+        let mut gone = true;
+        for key in &owned.1 {
+            gone &= store::remove(key)?;
+        }
+        store::remove_transfer_dir(&owned.0)?;
+        Ok(gone && owned.1.iter().all(|k| !store::exists(k)))
+    })
+    .await
+    .map_err(|_| crate::services::support::ApiErr::internal())?
+    .map_err(laravel::Error::from)?;
+    if !verified {
+        return Err(laravel::Error::from(std::io::Error::other("objects still present")).into());
+    }
+    let objects = keys.len() as i64;
+    // Logical deletion first: ciphertext rows, the envelope body (wrapped DEK) and every
+    // content-bearing replay record (idempotency responses, delivered notifications).
+    tx(async |_| {
+        db::query!("DELETE FROM chunks WHERE transfer_id = {transfer}")
+            .delete()
+            .await?;
+        db::query!("UPDATE envelopes SET body = NULL, purged_at = {now} WHERE transfer_id = {transfer}")
+            .update()
+            .await?;
+        db::query!("DELETE FROM idempotency WHERE transfer_id = {transfer}")
+            .delete()
+            .await?;
+        db::query!("DELETE FROM outbox WHERE kind = 'notify' AND state = 'DONE' AND transfer_id = {transfer}")
+            .delete()
+            .await?;
+        db::query!(
+            "UPDATE reservations SET released_at = {now} WHERE transfer_id = {transfer} AND released_at IS NULL"
+        )
+        .update()
+        .await?;
+        db::query!("UPDATE leases SET active = 0 WHERE transfer_id = {transfer}")
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    // Physical evidence is separate (section 6.2.5): secure_delete zeroed the freed cells, the
+    // checkpoint removes the old page images from the WAL. Media-level erasure is A7's plan.
+    let physical = checkpoint_wal().await.is_ok();
+    let physical_method = PHYSICAL_METHOD;
+    tx(async |_| {
+        db::query!(
+            "INSERT INTO disposal_records (subject_kind, transfer_id, method, objects, bytes, verified, result, physical_method, physical_verified, created_at)
+             VALUES ('transfer', {transfer}, 'chunk files unlink+fsync, verified absent; envelope body and wrapped key nulled; replay records deleted',
+                     {objects}, {bytes}, 1, 'DONE', {physical_method}, {physical}, {now})"
+        )
+        .insert()
+        .await?;
+        db::query!("UPDATE transfers SET cleanup_state = 'DONE' WHERE id = {transfer}").update().await?;
+        db::query!("UPDATE outbox SET state = 'DONE', done_at = {now}, updated_at = {now} WHERE id = {job}").update().await?;
+        audit::append(Event::new("transfer.disposed").transfer(transfer).reason(if physical { "PHYSICAL_OK" } else { "PHYSICAL_PENDING" })).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// What the physical step does and does not prove (stored with every disposal record).
+pub const PHYSICAL_METHOD: &str = "sqlite secure_delete=ON + wal_checkpoint(TRUNCATE) succeeded; file blocks unlinked (SSD/NVMe media erasure not proven)";
+
+/// Short-lived technical rows with no evidential value (F-06, partial): used/expired
+/// challenges, delivered hints and stale login counters. Other record classes wait for the
+/// institution-approved periods in `docs/security/retention.md`.
+async fn prune_ephemeral() -> ApiResult<()> {
+    let now = now_ms();
+    let (day, hour) = (now - 86_400_000, now - 3_600_000);
+    db::query!("DELETE FROM challenges WHERE expires_at < {day}")
+        .delete()
+        .await?;
+    db::query!("DELETE FROM outbox WHERE kind = 'notify' AND state = 'DONE' AND done_at < {hour}")
+        .delete()
+        .await?;
+    db::query!(
+        "DELETE FROM login_failures WHERE updated_at < {day} AND (locked_until IS NULL OR locked_until < {now})"
+    )
+    .delete()
+    .await?;
+    Ok(())
+}
+
+async fn maybe_checkpoint() -> ApiResult<()> {
+    let head = db::query!("SELECT COALESCE(MAX(seq), 0) FROM audit_events")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    let last = db::query!("SELECT seq, created_at FROM checkpoints ORDER BY id DESC LIMIT 1")
+        .select_one()
+        .await?;
+    let due = match last {
+        None => head > 0,
+        Some(row) => row.try_get::<i64>("seq")? < head && now_ms() - row.try_get::<i64>("created_at")? > 600_000,
+    };
+    if due {
+        audit::checkpoint().await?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileReport {
+    pub temp_files_removed: usize,
+    pub orphan_objects_removed: usize,
+    pub missing_chunks: usize,
+    pub failed_transfers: usize,
+    pub leases_closed: u64,
+    pub jobs_requeued: u64,
+}
+
+/// Start-up reconciliation of disk and database after a crash or restart.
+pub async fn reconcile() -> ApiResult<ReconcileReport> {
+    let mut report = ReconcileReport {
+        temp_files_removed: store::clear_tmp(),
+        ..Default::default()
+    };
+    let known: std::collections::HashSet<String> = db::query!("SELECT object_key FROM chunks")
+        .select_as::<String>()
+        .await?
+        .into_iter()
+        .collect();
+    for key in store::all_keys() {
+        if !known.contains(&key) && store::remove(&key).unwrap_or(false) {
+            report.orphan_objects_removed += 1;
+        }
+    }
+    let rows = db::query!("SELECT transfer_id, idx, object_key FROM chunks")
+        .select()
+        .await?;
+    let mut broken = std::collections::BTreeSet::new();
+    for row in rows {
+        let key: String = row.try_get("object_key")?;
+        if !store::exists(&key) {
+            let (transfer, idx): (String, i64) = (row.try_get("transfer_id")?, row.try_get("idx")?);
+            db::query!("DELETE FROM chunks WHERE transfer_id = {transfer} AND idx = {idx}")
+                .delete()
+                .await?;
+            report.missing_chunks += 1;
+            broken.insert(transfer);
+        }
+    }
+    for id in broken {
+        tx(async |_| {
+            let Some(t): Option<Transfer> = load(&id).await? else {
+                return Ok(());
+            };
+            if matches!(t.state(), S::Queued | S::Downloading) {
+                super::transition(&t, S::Failed, t.route(), Some("CHUNK_LOST"), None).await?;
+                report.failed_transfers += 1;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    let now = now_ms();
+    report.leases_closed = db::query!("UPDATE leases SET active = 0 WHERE active = 1 AND expires_at <= {now}")
+        .update()
+        .await?;
+    report.jobs_requeued = db::query!("UPDATE outbox SET state = 'RETRY', updated_at = {now} WHERE state = 'RUNNING'")
+        .update()
+        .await?;
+    tx(async |_| {
+        audit::append(Event::new("node.reconcile").reason(Some(if report.missing_chunks > 0 {
+            "CHUNK_LOST"
+        } else {
+            "CLEAN"
+        })))
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(report)
+}
+
+/// After `backup:restore` (guide 9): the backup carries no queue content, so every open
+/// transfer becomes an explicit failure (`FAILED` / `RESTORED_WITHOUT_DATA`) instead of a
+/// queue entry that can never be delivered. Returns how many were failed.
+pub async fn fail_restored_transfers() -> ApiResult<u64> {
+    let ids = db::query!(
+        "SELECT id FROM transfers WHERE state NOT IN ('DELIVERED','EXPIRED','CANCELLED','REJECTED','FAILED')"
+    )
+    .select_as::<String>()
+    .await?;
+    let mut failed = 0;
+    for id in ids {
+        tx(async |_| {
+            let Some(t): Option<Transfer> = load(&id).await? else {
+                return Ok(());
+            };
+            if !t.state().is_terminal() {
+                super::transition(&t, S::Failed, t.route(), Some("RESTORED_WITHOUT_DATA"), None).await?;
+                failed += 1;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(failed)
+}

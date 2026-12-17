@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261217T015248Z-D01-61041
+komut: acceptance --case D01 --report
+ağaç özeti: 9991e132358afb075c3d8db0a760217f2e03e3fb1843cabab5cbb9c5c00bcf40 (139 dosya)
+
+D01    GEÇTİ            Masaüstü (guide-desktop worker) uçtan uca: sihirbaz, onay, dosya, makbuz, kişisel/grup mesaj, çıkış

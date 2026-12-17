@@ -1,0 +1,46 @@
+{
+  "command": "acceptance --case T04 --case T05B",
+  "endedAt": "2026-12-16T20:56:52.298596Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 0,
+  "results": [
+    {
+      "case": "T04",
+      "checks": 17,
+      "detail": "T04/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "aynı makinede loopback; iki gerçek cihaz/LAN değil",
+      "status": "KISMİ",
+      "title": "İki gerçek istemci P2P (loopback): 10 MB ve 100 MB, ICE çifti, kanal sayaçları, edge parça 0, tek makbuz"
+    },
+    {
+      "case": "T05B",
+      "checks": 9,
+      "detail": "T05B/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": "aynı makinede loopback; iki gerçek cihaz/LAN değil",
+      "status": "KISMİ",
+      "title": "T05 ek: P2P aktarım ortasında kesilir → TCP, aynı transferId, doğru dosya"
+    }
+  ],
+  "runId": "20261216T205449Z-local-47444",
+  "startedAt": "2026-12-16T20:54:49.627127Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 2,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 133,
+    "value": "d6133eb87021de87a6e7df32070e2233be5939a8e463656da719dd93fba41284"
+  }
+}

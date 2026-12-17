@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T194128Z-T08-27485
+komut: cargo test -p guide-system T08
+ağaç özeti: dfcdf5638e1a6ff80e37776def7a1128af73a816b3eced5cda4575fae00a42ca (115 dosya)
+
+T08    GEÇTİ            Bozuk parça: istemci yayınlamaz, makbuz yok

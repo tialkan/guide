@@ -1,0 +1,33 @@
+{
+  "command": "cargo test -p guide-system T08",
+  "endedAt": "2026-12-16T18:39:11.224512Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "results": [
+    {
+      "case": "T08",
+      "checks": 11,
+      "detail": "T08/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Bozuk parça: istemci yayınlamaz, makbuz yok"
+    }
+  ],
+  "runId": "20261216T183900Z-T08-4207",
+  "startedAt": "2026-12-16T18:39:00.41628Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "pass": 1
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 102,
+    "value": "030329390345d7cfbd3c577041be3485a7cbc8ff640b48d5107ce60508913d77"
+  }
+}

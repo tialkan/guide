@@ -1,0 +1,6 @@
+GUIDE kabul koşusu 20261216T202928Z-T02-40670
+komut: acceptance --case T02
+ağaç özeti: a5155c7b05b461e11efc32c170f249d65f19b097ee14d746b126ec823522f137 (130 dosya)
+
+T02    BAŞARISIZ        Yönetici, kullanıcı, kayıt kodu, CSR→CA, onay bekleyen cihaz, onay, giriş, yetkisiz ret
+        ✗ cihaz iptali sonrası mevcut bağlantıda sonraki istek — beklenen: 401 | gerçekleşen: hata: reqwest::Error { kind: Request, url: "https://127.0.0.1:54614/api/v1/me", source: hyper_util::client::legacy::Error(SendRequest, hyper::Error(Io, Custom { kind: InvalidData, error: AlertReceived(CertificateRevoked) })) }

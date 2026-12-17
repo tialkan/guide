@@ -1,0 +1,5 @@
+GUIDE kabul koşusu 20261216T193152Z-T05-20752
+komut: cargo test -p guide-system T05
+ağaç özeti: 8a5b66cf592dc06f15ce0a1d99761aaea5456e1846dc03ac855794305e96ac32 (114 dosya)
+
+T05    GEÇTİ            Alıcı çevrimiçi, doğrudan yol yok → otomatik TCP, aynı transferId, tek makbuz

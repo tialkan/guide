@@ -1,0 +1,33 @@
+{
+  "command": "acceptance --case T01",
+  "endedAt": "2026-12-16T18:34:58.765581Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "results": [
+    {
+      "case": "T01",
+      "checks": 9,
+      "detail": "T01/result.json",
+      "error": null,
+      "failedChecks": [],
+      "status": "GEÇTİ",
+      "title": "Yerel kurulum: boş dizin, iki kez göç, serve, hazır, panel varlıkları, dış ağ yok"
+    }
+  ],
+  "runId": "20261216T183454Z-T01-3110",
+  "startedAt": "2026-12-16T18:34:54.038816Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "pass": 1
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 99,
+    "value": "06beec4eadf3d4e8e6c8a5ebdfbfb1c806074eb99da91d2ebd48dec6d57bcf0f"
+  }
+}

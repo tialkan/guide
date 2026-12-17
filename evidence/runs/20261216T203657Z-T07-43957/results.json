@@ -1,0 +1,36 @@
+{
+  "command": "acceptance --case T07",
+  "endedAt": "2026-12-16T20:37:12.012242Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 0,
+  "results": [
+    {
+      "case": "T07",
+      "checks": 16,
+      "detail": "T07/result.json",
+      "error": null,
+      "failedChecks": [],
+      "partial": null,
+      "status": "GEÇTİ",
+      "title": "TTL sınırı (enjekte saat) ve işçi durdurma"
+    }
+  ],
+  "runId": "20261216T203657Z-T07-43957",
+  "startedAt": "2026-12-16T20:36:57.70133Z",
+  "summary": {
+    "fail": 0,
+    "notRun": 0,
+    "partial": 0,
+    "pass": 1
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 130,
+    "value": "b857c31a08295f679b70f65a07641bcb5fe3ce98776827505a4f97c171ec64db"
+  }
+}

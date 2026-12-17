@@ -1,0 +1,64 @@
+[package]
+name = "guide-client"
+description = "GUIDE headless client library and `guide` CLI (A6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "guide_client"
+
+[[bin]]
+name = "guide"
+path = "src/bin/guide.rs"
+
+[features]
+# Built-in WebRTC direct path (ADR 0009). Mobile builds turn it off (ADR 0011): edge/TCP only.
+default = ["p2p"]
+p2p = ["dep:webrtc"]
+
+[dependencies]
+ipnet = "2"
+guide-contracts.workspace = true
+guide-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+base64.workspace = true
+sha2.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+time = { version = "0.3", features = ["parsing", "formatting"] }
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"
+aes-gcm = "0.11"
+getrandom = "0.4"
+# P2P engine (see docs/desktop/p2p.md for the choice and size impact).
+webrtc = { version = "0.14", optional = true }
+bytes = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[dev-dependencies]
+guide-pki = { path = "../guide-pki" }

@@ -1,0 +1,38 @@
+{
+  "command": "acceptance --case D01 --report",
+  "endedAt": "2026-12-17T01:52:32.23287Z",
+  "environment": {
+    "host": "127.0.0.1 (loopback)",
+    "kernel": "Darwin 27.2.0 arm64",
+    "os": "27.2.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "exitCode": 1,
+  "results": [
+    {
+      "case": "D01",
+      "checks": 28,
+      "detail": "D01/result.json",
+      "error": null,
+      "failedChecks": [
+        "bob: gelen kutusunda aktarım görünür"
+      ],
+      "partial": null,
+      "status": "BAŞARISIZ",
+      "title": "Masaüstü (guide-desktop worker) uçtan uca: sihirbaz, onay, dosya, makbuz, kişisel/grup mesaj, çıkış"
+    }
+  ],
+  "runId": "20261217T015153Z-D01-59857",
+  "startedAt": "2026-12-17T01:51:53.442723Z",
+  "summary": {
+    "fail": 1,
+    "notRun": 0,
+    "partial": 0,
+    "pass": 0
+  },
+  "treeDigest": {
+    "algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*",
+    "files": 139,
+    "value": "6cd7d2dbf3c9ae5be9a626998ffc6e912271c4732545b205aae184e91c78e801"
+  }
+}

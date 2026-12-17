@@ -1,0 +1,30 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Değişikliği onayla{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+<div class="page-head"><div><h1>Değişikliği onayla</h1><p class="lead">Ayar sürümü {{ form.version }} üzerine kaydedilecek</p></div></div>
+<section class="panel" aria-labelledby="ozet"><h2 id="ozet">{{ icon("settings") }}Değişiklik özeti</h2>
+<div class="table-wrap"><table class="diff"><thead><tr><th scope="col">Ayar</th><th scope="col">Şimdiki</th><th scope="col">Yeni</th></tr></thead><tbody>
+{% for c in confirm.changes %}<tr><th scope="row">{{ c.label }}</th><td>{{ c.old }}</td><td><strong>{{ c.new }}</strong></td></tr>{% endfor %}
+</tbody></table></div></section>
+<form class="form" method="POST" action="/admin/settings">{{ csrf_field() }}
+<input type="hidden" name="version" value="{{ form.version }}">
+<input type="hidden" name="ttl_minutes" value="{{ form.ttl_minutes }}">
+<input type="hidden" name="user_quota_gb" value="{{ form.user_quota_gb }}">
+<input type="hidden" name="node_quota_gb" value="{{ form.node_quota_gb }}">
+<input type="hidden" name="message_ttl_days" value="{{ form.message_ttl_days }}">
+<input type="hidden" name="cidrs" value="{{ form.cidrs|default('', true) }}">
+<input type="hidden" name="p2p_cidrs" value="{{ form.p2p_cidrs|default('', true) }}">
+{% if form.read_receipts %}<input type="hidden" name="read_receipts" value="{{ form.read_receipts }}">{% endif %}
+<input type="hidden" name="confirm" value="1">
+{% if confirm.lockout %}
+<div class="notice err" role="alert"><strong>{{ icon("warning") }}Uyarı: bu değişiklik yönetici erişiminizi kesecek</strong>
+Yeni izinli ağ listesi, bu panele şu an bağlandığınız adresi kapsamıyor. Kaydederseniz bu oturum ve bu ağdan yapılacak tüm yönetim istekleri reddedilir.
+Erişimi geri almak için sunucuda yerel olarak şu komutu çalıştırın:
+<code class="cmd">guide-edge admin:recover-network</code>
+(Varsayılan özel ağlara döner; belirli ağ için <code>--cidr 10.10.0.0/16</code> ekleyin.)</div>
+{% if confirm.missing_ack %}<p class="field-error" role="alert">Kaydetmek için aşağıdaki kutuyu işaretleyin.</p>{% endif %}
+<label class="check"><input type="checkbox" name="accept_lockout" value="1" required> Erişimimin kesileceğini ve yerel kurtarma komutunu anladım.</label>
+{% endif %}
+<div class="actions"><button type="submit" {% if confirm.lockout %}class="danger"{% endif %}>{{ icon("accept") }}Onayla ve kaydet</button><a class="btn secondary" href="/admin/settings">{{ icon("cancel") }}Vazgeç</a></div>
+</form>
+{% endblock %}

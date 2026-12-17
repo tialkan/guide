@@ -1,0 +1,6 @@
+GUIDE kabul koşusu 20261216T232038Z-T12-30686
+komut: acceptance --case T12 --report
+ağaç özeti: a709025fa4091eb00f2148360518786baa2014b6505753c5b9d484f79b0fabd9 (137 dosya)
+
+T12    KISMİ            Yerel: alan yetersizliği (507), kill -9 + uzlaştırma, iki düğüm geçişinin yerel provası
+        kısmi: YEREL PROVA: aynı makinede iki edge süreci, gerçek iki Pi değil; eşzamanlı kota ve yarım yazım süreç içi edge testinde (gerçek süreç öldürme yarım parça anında hedeflenmedi)

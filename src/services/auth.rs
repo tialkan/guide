@@ -1,0 +1,691 @@
+//! Authentication (section 4.1): Argon2id passwords, JWT access tokens bound to the TLS client
+//! certificate, rotating refresh tokens, per-request user/session/device/CIDR checks.
+
+use std::net::IpAddr;
+
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use guide_contracts::{ACCESS_TOKEN_SECS, REFRESH_TOKEN_SECS, Role, TokenPair};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use laravel::db;
+use serde::{Deserialize, Serialize};
+
+use super::audit::{self, Event};
+use super::settings;
+use super::support::{ApiErr, ApiResult, b64, fail, iso, new_id, now_ms, random_bytes, secret_key, sha256_b64, tx};
+use crate::config::guide::Guide;
+
+/// Connection facts the TLS listener attaches to every request. Never derived from headers.
+#[derive(Debug, Clone)]
+pub struct PeerInfo {
+    pub ip: IpAddr,
+    pub cert_fingerprint: Option<String>,
+}
+
+/// Request headers the listener strips from client input (and sets itself, informationally).
+pub const PEER_CERT_HEADER: &str = "x-guide-client-cert-fingerprint";
+pub const PEER_IP_HEADER: &str = "x-guide-peer-ip";
+
+/// The verified peer: TLS facts plus the CIDR policy.
+#[derive(Debug, Clone)]
+pub struct Peer(pub PeerInfo);
+
+impl Peer {
+    pub fn fingerprint(&self) -> ApiResult<&str> {
+        self.0
+            .cert_fingerprint
+            .as_deref()
+            .ok_or(ApiErr::unauthorized("client_certificate_required"))
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Peer {
+    type Rejection = ApiErr;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiErr> {
+        let info = parts
+            .extensions
+            .get::<PeerInfo>()
+            .cloned()
+            .ok_or(ApiErr::unauthorized("tls_required"))?;
+        check_cidr(info.ip).await?;
+        // ADR 0005: a revoked certificate is refused here too, whatever the TLS layer decided.
+        if let Some(fp) = &info.cert_fingerprint
+            && super::pki_issuing::is_revoked(fp).await?
+        {
+            return Err(ApiErr::unauthorized("certificate_revoked"));
+        }
+        Ok(Peer(info))
+    }
+}
+
+/// Used when neither GUIDE_ALLOWED_CIDRS nor the policy names a network (ADR 0006): private
+/// RFC 1918 ranges, IPv6 unique-local and loopback. "Any address" must be configured explicitly.
+pub const DEFAULT_CIDRS: &[&str] = guide_contracts::DEFAULT_PRIVATE_CIDRS;
+
+pub fn default_cidrs() -> Vec<ipnet::IpNet> {
+    DEFAULT_CIDRS
+        .iter()
+        .map(|c| c.parse().expect("valid default CIDR"))
+        .collect()
+}
+
+/// Both allow-lists apply; when both are empty the private default does (never "any").
+pub async fn check_cidr(ip: IpAddr) -> ApiResult<()> {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    let install = Guide::current()
+        .cidrs()
+        .map_err(|_| ApiErr::forbidden("address_not_allowed"))?;
+    let policy = settings::current().await?.allowed_cidrs();
+    let lists = if install.is_empty() && policy.is_empty() {
+        vec![default_cidrs()]
+    } else {
+        vec![install, policy]
+    };
+    for list in lists {
+        if !list.is_empty() && !list.iter().any(|net| net.contains(&ip)) {
+            return Err(ApiErr::forbidden("address_not_allowed"));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- passwords
+
+pub async fn hash_password(password: String) -> ApiResult<String> {
+    if password.chars().count() < 10 {
+        return Err(ApiErr::bad_request("weak_password").field("password", "en az 10 karakter"));
+    }
+    laravel::task::spawn_blocking(move || {
+        let salt = SaltString::encode_b64(&random_bytes::<16>()).map_err(|_| ApiErr::internal())?;
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|hash| hash.to_string())
+            .map_err(|_| ApiErr::internal())
+    })
+    .await
+    .map_err(|_| ApiErr::internal())?
+}
+
+pub async fn verify_password(hash: String, password: String) -> bool {
+    laravel::task::spawn_blocking(move || {
+        PasswordHash::new(&hash)
+            .is_ok_and(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------- tokens
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Cnf {
+    #[serde(rename = "x5t#S256")]
+    x5t: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Claims {
+    iss: String,
+    aud: String,
+    sub: String,
+    sid: String,
+    device_id: Option<String>,
+    jti: String,
+    iat: i64,
+    exp: i64,
+    cnf: Cnf,
+}
+
+fn jwt_key() -> laravel::Result<[u8; 32]> {
+    secret_key("jwt")
+}
+
+fn access_token(session: &str, user: &str, device: Option<&str>, fingerprint: &str) -> laravel::Result<(String, i64)> {
+    let now = now_ms() / 1000;
+    let exp = now + ACCESS_TOKEN_SECS as i64;
+    let issuer = Guide::current().issuer();
+    let claims = Claims {
+        iss: issuer.clone(),
+        aud: issuer,
+        sub: user.into(),
+        sid: session.into(),
+        device_id: device.map(Into::into),
+        jti: new_id(),
+        iat: now,
+        exp,
+        cnf: Cnf {
+            x5t: fingerprint.into(),
+        },
+    };
+    let token = jsonwebtoken::encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(&jwt_key()?),
+    )?;
+    Ok((token, exp * 1000))
+}
+
+fn decode_access(token: &str) -> ApiResult<Claims> {
+    let issuer = Guide::current().issuer();
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = false;
+    validation.validate_nbf = false;
+    validation.set_issuer(&[&issuer]);
+    validation.set_audience(&[&issuer]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    let key = jwt_key().map_err(ApiErr::from)?;
+    let data = jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_secret(&key), &validation)
+        .map_err(|_| ApiErr::unauthorized("invalid_token"))?;
+    if now_ms() / 1000 >= data.claims.exp {
+        return Err(ApiErr::unauthorized("token_expired"));
+    }
+    Ok(data.claims)
+}
+
+fn new_refresh_token() -> String {
+    format!("grt_{}", b64(&random_bytes::<32>()))
+}
+
+/// Issue a token pair for a session inside the current transaction.
+async fn issue(
+    session: &str,
+    user: &str,
+    device: Option<&str>,
+    fingerprint: &str,
+    session_expires: i64,
+) -> laravel::Result<TokenPair> {
+    let refresh = new_refresh_token();
+    let hash = sha256_b64(refresh.as_bytes());
+    let now = now_ms();
+    db::query!("INSERT INTO refresh_tokens (token_hash, session_id, created_at) VALUES ({hash}, {session}, {now})")
+        .insert()
+        .await?;
+    db::query!("UPDATE auth_sessions SET refresh_hash = {hash}, rotated_at = {now} WHERE id = {session}")
+        .update()
+        .await?;
+    let (access, access_exp) = access_token(session, user, device, fingerprint)?;
+    Ok(TokenPair {
+        access_token: access,
+        refresh_token: refresh,
+        access_expires_at: iso(access_exp),
+        refresh_expires_at: iso(session_expires),
+    })
+}
+
+#[derive(db::FromRow)]
+pub struct UserRow {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub password_hash: String,
+    pub roles: String,
+    pub status: String,
+    pub failed_logins: i64,
+    pub locked_until: Option<i64>,
+    pub admin_cert_fingerprint: Option<String>,
+    /// `local` (Argon2id) or `ldap` (ADR 0005; no local password).
+    pub auth_source: String,
+    pub ldap_guid: Option<String>,
+}
+
+impl UserRow {
+    pub fn roles(&self) -> Vec<Role> {
+        serde_json::from_str(&self.roles).unwrap_or_default()
+    }
+}
+
+pub async fn find_user_by_name(username: &str) -> laravel::Result<Option<UserRow>> {
+    db::query!(
+        "SELECT id, username, display_name, password_hash, roles, status, failed_logins, locked_until, admin_cert_fingerprint,
+                auth_source, ldap_guid
+         FROM users WHERE username = {username}"
+    )
+    .select_one_as::<UserRow>()
+    .await
+}
+
+pub async fn find_user(id: &str) -> laravel::Result<Option<UserRow>> {
+    db::query!(
+        "SELECT id, username, display_name, password_hash, roles, status, failed_logins, locked_until, admin_cert_fingerprint,
+                auth_source, ldap_guid
+         FROM users WHERE id = {id}"
+    )
+    .select_one_as::<UserRow>()
+    .await
+}
+
+const MAX_FAILED_LOGINS: i64 = 5;
+const LOCKOUT_MS: i64 = 15 * 60 * 1000;
+
+/// Failed logins are counted per (username, source), where the source is the TLS certificate
+/// and peer address hashed together: a holder of one certificate can only lock themselves out,
+/// not the account (F-04). Unknown and known usernames behave identically.
+fn login_source(peer: &Peer) -> String {
+    sha256_b64(format!("{}|{}", peer.0.ip, peer.0.cert_fingerprint.as_deref().unwrap_or("-")).as_bytes())
+}
+
+/// Check username + password with lockout. Used by login and enrollment.
+pub async fn authenticate(peer: &Peer, username: &str, password: &str) -> ApiResult<UserRow> {
+    let source = login_source(peer);
+    let now = now_ms();
+    let name: String = username.chars().take(64).collect();
+    let locked =
+        db::query!("SELECT locked_until FROM login_failures WHERE username = {name} AND source_hash = {source}")
+            .scalar::<Option<i64>>()
+            .await?
+            .flatten();
+    let user = find_user_by_name(username).await?;
+    let actor = user.as_ref().map(|u| u.id.clone());
+    if locked.is_some_and(|until| until > now) {
+        tx(async |_| {
+            audit::append(
+                Event::new("auth.login")
+                    .result("denied")
+                    .actor(actor.as_deref())
+                    .reason("locked"),
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        return Err(ApiErr::rate_limited());
+    }
+    // ADR 0005: a local account always uses its Argon2id hash; any other name goes to the
+    // directory when LDAP is configured. Every failure answers the same 401.
+    let local = user.as_ref().is_some_and(|u| u.auth_source == "local");
+    let ldap_on = matches!(super::ldap::config(), Ok(Some(_)));
+    let (user, failure) = if local || !ldap_on {
+        let valid = match &user {
+            Some(user) if user.auth_source == "local" => {
+                verify_password(user.password_hash.clone(), password.into()).await
+            }
+            _ => {
+                let _ = verify_password(DUMMY_HASH.into(), password.into()).await;
+                false
+            }
+        };
+        if valid {
+            (user, None)
+        } else {
+            (None, Some(("invalid_credentials", true, "auth.login")))
+        }
+    } else {
+        match super::ldap::sign_in(user.as_ref(), username, password).await {
+            Ok(row) => (Some(row), None),
+            Err((reason, counted)) => (None, Some((reason, counted, "auth.ldap.denied"))),
+        }
+    };
+    if let Some((reason, counted, kind)) = failure {
+        let lock_at = now + LOCKOUT_MS;
+        tx(async |_| {
+            if counted {
+                db::query!(
+                    "INSERT INTO login_failures (username, source_hash, failures, locked_until, updated_at) VALUES ({name}, {source}, 1, NULL, {now})
+                     ON CONFLICT(username, source_hash) DO UPDATE SET
+                        failures = CASE WHEN locked_until IS NOT NULL AND locked_until <= {now} THEN 1 ELSE failures + 1 END,
+                        locked_until = CASE WHEN locked_until IS NOT NULL AND locked_until <= {now} THEN NULL ELSE locked_until END,
+                        updated_at = {now}"
+                )
+                .insert()
+                .await?;
+                db::query!(
+                    "UPDATE login_failures SET locked_until = {lock_at}, failures = 0
+                     WHERE username = {name} AND source_hash = {source} AND failures >= {MAX_FAILED_LOGINS}"
+                )
+                .update()
+                .await?;
+            }
+            audit::append(Event::new(kind).result("denied").actor(actor.as_deref()).reason(reason)).await?;
+            Ok(())
+        })
+        .await?;
+        return Err(ApiErr::unauthorized("invalid_credentials"));
+    }
+    let user = user.expect("valid credentials imply a user");
+    if user.status != "ACTIVE" {
+        return Err(ApiErr::forbidden("user_inactive"));
+    }
+    db::query!("DELETE FROM login_failures WHERE username = {name} AND source_hash = {source}")
+        .delete()
+        .await?;
+    Ok(user)
+}
+
+const DUMMY_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$Zm9vYmFyYmF6cXV4cXV1eHF1dXhxdXV4cXV1eHF1dXg";
+
+#[derive(db::FromRow)]
+struct DeviceAuth {
+    id: String,
+    user_id: String,
+    status: String,
+}
+
+/// POST /auth/login: password + approved certificate (device, or the admin browser certificate).
+pub async fn login(peer: &Peer, username: &str, password: &str) -> ApiResult<TokenPair> {
+    let fingerprint = peer.fingerprint()?.to_string();
+    let user = authenticate(peer, username, password).await?;
+    let device = db::query!("SELECT id, user_id, status FROM devices WHERE cert_fingerprint = {fingerprint}")
+        .select_one_as::<DeviceAuth>()
+        .await?;
+    let device_id = match device {
+        Some(device) if device.user_id == user.id && device.status == "ACTIVE" => Some(device.id),
+        Some(device) if device.user_id == user.id && device.status == "PENDING" => {
+            return Err(ApiErr::forbidden("device_pending"));
+        }
+        Some(_) => return Err(ApiErr::forbidden("device_not_allowed")),
+        None if user.admin_cert_fingerprint.as_deref() == Some(fingerprint.as_str()) => None,
+        None => return Err(ApiErr::forbidden("device_not_allowed")),
+    };
+    let session = new_id();
+    let now = now_ms();
+    let expires = now + REFRESH_TOKEN_SECS as i64 * 1000;
+    let user_id = user.id.clone();
+    tx(async |_| {
+        let placeholder = new_id();
+        db::query!(
+            "INSERT INTO auth_sessions (id, user_id, device_id, cert_fingerprint, refresh_hash, created_at, expires_at)
+             VALUES ({session}, {user_id}, {device_id}, {fingerprint}, {placeholder}, {now}, {expires})"
+        )
+        .insert()
+        .await?;
+        audit::append(
+            Event::new("auth.login")
+                .actor(user_id.as_str())
+                .device(device_id.as_deref()),
+        )
+        .await?;
+        issue(&session, &user_id, device_id.as_deref(), &fingerprint, expires).await
+    })
+    .await
+}
+
+#[derive(db::FromRow)]
+struct RefreshRow {
+    session_id: String,
+    used_at: Option<i64>,
+    user_id: String,
+    device_id: Option<String>,
+    cert_fingerprint: String,
+    expires_at: i64,
+    revoked_at: Option<i64>,
+}
+
+/// POST /auth/refresh: one-time rotation; reusing an old token ends the session.
+pub async fn refresh(peer: &Peer, token: &str) -> ApiResult<TokenPair> {
+    let fingerprint = peer.fingerprint()?.to_string();
+    let hash = sha256_b64(token.as_bytes());
+    let now = now_ms();
+    let outcome = tx(async |_| {
+        let row = db::query!(
+            "SELECT r.session_id, r.used_at, s.user_id, s.device_id, s.cert_fingerprint, s.expires_at, s.revoked_at
+             FROM refresh_tokens r JOIN auth_sessions s ON s.id = r.session_id WHERE r.token_hash = {hash}"
+        )
+        .select_one_as::<RefreshRow>()
+        .await?;
+        let Some(row) = row else {
+            return Ok(Err(ApiErr::unauthorized("invalid_token")));
+        };
+        if row.revoked_at.is_some() || row.expires_at <= now || row.cert_fingerprint != fingerprint {
+            return Ok(Err(ApiErr::unauthorized("session_ended")));
+        }
+        if row.used_at.is_some() {
+            revoke_session_rows(&row.session_id, "REFRESH_REUSE").await?;
+            audit::append(
+                Event::new("auth.refresh")
+                    .result("denied")
+                    .actor(row.user_id.as_str())
+                    .reason("REFRESH_REUSE"),
+            )
+            .await?;
+            return Ok(Err(ApiErr::unauthorized("refresh_reused").with_session(&row.session_id)));
+        }
+        let ok = active_identity(&row.user_id, row.device_id.as_deref(), &fingerprint).await?;
+        if let Err(error) = ok {
+            return Ok(Err(error));
+        }
+        db::query!("UPDATE refresh_tokens SET used_at = {now} WHERE token_hash = {hash}")
+            .update()
+            .await?;
+        Ok(Ok(issue(
+            &row.session_id,
+            &row.user_id,
+            row.device_id.as_deref(),
+            &fingerprint,
+            row.expires_at,
+        )
+        .await?))
+    })
+    .await?;
+    if let Err(error) = &outcome
+        && let Some(session) = &error.session
+    {
+        crate::signaling::hub().close_session(session, "REFRESH_REUSE");
+    }
+    let tokens = outcome?;
+    ldap_refresh_check(&hash).await?;
+    Ok(tokens)
+}
+
+/// ADR 0005: a directory account that was disabled or left the GUIDE group is refused at
+/// refresh; its sessions end and the local record is disabled. An unreachable directory lets
+/// the refresh through.
+async fn ldap_refresh_check(old_hash: &str) -> ApiResult<()> {
+    #[derive(db::FromRow)]
+    struct Row {
+        session_id: String,
+        user_id: String,
+        username: String,
+        auth_source: String,
+        ldap_guid: Option<String>,
+    }
+    let row = db::query!(
+        "SELECT s.id AS session_id, u.id AS user_id, u.username, u.auth_source, u.ldap_guid
+         FROM refresh_tokens r JOIN auth_sessions s ON s.id = r.session_id JOIN users u ON u.id = s.user_id WHERE r.token_hash = {old_hash}"
+    )
+    .select_one_as::<Row>()
+    .await?;
+    let Some(row) = row.filter(|r| r.auth_source == "ldap") else {
+        return Ok(());
+    };
+    if super::ldap::still_allowed(&row.username, row.ldap_guid.as_deref()).await != Some(false) {
+        return Ok(());
+    }
+    let now = now_ms();
+    tx(async |_| {
+        db::query!("UPDATE users SET status = 'DISABLED', updated_at = {now} WHERE id = {row.user_id} AND status = 'ACTIVE'").update().await?;
+        db::query!("UPDATE auth_sessions SET revoked_at = {now}, revoke_reason = 'LDAP_DISABLED' WHERE user_id = {row.user_id} AND revoked_at IS NULL")
+            .update()
+            .await?;
+        audit::append(Event::new("auth.ldap.denied").result("denied").actor(row.user_id.as_str()).reason("refresh_directory_denied")).await?;
+        Ok(())
+    })
+    .await?;
+    crate::signaling::hub().close_session(&row.session_id, "LDAP_DISABLED");
+    crate::signaling::hub().close_user(&row.user_id, "LDAP_DISABLED");
+    Err(ApiErr::unauthorized("session_ended"))
+}
+
+pub async fn logout(principal: &Principal) -> ApiResult<()> {
+    let Some(session) = principal.session_id.clone() else {
+        return Err(ApiErr::forbidden("not_a_session"));
+    };
+    let user = principal.user_id.clone();
+    tx(async |_| {
+        revoke_session_rows(&session, "LOGOUT").await?;
+        audit::append(Event::new("auth.logout").actor(user.as_str())).await?;
+        Ok(())
+    })
+    .await?;
+    crate::signaling::hub().close_session(&session, "LOGOUT");
+    Ok(())
+}
+
+pub async fn revoke_session_rows(session: &str, reason: &str) -> laravel::Result<()> {
+    let now = now_ms();
+    db::query!("UPDATE auth_sessions SET revoked_at = {now}, revoke_reason = {reason} WHERE id = {session} AND revoked_at IS NULL")
+        .update()
+        .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- principal
+
+#[derive(Debug, Clone)]
+pub struct Principal {
+    pub user_id: String,
+    pub roles: Vec<Role>,
+    pub session_id: Option<String>,
+    pub device_id: Option<String>,
+    pub cert_fingerprint: String,
+    pub ip: IpAddr,
+}
+
+impl Principal {
+    pub fn has(&self, role: Role) -> bool {
+        self.roles.contains(&role)
+    }
+    pub fn require(&self, role: Role) -> ApiResult<()> {
+        if self.has(role) {
+            Ok(())
+        } else {
+            Err(ApiErr::forbidden("forbidden"))
+        }
+    }
+    /// A USER acting through an approved device.
+    pub fn sender_device(&self) -> ApiResult<&str> {
+        self.require(Role::User)?;
+        self.device_id.as_deref().ok_or(ApiErr::forbidden("device_required"))
+    }
+    pub fn actor(&self) -> &str {
+        &self.user_id
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Principal {
+    type Rejection = ApiErr;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiErr> {
+        let peer = Peer::from_request_parts(parts, state).await?;
+        let header = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let token = header
+            .strip_prefix("Bearer ")
+            .ok_or(ApiErr::unauthorized("missing_token"))?;
+        authorize(&peer, token).await
+    }
+}
+
+/// Validate a bearer token for this connection. Used by HTTP and WebSocket.
+pub async fn authorize(peer: &Peer, token: &str) -> ApiResult<Principal> {
+    let fingerprint = peer.fingerprint()?.to_string();
+    if token.starts_with("gsk_") {
+        return super::service_keys::authorize(token, &fingerprint, peer.0.ip).await;
+    }
+    let claims = decode_access(token)?;
+    if claims.cnf.x5t != fingerprint {
+        return Err(ApiErr::unauthorized("certificate_mismatch"));
+    }
+    let session = db::query!(
+        "SELECT user_id, device_id, cert_fingerprint, expires_at, revoked_at FROM auth_sessions WHERE id = {claims.sid}"
+    )
+    .select_one_as::<SessionRow>()
+    .await?
+    .ok_or(ApiErr::unauthorized("session_ended"))?;
+    if session.revoked_at.is_some()
+        || session.expires_at <= now_ms()
+        || session.user_id != claims.sub
+        || session.cert_fingerprint != fingerprint
+        || session.device_id != claims.device_id
+    {
+        return Err(ApiErr::unauthorized("session_ended"));
+    }
+    let roles = active_identity(&claims.sub, claims.device_id.as_deref(), &fingerprint).await??;
+    Ok(Principal {
+        user_id: claims.sub,
+        roles,
+        session_id: Some(claims.sid),
+        device_id: claims.device_id,
+        cert_fingerprint: fingerprint,
+        ip: peer.0.ip,
+    })
+}
+
+/// The session behind a long-lived connection is still valid (independent of access-token
+/// expiry, so sockets survive token refresh but not revocation, lockout or device loss).
+pub async fn session_alive(principal: &Principal) -> bool {
+    let Some(session) = &principal.session_id else {
+        return false;
+    };
+    let Ok(Some(row)) = db::query!(
+        "SELECT user_id, device_id, cert_fingerprint, expires_at, revoked_at FROM auth_sessions WHERE id = {session}"
+    )
+    .select_one_as::<SessionRow>()
+    .await
+    else {
+        return false;
+    };
+    if row.revoked_at.is_some() || row.expires_at <= now_ms() {
+        return false;
+    }
+    matches!(
+        active_identity(&row.user_id, row.device_id.as_deref(), &row.cert_fingerprint).await,
+        Ok(Ok(_))
+    )
+}
+
+#[derive(db::FromRow)]
+struct SessionRow {
+    user_id: String,
+    device_id: Option<String>,
+    cert_fingerprint: String,
+    expires_at: i64,
+    revoked_at: Option<i64>,
+}
+
+/// The user is active and the device (if any) is approved and owns this certificate.
+async fn active_identity(
+    user_id: &str,
+    device_id: Option<&str>,
+    fingerprint: &str,
+) -> laravel::Result<ApiResult<Vec<Role>>> {
+    let Some(user) = find_user(user_id).await? else {
+        return Ok(Err(ApiErr::unauthorized("session_ended")));
+    };
+    if user.status != "ACTIVE" {
+        return Ok(Err(ApiErr::forbidden("user_inactive")));
+    }
+    match device_id {
+        Some(device) => {
+            let row = db::query!(
+                "SELECT id, user_id, status FROM devices WHERE id = {device} AND cert_fingerprint = {fingerprint}"
+            )
+            .select_one_as::<DeviceAuth>()
+            .await?;
+            match row {
+                Some(row) if row.status == "ACTIVE" && row.user_id == user.id => {}
+                _ => return Ok(Err(ApiErr::forbidden("device_not_allowed"))),
+            }
+        }
+        None if user.admin_cert_fingerprint.as_deref() != Some(fingerprint) => {
+            return Ok(Err(ApiErr::forbidden("device_not_allowed")));
+        }
+        None => {}
+    }
+    Ok(Ok(user.roles()))
+}
+
+/// Abort helper used by other services.
+pub fn deny<T>(code: &'static str) -> laravel::Result<T> {
+    fail(ApiErr::forbidden(code))
+}

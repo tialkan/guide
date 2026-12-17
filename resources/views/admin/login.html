@@ -1,0 +1,20 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}Oturum aç{% endblock %}
+{% block body %}{% from "panel::partials.ui" import icon, tag, empty %}
+<main id="icerik" class="auth" tabindex="-1">
+  <section class="panel" aria-labelledby="baslik">
+    <h1 id="baslik">Yönetim paneli · Oturum aç</h1>
+    {% if flash_ok %}<div class="notice ok" role="status"><strong>Bilgi</strong>{{ flash_ok }}</div>{% endif %}
+    {% if flash_err %}<div class="notice warn" role="alert"><strong>Oturum</strong>{{ flash_err }}</div>{% endif %}
+    {% if error %}<div class="notice err" role="alert"><strong>Giriş yapılamadı</strong>{{ error }}</div>{% endif %}
+    <p class="lead">{{ tag("ok", "Sertifika algılandı", "certificate") }} <span class="mono">iz {{ cert }}</span></p>
+    <form class="form" method="POST" action="/admin/login">
+      {{ csrf_field() }}
+      <div><label for="username">Kullanıcı adı</label><input id="username" name="username" autocomplete="username" required value="{{ username }}" {% if not username %}autofocus{% endif %}></div>
+      <div><label for="password">Parola</label><input id="password" name="password" type="password" autocomplete="current-password" required {% if username %}autofocus{% endif %}>
+        <p class="hint">Yerel hesap veya kurum dizini (LDAP) parolası. 10 dakika hareketsizlikte oturum kapanır.</p></div>
+      <div class="actions"><button type="submit">{{ icon("key") }}Oturum aç</button></div>
+    </form>
+  </section>
+</main>
+{% endblock %}

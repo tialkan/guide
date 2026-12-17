@@ -1,0 +1,327 @@
+//! WebSocket signaling on the same TLS port (`/api/v1/ws`): presence, RTC relay between the two
+//! parties of a transfer, and server hints (`transfer.*`, `session.revoked`, `policy.changed`).
+//! File chunks never travel here.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use guide_contracts::{EventEnvelope, MAX_FRAME_BYTES, TransferState as S, events};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::services::auth::Principal;
+
+pub const MAX_MESSAGES_PER_SECOND: u32 = 50;
+/// Per-socket outgoing queue; a client that cannot keep up loses hints, not the connection state.
+pub const OUTGOING_QUEUE: usize = 256;
+/// F-18: open signaling sockets per user (all of the user's devices and sessions together).
+pub const MAX_CONNECTIONS_PER_USER: usize = 8;
+
+enum Outgoing {
+    Event(String),
+    Close(&'static str),
+    Recheck,
+}
+
+struct Conn {
+    user_id: String,
+    device_id: Option<String>,
+    session_id: Option<String>,
+    ready: bool,
+    tx: mpsc::Sender<Outgoing>,
+}
+
+#[derive(Default)]
+pub struct Hub {
+    conns: Mutex<HashMap<u64, Conn>>,
+    next: AtomicU64,
+}
+
+static HUB: LazyLock<Hub> = LazyLock::new(Hub::default);
+
+pub fn hub() -> &'static Hub {
+    &HUB
+}
+
+pub fn event(kind: &str, transfer: Option<Uuid>, version: Option<u64>, payload: Value) -> String {
+    serde_json::to_string(&EventEnvelope {
+        v: 1,
+        event_id: Uuid::new_v4(),
+        kind: kind.into(),
+        transfer_id: transfer,
+        version,
+        payload,
+    })
+    .unwrap_or_default()
+}
+
+impl Hub {
+    /// `None` when the user already holds `MAX_CONNECTIONS_PER_USER` sockets (checked under
+    /// the lock, so concurrent upgrades cannot overshoot).
+    fn register(&self, p: &Principal, tx: mpsc::Sender<Outgoing>) -> Option<u64> {
+        let mut conns = self.conns.lock().unwrap();
+        if conns.values().filter(|c| c.user_id == p.user_id).count() >= MAX_CONNECTIONS_PER_USER {
+            return None;
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let conn = Conn {
+            user_id: p.user_id.clone(),
+            device_id: p.device_id.clone(),
+            session_id: p.session_id.clone(),
+            ready: false,
+            tx,
+        };
+        conns.insert(id, conn);
+        Some(id)
+    }
+
+    pub fn user_connections(&self, user: &str) -> usize {
+        self.conns
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.user_id == user)
+            .count()
+    }
+
+    fn unregister(&self, id: u64) {
+        self.conns.lock().unwrap().remove(&id);
+    }
+
+    fn mark_ready(&self, id: u64) {
+        if let Some(conn) = self.conns.lock().unwrap().get_mut(&id) {
+            conn.ready = true;
+        }
+    }
+
+    /// Presence used by route selection: a device with a ready signaling connection.
+    pub fn is_online(&self, device: &str) -> bool {
+        self.conns
+            .lock()
+            .unwrap()
+            .values()
+            .any(|c| c.ready && c.device_id.as_deref() == Some(device))
+    }
+
+    pub fn online_devices(&self) -> usize {
+        let conns = self.conns.lock().unwrap();
+        let mut devices: Vec<_> = conns
+            .values()
+            .filter(|c| c.ready)
+            .filter_map(|c| c.device_id.clone())
+            .collect();
+        devices.sort();
+        devices.dedup();
+        devices.len()
+    }
+
+    fn send_where(&self, text: &str, matches: impl Fn(&Conn) -> bool) -> usize {
+        let conns = self.conns.lock().unwrap();
+        conns
+            .values()
+            .filter(|c| matches(c))
+            .filter(|c| c.tx.try_send(Outgoing::Event(text.to_string())).is_ok())
+            .count()
+    }
+
+    pub fn send_device(&self, device: &str, text: &str) -> usize {
+        self.send_where(text, |c| c.device_id.as_deref() == Some(device))
+    }
+
+    pub fn deliver_notification(&self, value: &Value) {
+        let kind = value["type"].as_str().unwrap_or(events::TRANSFER_CHANGED);
+        let transfer = value["transferId"].as_str().and_then(|s| s.parse().ok());
+        let version = value["version"].as_u64();
+        let text = event(kind, transfer, version, json!({}));
+        for device in value["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            self.send_device(device, &text);
+        }
+    }
+
+    pub fn broadcast_policy(&self, version: i64) {
+        let text = event(events::POLICY_CHANGED, None, Some(version as u64), json!({}));
+        self.send_where(&text, |_| true);
+        self.recheck_all();
+    }
+
+    fn close_where(&self, reason: &'static str, matches: impl Fn(&Conn) -> bool) {
+        let text = event(events::SESSION_REVOKED, None, None, json!({"reason": reason}));
+        let conns = self.conns.lock().unwrap();
+        for conn in conns.values().filter(|c| matches(c)) {
+            let _ = conn.tx.try_send(Outgoing::Event(text.clone()));
+            let _ = conn.tx.try_send(Outgoing::Close(reason));
+        }
+    }
+
+    pub fn close_session(&self, session: &str, reason: &'static str) {
+        self.close_where(reason, |c| c.session_id.as_deref() == Some(session));
+    }
+
+    pub fn close_user(&self, user: &str, reason: &'static str) {
+        self.close_where(reason, |c| c.user_id == user);
+    }
+
+    pub fn close_device(&self, device: &str, reason: &'static str) {
+        self.close_where(reason, |c| c.device_id.as_deref() == Some(device));
+    }
+
+    pub fn close_all(&self, reason: &'static str) {
+        self.close_where(reason, |_| true);
+    }
+
+    /// Ask every socket to re-validate its session and network now (policy change).
+    fn recheck_all(&self) {
+        for conn in self.conns.lock().unwrap().values() {
+            let _ = conn.tx.try_send(Outgoing::Recheck);
+        }
+    }
+}
+
+/// Serve one authorized connection. Runs inside the application context.
+pub async fn run(socket: WebSocket, principal: Principal) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::channel(OUTGOING_QUEUE);
+    let Some(id) = hub().register(&principal, tx) else {
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: 4029,
+                reason: "too_many_connections".into(),
+            })))
+            .await;
+        return;
+    };
+    let mut window = (Instant::now(), 0u32);
+    let mut recheck = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            outgoing = rx.recv() => match outgoing {
+                Some(Outgoing::Event(text)) => if sink.send(Message::Text(text.into())).await.is_err() { break },
+                Some(Outgoing::Close(reason)) => {
+                    let _ = sink.send(Message::Close(Some(CloseFrame { code: 4001, reason: reason.into() }))).await;
+                    break;
+                }
+                Some(Outgoing::Recheck) => {
+                    if !still_allowed(&principal).await {
+                        let _ = sink.send(Message::Text(event(events::SESSION_REVOKED, None, None, json!({"reason": "POLICY"})).into())).await;
+                        let _ = sink.send(Message::Close(Some(CloseFrame { code: 4001, reason: "policy".into() }))).await;
+                        break;
+                    }
+                }
+                None => break,
+            },
+            _ = recheck.tick() => {
+                // Revalidate the session and network periodically so revocation and CIDR changes reach open sockets...
+                if !still_allowed(&principal).await {
+                    let _ = sink.send(Message::Text(event(events::SESSION_REVOKED, None, None, json!({})).into())).await;
+                    let _ = sink.send(Message::Close(Some(CloseFrame { code: 4001, reason: "revoked".into() }))).await;
+                    break;
+                }
+            }
+            incoming = stream.next() => {
+                let Some(Ok(message)) = incoming else { break };
+                let text = match message {
+                    Message::Text(text) => text.to_string(),
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Binary(_) => { reject(&mut sink, "binary_not_allowed").await; continue }
+                };
+                if window.0.elapsed() >= Duration::from_secs(1) { window = (Instant::now(), 0) }
+                window.1 += 1;
+                if window.1 > 2 * MAX_MESSAGES_PER_SECOND {
+                    let _ = sink.send(Message::Close(Some(CloseFrame { code: 4008, reason: "rate_limited".into() }))).await;
+                    break;
+                }
+                if window.1 > MAX_MESSAGES_PER_SECOND {
+                    reject(&mut sink, "rate_limited").await;
+                    continue;
+                }
+                if text.len() > MAX_FRAME_BYTES {
+                    reject(&mut sink, "too_large").await;
+                    continue;
+                }
+                if let Err(code) = handle(id, &principal, &text).await {
+                    reject(&mut sink, code).await;
+                }
+            }
+        }
+    }
+    hub().unregister(id);
+}
+
+async fn still_allowed(principal: &Principal) -> bool {
+    crate::services::auth::check_cidr(principal.ip).await.is_ok()
+        && crate::services::auth::session_alive(principal).await
+}
+
+async fn reject(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>, code: &str) {
+    let text = event("error", None, None, json!({"code": code}));
+    let _ = sink.send(Message::Text(text.into())).await;
+}
+
+async fn handle(id: u64, principal: &Principal, text: &str) -> Result<(), &'static str> {
+    let envelope: EventEnvelope = serde_json::from_str(text).map_err(|_| "invalid_event")?;
+    if envelope.v != 1 || !events::CLIENT_EVENTS.contains(&envelope.kind.as_str()) {
+        return Err("unknown_event");
+    }
+    if envelope.kind == events::PRESENCE_READY {
+        if principal.device_id.is_none() {
+            return Err("device_required");
+        }
+        hub().mark_ready(id);
+        return Ok(());
+    }
+    let transfer = envelope.transfer_id.ok_or("transfer_required")?;
+    let negotiation = envelope
+        .payload
+        .get("negotiationId")
+        .and_then(Value::as_str)
+        .ok_or("negotiation_required")?;
+    if negotiation.parse::<Uuid>().is_err() {
+        return Err("negotiation_required");
+    }
+    let device = principal.device_id.as_deref().ok_or("device_required")?;
+    // Relaying rtc.* reaches another device: re-check revocation per message, not only on the
+    // 5 s socket tick, so a revoked device cannot keep negotiating in that window.
+    if !crate::services::auth::session_alive(principal).await {
+        return Err("session_revoked");
+    }
+    let t = crate::transfers::load(&transfer.to_string())
+        .await
+        .map_err(|_| "unavailable")?
+        .ok_or("not_found")?;
+    if t.is_due(crate::services::support::now_ms()) || !matches!(t.state(), S::Negotiating | S::Direct) {
+        return Err("stale_negotiation");
+    }
+    if envelope.version.is_some_and(|v| v != t.version as u64) {
+        return Err("stale_negotiation");
+    }
+    let peer = if device == t.sender_device_id && principal.user_id == t.sender_user_id {
+        &t.recipient_device_id
+    } else if device == t.recipient_device_id && principal.user_id == t.recipient_user_id {
+        &t.sender_device_id
+    } else {
+        return Err("not_found");
+    };
+    let forwarded = event(
+        &envelope.kind,
+        Some(transfer),
+        Some(t.version as u64),
+        json!({
+            "negotiationId": negotiation,
+            "fromDeviceId": device,
+            "data": envelope.payload.get("data").cloned().unwrap_or(Value::Null),
+        }),
+    );
+    hub().send_device(peer, &forwarded);
+    Ok(())
+}
