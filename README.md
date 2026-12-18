@@ -5,7 +5,9 @@ sistemidir. Dosyalar kurum dışındaki bir buluta gitmez. Kurum içinde küçü
 Raspberry Pi 5) "edge" olarak çalışır; kullanıcılar masaüstü, komut satırı ya da mobil uygulama
 ile bağlanır.
 
-> Ankara Yıldırım Beyazıt Üniversitesi BAP projesi; proje no ve ekip: SAHİBİ DOLDURACAK
+> Ankara Yıldırım Beyazıt Üniversitesi Bilimsel Araştırma Projeleri (BAP) kapsamında yürütülen **2026-3028** kodlu lisans öğrencisi katılımlı araştırma projesi (18.05.2026 ile 18.05.2027).
+> Proje yöneticisi: Doç. Dr. Abdullah Orman. Araştırmacılar: Öğr. Gör. Tarık İsmet Alkan, Öğr. Gör. Rukiye Orman. Öğrenci araştırmacı: Buğra Yücel.
+> Tanıtım sitesi: https://kurumici.com
 
 ## Durum
 
