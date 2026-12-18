@@ -152,7 +152,17 @@ pub async fn create(manager: &DatabaseManager, secret: &[u8], out: &Path) -> lar
             db::query!(conn, "DELETE FROM chunks").delete().await?;
             db::query!(conn, "DELETE FROM idempotency").delete().await?;
             // Read receipts are short-lived communication metadata (ADR 0003 ek): not backed up.
-            db::query!(conn, "DELETE FROM message_reads").delete().await?;
+            // Absent on a database not yet migrated to 000700 (pre-migrate backup of an older
+            // release): nothing to scrub then.
+            let has_reads = db::query!(
+                conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'message_reads'"
+            )
+            .scalar::<i64>()
+            .await?;
+            if has_reads == Some(1) {
+                db::query!(conn, "DELETE FROM message_reads").delete().await?;
+            }
             db::query!(conn, "VACUUM").statement().await?;
             let left = db::query!(
                 conn,

@@ -1092,3 +1092,27 @@ fn no_dns_resolution_outside_configured_hosts() {
     let deps = &manifest[manifest.find("[dependencies]").unwrap()..manifest.find("[dev-dependencies]").unwrap()];
     assert!(!deps.contains("reqwest"), "edge must not carry an HTTP client");
 }
+
+/// F-33: the pre-migrate backup runs against a database that has not reached the newest
+/// migration yet (here: no `message_reads`); the scrub step must not fail on the missing table.
+#[laravel::test(app = node)]
+async fn backup_works_before_the_read_receipts_migration(app: Application) {
+    let _world = World::new(&app).await;
+    laravel::db::query!("DROP TABLE message_reads")
+        .statement()
+        .await
+        .unwrap();
+    let outside = app::testing::fresh_dir();
+    std::fs::create_dir_all(&outside).unwrap();
+    let key_file = outside.join("backup.pass");
+    std::fs::write(&key_file, "dogru-parola-uzun-1\n").unwrap();
+    let out = outside.join("eski.gbk");
+    app.command(&format!(
+        "backup:create --out {} --key-file {}",
+        out.display(),
+        key_file.display()
+    ))
+    .await
+    .assert_successful();
+    assert!(std::fs::read(&out).unwrap().starts_with(b"GUIDEBK1"));
+}

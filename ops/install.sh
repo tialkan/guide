@@ -104,9 +104,36 @@ if [ -n "$AUDIT_KEY" ] && [ ! -f "$AUDIT_KEY" ]; then
 fi
 [ -n "$AUDIT_KEY" ] && { chown root:guide "$AUDIT_KEY"; chmod 0640 "$AUDIT_KEY"; }
 
-# 6. Uygulama dizini (salt okunur, root sahipli)
 REL="$OPT/releases/$VERSION"
 PREV="$(readlink -f "$OPT/current" 2>/dev/null || true)"
+run_edge() { # ortam dosyasıyla guide kullanıcısı olarak bir komut
+  local bin="$1"; shift
+  ( set -a; . "$ETC/guide.env"; set +a; cd "$DATA"; runuser -u guide -- "$bin" "$@" )
+}
+
+
+# 6. Göç öncesi yedek (DB varsa), çalışan sürümün ikilisiyle ve dosyalar değişmeden ÖNCE
+if [ -f "$DATA/guide.sqlite" ] && [ -n "$PREV" ] && [ -x "$PREV/bin/guide-edge" ]; then
+  if [ ! -f "$BACKUP_KEY" ]; then
+    say "Yedek anahtarı üretiliyor: $BACKUP_KEY (kopyasını düğüm DIŞINDA saklayın)"
+    head -c 32 /dev/urandom > "$BACKUP_KEY"
+  fi
+  chown root:guide "$BACKUP_KEY"; chmod 0640 "$BACKUP_KEY"
+  install -d -o guide -g guide -m 0700 "$DATA/backups"
+  OUT="$DATA/backups/pre-migrate-$VERSION-$(date -u +%Y%m%dT%H%M%SZ).gbk"
+  say "Göç öncesi yedek: $OUT"
+  WAS_ACTIVE=0; systemctl is-active --quiet guide-edge.service && WAS_ACTIVE=1
+  systemctl stop guide-edge.service 2>/dev/null || true
+  if ! run_edge "$PREV/bin/guide-edge" backup:create --out "$OUT" --key-file "$BACKUP_KEY"; then
+    # Nothing has been replaced yet: bring the running version back before giving up.
+    [ "$WAS_ACTIVE" = 1 ] && systemctl start guide-edge.service 2>/dev/null || true
+    die 17 "göç öncesi yedek alınamadı; mevcut sürüm değiştirilmedi"
+  fi
+  printf '%s\n%s\n' "$PREV" "$OUT" > "$DATA/backups/LAST_PRE_MIGRATION"
+  chown guide:guide "$DATA/backups/LAST_PRE_MIGRATION"
+fi
+
+# 7. Uygulama dizini (salt okunur, root sahipli)
 say "Uygulama: $REL"
 install -d -o root -g root -m 0755 "$OPT" "$OPT/releases"
 if [ "$PREV" = "$REL" ]; then
@@ -119,27 +146,6 @@ chown -R root:root "$REL.new"
 chmod -R u+rwX,go+rX,go-w "$REL.new"
 rm -rf "$REL"; mv "$REL.new" "$REL"
 chmod -R a-w "$REL"
-
-run_edge() { # ortam dosyasıyla guide kullanıcısı olarak bir komut
-  local bin="$1"; shift
-  ( set -a; . "$ETC/guide.env"; set +a; cd "$DATA"; runuser -u guide -- "$bin" "$@" )
-}
-
-# 7. Göç öncesi yedek (DB varsa)
-if [ -f "$DATA/guide.sqlite" ] && [ -n "$PREV" ] && [ -x "$PREV/bin/guide-edge" ]; then
-  if [ ! -f "$BACKUP_KEY" ]; then
-    say "Yedek anahtarı üretiliyor: $BACKUP_KEY (kopyasını düğüm DIŞINDA saklayın)"
-    head -c 32 /dev/urandom > "$BACKUP_KEY"
-  fi
-  chown root:guide "$BACKUP_KEY"; chmod 0640 "$BACKUP_KEY"
-  install -d -o guide -g guide -m 0700 "$DATA/backups"
-  OUT="$DATA/backups/pre-migrate-$VERSION-$(date -u +%Y%m%dT%H%M%SZ).gbk"
-  say "Göç öncesi yedek: $OUT"
-  systemctl stop guide-edge.service 2>/dev/null || true
-  run_edge "$PREV/bin/guide-edge" backup:create --out "$OUT" --key-file "$BACKUP_KEY" || die 17 "göç öncesi yedek alınamadı"
-  printf '%s\n%s\n' "$PREV" "$OUT" > "$DATA/backups/LAST_PRE_MIGRATION"
-  chown guide:guide "$DATA/backups/LAST_PRE_MIGRATION"
-fi
 
 # 8. Sürüm geçişi: current → yeni, previous → eski
 if [ -n "$PREV" ] && [ "$PREV" != "$REL" ]; then ln -sfn "$PREV" "$OPT/previous"; fi

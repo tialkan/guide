@@ -85,3 +85,20 @@ Bitince yapılacaklar:
 - Çıktıyı Mac'e kopyala.
 - `~/guide-field` dizinini (parola dosyaları dahil) sil.
 - soaka ve soakb kullanıcılarını DISABLED yap.
+
+## Koşu 2: GEÇTİ (17.12.2026 13:21Z ile 18.12.2026 13:21Z)
+
+Kanıt: `artifacts/runs/20261217T132053Z-soak2-pi5/` (plan, events, transfers, samples). Donanım: Raspberry Pi 5 16 GB, Wi-Fi, SD kart üzerinde ext4 imaj; edge `47258d6b…` paketi. Sürücü: kalıcı systemd birimi, her döngüde yeniden giriş, gerçek readiness ölçümü.
+
+| Ölçüt | Sonuç |
+|---|---|
+| Süre | 24 saat, 689 döngü |
+| Aktarım | 1378/1378 teslim, SHA-256 eşit (689 STORE + 689 TCP), hata 0 |
+| Süre (5 MB) | STORE p50 757 ms, p95 842 ms, en çok 1190 ms; TCP p50 1401 ms, p95 1467 ms, en çok 1556 ms |
+| Saatlik yeniden başlatma | 24/24 rc=0, ready 200; hazır olma 160–211 ms (ortanca 173) |
+| Edge bellek (RSS) | ortanca 51,4 MiB, en çok 90,5 MiB; ilk 100 örnek ortancası 51,1 MiB, son 100 örnek 50,3 MiB: sızıntı gözlenmedi |
+| Sıcaklık | ortanca 47,7 °C, en çok 57,6 °C; termal kısma (`throttled`) hiç yok |
+| Veri dizini | 25,8 MiB → 36,3 MiB (en çok 46,4 MiB); temizlik işçisi çalışıyor |
+| Oturum | 8 saatlik mutlak sınır iki kez aşıldı; sürücü yeniden girişle sürdü (koşu 1'deki kusur giderildi) |
+
+**Karar (T19):** GEÇTİ, bu donanım ve yükte. Kapsam dışı: 8 GB model, NVMe, kablolu ağ, çok kullanıcılı eşzamanlı yük ve 7 günlük süre (öneri hedefi); bunlar ölçülmedi.

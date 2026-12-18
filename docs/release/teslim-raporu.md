@@ -193,3 +193,9 @@ Görüşün iddia edip kodda zaten sağlanan noktaları tehdit modeli §5'te do�
 - **Site:** https://kurumici.com, Laravel for Rust 0.3 (önce axum), Coolify `localhost` sunucusu, Cloudflare proxy + Full (strict), GitHub push ile otomatik dağıtım. 19 site testi.
 - **Olay:** Laravel for Rust'a geçişin ilk derlemesi (fat LTO) Coolify panelini de barındıran sunucuyu ~40 dk yanıtsız bıraktı (23:10-23:51 TSİ); sahip sunucuyu Hetzner'den yeniden başlattı. Derleme hafifletildi (thin LTO, `CARGO_BUILD_JOBS=2`, testler debug); sonraki derlemede sunucu ve diğer siteler ayakta kaldı. Ardından Docker temizliği, Coolify 4.7.11 → 4.7.12 ve proxy yeniden başlatma yapıldı. Traefik sürüm güncellemesi bekliyor (elle, planlı yapılmalı).
 - **Öneri:** Siteyi Coolify panelinin sunucusundan ayırmak ya da imajı GitHub Actions'ta derleyip hazır imaj vermek.
+
+## Soak ve son Pi kurulumu (18.12.2026)
+
+- **T19 GEÇTİ:** 24 saat, 1378/1378 aktarım SHA eşit, 24/24 yeniden başlatmada 160-211 ms'de hazır, RSS sabit (~51 MiB, sızıntı yok), en çok 57,6 °C, kısma yok. Ayrıntı: `docs/research/soak.md` (Koşu 2), kanıt `artifacts/runs/20261217T132053Z-soak2-pi5/`.
+- **Son sürüm Pi'de:** Kurulumda F-33 ve F-34 bulundu ve düzeltildi (bkz. `docs/security/findings.md`). Pi düzeltilmiş paketle çalışıyor; okundu bilgisi göçü (000700) uygulandı.
+- **Pi temizliği:** soak birimi ve `~/guide-field` (parola dosyaları dahil) silindi; `soaka`/`soakb` GUIDE kullanıcıları DISABLED. Kalan: sahibin isteğine bağlı olarak `/etc/sudoers.d/90-guide-kurulum` ve Pi Chromium'undaki yönetici sertifikası.
