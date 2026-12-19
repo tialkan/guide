@@ -62,6 +62,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 | `GUIDE_<sürüm>_windows_x86_64.msi` / `.zip` | Masaüstü, Windows |
 | `guide-desktop_<sürüm>_amd64.deb`, `GUIDE_<sürüm>_linux_x86_64.tar.gz` | Masaüstü, Linux |
 
+- İlk deneme (root gerektirmez): [docs/ops/ilk-deneme.md](docs/ops/ilk-deneme.md)
 - Edge kurulumu: [docs/ops/install.md](docs/ops/install.md)
 - Masaüstü kurulumu: [docs/ops/desktop-install.md](docs/ops/desktop-install.md)
 - Paketler ve platformlar: [docs/release/platforms.md](docs/release/platforms.md)
