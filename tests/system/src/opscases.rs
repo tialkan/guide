@@ -751,9 +751,24 @@ async fn t12(rep: &mut CaseReport, exe: &Path) -> R<()> {
         bodies.as_str(),
     );
     node2.start().await?;
+    // The backup cannot know later revocations: every device waits for the administrator again.
+    let early = session(&w, "alice").await;
+    rep.check(
+        "geri yükleme sonrası onaysız cihaz giremez",
+        "ret",
+        if early.is_ok() { "giriş yapıldı" } else { "ret" },
+        early.is_err(),
+    );
+    let device = sql(
+        &node2.db(),
+        "SELECT d.id FROM devices d JOIN users u ON u.id = d.user_id WHERE u.username = 'alice' AND d.status = 'PENDING'",
+    )?;
+    std::fs::copy(w.edge.admin_cert(), node2.admin_cert()).ctx("admin.crt")?;
+    std::fs::copy(w.edge.admin_key(), node2.admin_key()).ctx("admin.key")?;
+    Admin::login(&node2).await?.approve(device.trim()).await?;
     let relog = session(&w, "alice").await;
     rep.check(
-        "geri yükleme sonrası yeniden giriş",
+        "yönetici onayından sonra kayıt kodu olmadan yeniden giriş",
         "Ok",
         relog.as_ref().err().cloned().unwrap_or_else(|| "Ok".into()),
         relog.is_ok(),
