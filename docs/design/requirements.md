@@ -1,5 +1,7 @@
 # Gereksinim matrisi
 
+> **Tarihsel belge.** Bu matris 16.12.2026'daki ilk durumu gösterir ve güncellenmez; "eksik", "kısmi" ve "çalıştırılmadı" ifadeleri o güne aittir. Güncel durum: `docs/release/traceability.md`.
+
 > **Kaynak:** kılavuz §1 (G01–G11) ve ADR 0003 (M01–M06). Tarih 16.12.2026.
 >
 > **Durum değerleri:**

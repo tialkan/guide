@@ -22,7 +22,8 @@ Uygulama: `crates/guide-crypto` (A3). Tipler: `crates/guide-contracts`. Algoritm
 - Sarma: ayrı RSA-3072. Açık anahtar = SPKI DER, base64url. 3072 dışı boyut reddedilir.
 - Parmak izi = `b64(SHA-256(signPub32 || wrapSpkiDer))`.
 - Özel anahtar paketi (`to_pkcs8_bundle`): `0x01 || u32be(n1) || Ed25519 PKCS#8 DER || u32be(n2) || RSA PKCS#8 DER`. `Zeroizing` içinde döner; yalnız işletim sisteminin korumalı deposunda saklanır.
-- Kayıt sınaması: imzalanan bayt `UTF8(JCS({kind:"guide.enroll.v1",challenge,certFingerprint}))`.
+- Kayıt sınaması: imzalanan bayt `UTF8(JCS({kind:"guide.enroll.v1",challenge,certFingerprint}))`. CSR ile kayıtta cihazın henüz sertifikası yoktur; `certFingerprint` alanına CSR'nin parmak izi konur.
+- Yenileme kurtarma (ADR 0008): imzalanan bayt JCS değil, düz metindir: `UTF8("guide.renewal-recover.v1\n" + deviceId + "\n" + csrFingerprint)`.
 
 ## 3. Başlık (`header`)
 
@@ -124,5 +125,6 @@ Reddedilir: boş, `.`/`..`, > 255 bayt, `/ \ : < > " | ? *`, kontrol karakterler
 | Şifreleme | AES-256-GCM, 12 bayt rastgele `nonce`, AAD = UTF8(JCS(header)), açık metin = UTF8(JCS(MessagePlain)) ≤ 64 KiB |
 | Özet ve imza | `messageHash = SHA-256(UTF8(JCS(body)))`; Ed25519 imzası UTF8(JCS({kind:"guide.message.v1",messageHash})) üzerinde |
 | Sınır | Serileştirilmiş mühürlü mesaj ≤ 256 KiB |
+| Metin | Boş metin yalnız ekli dosya varken kabul edilir; satır sonu ve sekme dışında denetim karakteri reddedilir |
 
 API: `seal_message`, `verify_message` (edge, özel anahtarsız), `open_message`, `message_hash`, `message_signing_bytes`. Mesaj anahtarı başına tek şifreleme yapıldığından rastgele nonce güvenlidir.

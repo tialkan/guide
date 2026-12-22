@@ -1,10 +1,10 @@
 # Tel kafesler: yönetim paneli ve masaüstü
 
-> **Durum.** Bu çizimler tasarım taslağıdır. Panel (A5) ve masaüstü (A6) **henüz yazılmadı**.
+> **Durum.** Bu çizimler ilk tasarım taslağıdır (16.12.2026, tarihsel). Panel ve masaüstü sonradan yazıldı; aşağıdaki **[PLANLI]** etiketleri ve bulgu notları taslağın yazıldığı güne aittir.
 >
 > **Veri kaynakları.** Ekranlardaki her alan bugün var olan bir API ucuna veya servis fonksiyonuna bağlanmıştır. Bağlanamayan alanlar **[PLANLI]** olarak işaretlidir.
 >
-> **Gerçek görünüm.** Panelin gerçek görünümü `docs/design/panel-onizleme.html` dosyasındadır.
+> **Gerçek görünüm.** Panelin ekranları `docs/admin/screens/` altındadır; `docs/design/panel-onizleme.html` ilk tasarım önizlemesidir.
 
 ## Tasarım dili (`public/assets/guide.css`)
 

@@ -1,7 +1,10 @@
 # GUIDE teslim raporu (kılavuz bölüm 12)
 
+> **Güncelleme 22.12.2026.** Paket tablosu yayımlanan v0.1.0 sürümüne göre düzeltildi, biten işler "Açık işler" tablosundan çıkarıldı. Tarihli bölümler (17.12.2026 sonuçları, "Son düzeltmeler", "Yayın", "Soak ve son Pi kurulumu") o günün kaydıdır.
+> `artifacts/` yolları geliştirme makinesindeki ham kayıtları gösterir; yayımlanabilen bölümün temizlenmiş kopyaları depodaki `evidence/` klasöründedir (kapsam: `evidence/README.md`).
+
 ```text
-GUIDE: sürüm 0.1.0, 17.12.2026 (saha sonrası), kabul koşusu 20261217T170541Z-local-20282 (git deposu yok; ağaç özeti koşunun results.json dosyasında)
+GUIDE: sürüm 0.1.0, 17.12.2026 (saha sonrası), kabul koşusu 20261217T170541Z-local-20282 (koşu git deposu açılmadan önce yapıldı; ağaç özeti koşunun results.json dosyasında)
 Yerel prototip  BAŞARISIZ (verify:release; zorunlu eksik yerel T13)  Hedef platformlar  BAŞARISIZ
 Araştırma       ÇALIŞTIRILAMADI                                       Kurum pilotu       ÇALIŞTIRILAMADI (BLOKE)
 ```
@@ -11,7 +14,7 @@ Araştırma       ÇALIŞTIRILAMADI                                       Kurum 
 `--scope full` de exit 1 ile çıkar:
 - **Yerel prototip:** BAŞARISIZ (T13).
 - **Hedef platformlar:** BAŞARISIZ. Paketler imzasız, T12 KISMİ, T14 çalıştırılmadı, üç platformda kur/kaldır kanıtı yok.
-- **Araştırma:** ÇALIŞTIRILAMADI. `bench --profile pi-full` hedef donanımı (8 GB + NVMe + LAN) ister; T16–T19 için verify kaydı yok. Pi 5 saha ölçümleri bu kaydın yerine geçmez.
+- **Araştırma:** ÇALIŞTIRILAMADI. `bench --profile pi-full` hedef donanımı (8 GB + NVMe + LAN) ister; T16–T19 için verify kaydı yok. Pi 5 saha ölçümleri ve geçen 24 saatlik dayanıklılık koşusu (T19) bu kaydın yerine geçmez.
 - **Kurum pilotu:** ÇALIŞTIRILAMADI (T15).
 
 Kanıt: `artifacts/release/verify-local.json`, `artifacts/release/verify-full.json`. Pi kanıtı `artifacts/pi/evidence.json` (GEÇTİ; kapsam: kurulum ve çalıştırma, Pi 5 16 GB, Wi-Fi, SD kart). Bu davranış kılavuzun istediğidir: eksik katman başka katmanın başarısıyla kapatılmadı.
@@ -30,27 +33,32 @@ Kanıt: `artifacts/release/verify-local.json`, `artifacts/release/verify-full.js
 - **Üretim (Pi):** `docs/ops/install.md`. Yönetici tarayıcı sertifikası: `docs/admin/browser-certificate.md`.
 - **Panel:** `https://<edge>:8443/admin`. Yönetici sertifikası ve parola gerekir.
 
-## Paketler (`dist/`, hepsi imzasız TEST PAKETİ, `dist/SHA256SUMS` ile doğrulanır)
+## Paketler (v0.1.0 sürümü, hepsi imzasız TEST PAKETİ)
+
+Sürüm sayfasındaki `SHA256SUMS.txt` ile doğrulanır. Aynı özetler geliştirme makinesinde `dist/SHA256SUMS` dosyasındadır.
 
 | Dosya | Platform | Boyut | SHA-256 |
 |---|---|---|---|
-| guide-edge_0.1.0_arm64.tar.gz | Pi 5, Raspberry Pi OS 64 bit, glibc ≥ 2.34 | 15,3 MB | 19db936c946b8e77016b69d766bcbb47e2747ff62d00cefbd0bf598c1562783c |
-| guide-edge_0.1.0_amd64.tar.gz | Linux x86_64 sunucu | 16,0 MB | 3e087b5b3fe1e7d2e508463eec6b23edf08785a4653b79344ba7e85fd1a6d35c |
-| GUIDE_0.1.0_macos_arm64.dmg | macOS 11+, Apple silikon (ad-hoc imza) | 18,0 MB | 445feddb672275e3bd05e6b5937cc2d956dcce573681b8da0bc3a9965fcf528e |
-| GUIDE_0.1.0_macos_arm64.zip | aynı, zip | 16,5 MB | 2c523fbc20dd372ff9a7e0449576e056f6a8c0ed9a7778dd8665bf1b725483da |
-| guide-desktop_0.1.0_amd64.deb | Debian/Ubuntu x64 | 19,3 MB | caaafea142ed53f0f39f27be8476d6bdbbc544a088b00e9c2ba3141735b0c758 |
-| GUIDE_0.1.0_linux_x86_64.tar.gz | Linux x64 | 19,5 MB | 529adcbb1332454d12caec8b32459ab72b08036f2d2bde112fd0763d4ba33112 |
-| GUIDE_0.1.0_windows_x86_64.zip | Windows 10/11 x64 | 18,5 MB | 3e6fda3e98ae12273d42689310fa0de05dc8133282b5b63cfb2f93213846b15f |
-| GUIDE_0.1.0_windows_x86_64.msi | Windows 10/11 x64 (wixl ile üretildi; Windows'ta kurulumu denenmedi) | 17,6 MB | 34f284efe7e446223ab50d67658b32b7a5cd2e65f6b12636494a0c6f3deec15a |
+| guide-edge_0.1.0_arm64.tar.gz | Pi 5, Raspberry Pi OS 64 bit, glibc ≥ 2.34 | 15,3 MB | c4211663c65a453a93402e7b3e72f319e138f176a47f9767987fa189e615d985 |
+| guide-edge_0.1.0_amd64.tar.gz | Linux x86_64 sunucu | 16,1 MB | 8fc3eafb889119fdff539240fe03b32d8531ca19abe6f604ba9f555c20f57c07 |
+| GUIDE_0.1.0_macos_arm64.dmg | macOS 11+, Apple silikon (ad-hoc imza) | 18,1 MB | fec6a3263b1cfef888e16a5521b66519ddd4fe4c8778e243182c8fdd0f6b4063 |
+| GUIDE_0.1.0_macos_arm64.zip | aynı, zip | 16,6 MB | 062a449d4415b2667f649b3c01badd9c9057b9204b9c3ba3c399475fbaeae169 |
+| guide-desktop_0.1.0_amd64.deb | Debian/Ubuntu x64 | 19,3 MB | 14368fcb4e537d69873faf89514ea255165639c7a8b637eb5ec2393335ca97bd |
+| GUIDE_0.1.0_linux_x86_64.tar.gz | Linux x64 | 19,5 MB | 6f606dab4037e8f6563db6f1e597c2998e293b7bef61999e24b6371e58dcfb36 |
+| GUIDE_0.1.0_windows_x86_64.zip | Windows 10/11 x64 | 18,6 MB | 060db1d6b6e22065455718bafe1746cfd4926f056c117f1a393e9e8e8fc2fa84 |
+| GUIDE_0.1.0_windows_x86_64.msi | Windows 10/11 x64 (wixl ile üretildi; Windows'ta kurulumu denenmedi) | 17,7 MB | a11194e8feb325abc11b986ad1e2e0ded496037530eba6116011168b4dee859f |
+| Android debug APK (yalnız sürüm sayfasında) | Android, deneme amaçlı debug derlemesi | sürüm sayfasında | b50446c5d283df7e699c18c5067e7c11d41d6aa73068cb731f5a32124549a61f |
 
-`shasum -c` geçti, içerik denetimi geçti. Pi'de `47258d6b…` arm64 paketi (ikili `5e01429c…`) çalışıyor; bu listedeki paketle aynı edge kaynağından derlendi, paket özeti zaman damgaları yüzünden her derlemede değişir. Saha testleri bir önceki edge (`e3779e91…`) ile koşuldu; ondan sonraki edge değişiklikleri panelin Referrer-Policy başlığı (F-29) ve Pi açılışında bind beklemesi (F-30) idi. Son edge değişiklikleri (F-31 ve sinyal mesajında oturum denetimi) Pi'ye soak bitince kurulacak.
+`shasum -c` geçti, içerik denetimi geçti. Edge paketleri 18.12.2026'da F-33 ve F-34 düzeltmeleriyle, masaüstü paketleri 17.12.2026'da derlendi. Pi'de F-33/F-34 düzeltmeli paket çalışıyor ve 000700 göçü uygulandı. Paket özeti zaman damgaları yüzünden her derlemede değişir.
+
+Saha testleri (T04, T05, T13, T16–T18) daha eski bir edge derlemesiyle (`e3779e91…`) koşuldu ve son paketle yinelenmedi.
 
 Her pakette şunlar var:
 - Lisans listesi: `dist/LICENSES/`
 - CycloneDX SBOM: `dist/SBOM/`
 - İçerik denetimi: CA ya da test anahtarı, `.env`, profil, veritabanı, log ve PDF yok.
 
-Tüm paketler `dist/MANIFEST.json` dosyasında listeli.
+Android APK dışındaki tüm paketler `dist/MANIFEST.json` dosyasında listeli.
 
 ## Testler
 
@@ -69,7 +77,7 @@ Tüm paketler `dist/MANIFEST.json` dosyasında listeli.
   - T13 (Pi): nft sahip sayaçlarıyla GEÇTİ. GUIDE süreçleri için dış paket, DNS ve STUN 0.
   - T16/T18: KISMİ. 12 hücre, 350/350 teslim. 1 GB merkezi yol, 50 kullanıcı merkezi yol ve 100 MB çok kullanıcılı hücreler Wi-Fi yavaş olduğu için koşulmadı.
   - T17: GEÇTİ (sistem davranışı).
-  - T19: ilk 24 saatlik koşu KESİLDİ. İkinci koşu ÇALIŞIYOR, bitiş 2026-12-18T13:21:28Z (`docs/research/soak.md`). Sonuç henüz yok.
+  - T19: ilk 24 saatlik koşu KESİLDİ. İkinci koşu 18.12.2026'da GEÇTİ: 24 saat, 1378/1378 aktarım (`docs/research/soak.md`).
   - Panel Pi verisiyle doğrulandı.
 - **Çalıştırılamadı:**
   - T14: gerçek Windows ve Linux makinesi, iki Pi düğümü yok
@@ -103,9 +111,9 @@ Mobil sırasında bulunup düzeltilen çekirdek hataları:
 - Alınan dosyaların iCloud yedeğinden hariç tutulması.
 - iOS 17 dağıtım hedefi.
 
-Eksikler: okundu bilgisi yok, uygulama arka plandayken bağlantı kopar, QR ile kurulum yok.
+Eksikler: uygulama arka plandayken bağlantı kopar, QR ile kurulum yok. Okundu bilgisi sonradan eklendi (ADR 0003 eki, göç 000700).
 
-Uygulama ikonu Gemini taslağından vektöre çevrildi (`mobile/assets/icon/README.md`). Kurulum sihirbazının arka planı Midjourney dokusudur ve yalnız mobilde kullanılır (`mobile/assets/KAYNAK.md`). Sitede yapay zekâ görseli yoktur.
+Uygulama ikonu Gemini taslağından vektöre çevrildi (`mobile/assets/icon/README.md`). Kurulum sihirbazının arka planı Midjourney dokusudur ve yalnız mobilde kullanılır (`mobile/assets/KAYNAK.md`). Tanıtım sitesi sahip kararıyla Quiver çizimleri ve Midjourney görselleri kullanır.
 
 ## Son düzeltmeler (17.12.2026 akşamı)
 
@@ -139,31 +147,30 @@ Görüşün iddia edip kodda zaten sağlanan noktaları tehdit modeli §5'te do�
 ## Kanıtı olmayan ve açıkça ayrılan noktalar
 
 - **Masaüstü arayüzünün uçtan uca akışı koşulmadı.** Kabul testleri `guide-client` kütüphanesini (test anahtar deposuyla) gerçek edge'e karşı sürer; masaüstü penceresi üzerinden kayıt, onay, gönderme, alma ve mesaj akışı otomatik olarak koşulmadı. Kanıt: yalnız ekran görüntüleri ve masaüstü birim testleri. Elle tekrar: `cargo xtask dev:init`, `cargo xtask dev:up`, `cargo xtask dev:desktop --profile alice`, `cargo xtask dev:desktop --profile bob`.
-- **Panel gerçek bir tarayıcıda istemci sertifikasıyla açılmadı.** Panel `curl --cert` ve testlerle sınandı; ekranlar `docs/admin/screens/` altında sunucunun gerçek HTML çıktısıdır. Elle tekrar: `docs/admin/browser-certificate.md`.
+- **Panele gerçek bir tarayıcıdan başarılı girişin kanıtı yok.** İlk tarayıcı denemesi F-29'u ortaya çıkardı; düzeltmeden sonraki giriş sahibin denemesini bekliyor. Panel `curl --cert` ve testlerle sınandı; ekranlar `docs/admin/screens/` altında sunucunun gerçek HTML çıktısıdır. Elle tekrar: `docs/admin/browser-certificate.md`.
 - **Üretim kipinde hazır denetimi:** boş alanı olan disk imajında 200 döndü (eşik %10). Bu Mac'in kendi diski %98 dolu olduğu için doğrudan bu diskte 503 döner; bu doğru davranıştır.
 - **T13:** Bu Mac'te paket düzeyinde yakalama yapılamadı (yerel KISMİ). Pi'de nft sahip sayaçlarıyla GEÇTİ. Mac tarafında utun arayüzlerinin dışlanması paket düzeyinde gözlenmedi.
 - **Saha koşullarının sınırı:** Pi 5 16 GB, Wi-Fi ve SD kartla çalıştı; kılavuzun hedefi 8 GB + NVMe + kablolu LAN'dır. H2 ölçümünde P2P'nin iki ucu aynı Mac'teydi. T05 düzeltmesi tek gözlemle doğrulandı.
 
-## Sahibinin sabah vermesi gereken kararlar
+## Sahibinin vermesi gereken kararlar
 
-1. Lisans: kaynak kod EUPL-1.2 ile açıldı (sahip kararı, 17.12.2026). `LICENSE` resmî İngilizce metin; resmî Türkçe metin bulunmadığı `LICENSE.tr.md`'de belirtildi. Telif: "GUIDE proje ekibi". Görseller (Midjourney dokusu, uygulama ikonu, logo) lisans dışıdır, `NOTICE.md`.
-2. Site künyesi (`kvkkuyumlu-site/data/kunye.json`), alan adı satın alma ve paketlerin barındırılacağı yer (`data/surumler.json` içindeki `url`).
-3. Midjourney dokularının, Quiver ikonlarının ve mobil uygulama ikonunun (Gemini taslağından) kurumsal dağıtımda kullanım hakkı (abonelik koşulları).
-4. Saklama süreleri (`docs/security/retention.md`), `p2p_cidrs` ve `/mnt/guide-audit` bağlama noktası.
-5. Mobil paket kimliği: iOS bundle kimliği ve Android `applicationId` (şu an `tr.edu.aybu.guide` yer tutucu).
-6. Apple Developer Program ve Google Play Console hesapları (kurum adına), mobil imza anahtarları ve imzalama.
+Verilen kararlar: kaynak kod EUPL-1.2 ile açıldı (17.12.2026; `LICENSE` resmî İngilizce metin, Türkçe not `LICENSE.tr.md`, telif "GUIDE proje ekibi", lisans dışı görseller `NOTICE.md`). Site künyesi dolduruldu, alan adı alındı, paketler GitHub sürüm sayfasında barındırılıyor.
+
+Bekleyenler:
+
+1. Midjourney dokularının, Quiver ikonlarının ve mobil uygulama ikonunun (Gemini taslağından) kurumsal dağıtımda kullanım hakkı (abonelik koşulları).
+2. Saklama süreleri (`docs/security/retention.md`), `p2p_cidrs` ve `/mnt/guide-audit` bağlama noktası.
+3. Mobil paket kimliği: iOS bundle kimliği ve Android `applicationId` (şu an `tr.edu.aybu.guide` yer tutucu).
+4. Apple Developer Program ve Google Play Console hesapları (kurum adına), mobil imza anahtarları ve imzalama.
 
 ## Açık işler
 
 | İş | Etki | Sorumlu | Bağımlılık | Tekrar komutu |
 |---|---|---|---|---|
 | Yerel T13 paket yakalama | Yerel prototip katmanı | A8 | root ve pcap olan makine | `cargo xtask acceptance --case T13`, ardından `docs/research/acceptance.md` T13 |
-| T19 soak sonucunu almak | Araştırma | A8 | Bitiş 2026-12-18T13:21:28Z (ikinci koşu) | `docs/research/soak.md` |
-| Son edge paketini Pi'ye kurmak (F-31, sinyal) | İşletim | A7 | Soak bitmeli | `docs/ops/install.md` |
 | Mobil gerçek cihaz denemesi | Hedef platform | A6 | Gerçek iPhone ve Android, imza | `docs/mobile/ios.md`, `docs/mobile/android.md` |
 | Mobil imza ve mağaza | Dağıtım | Proje sahibi | Apple ve Google hesapları, paket kimliği | `docs/mobile/ios.md`, `docs/mobile/android.md` |
-| Mobil eksikler (okundu bilgisi, arka plan, QR kurulum) | Kullanılabilirlik | A6 | Ürün kararı (tehdit modeli §4 g) | `docs/adr/0011-mobil.md` |
-| Pi temizliği | İşletim | Proje sahibi | Soak bitmeli | Pi'de `soaka`/`soakb` kullanıcıları ve `~/guide-field` silinir; `/etc/sudoers.d/90-guide-kurulum` kaldırılmalı |
+| Mobil eksikler (arka plan, QR kurulum) | Kullanılabilirlik | A6 | Ürün kararı (tehdit modeli §4 g) | `docs/adr/0011-mobil.md` |
 | Pi üzerinde geri yükleme denemesi | Hedef platform | A7 | Pi | `docs/ops/install.md` |
 | pi-full bench, eksik T16/T18 hücreleri | Araştırma | A7, A8 | Pi 5 8 GB, NVMe, kablolu LAN | `cargo xtask bench --profile pi-full` |
 | T14 üç işletim sistemi | Hedef platform | A6 | Windows, Linux makineleri | `docs/ops/desktop-install.md` |
@@ -171,10 +178,10 @@ Görüşün iddia edip kodda zaten sağlanan noktaları tehdit modeli §5'te do�
 | Kod imzası, notarize | Dağıtım | A7 | Apple ve Authenticode sertifikası | `crates/guide-desktop/packaging/` |
 | Açık bulgular (Orta 2 kısmi: F-06, F-10) | Pilot | A2, A6, A9 | Saklama süreleri kurum kararı (F-06), gerçek Windows/Linux (F-10) | `docs/security/findings.md` |
 | Kurum pilotu (T15) | Pilot | Kurum | Veri sorumlusu kararı, bağımsız inceleme | `docs/security/pilot-readiness.md` |
-| Site yayını | Tanıtım | Proje sahibi | Alan adı satın alma, Hetzner, Coolify, Cloudflare, künye | `../kvkkuyumlu-site/docs/YAYIN.md` |
 
 ## Kanıt dizinleri
 
+- Depodaki temizlenmiş kopyalar: `evidence/` (kapsam: `evidence/README.md`)
 - Kabul ve ölçüm koşuları: `artifacts/runs/`
 - Sürüm doğrulama: `artifacts/release/verify-{local,full}.json`
 - Pi kanıtı: `artifacts/pi/evidence.json`

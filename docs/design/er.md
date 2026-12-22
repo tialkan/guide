@@ -1,10 +1,10 @@
 # Veri modeli (ER) ve veri sözlüğü
 
-> **Kaynak:** `database/migrations/0001_01_01_000000_create_users_table.rs` ve `2026_12_16_000100_create_guide_tables.rs`. Tarih 16.12.2026.
+> **Kaynak:** `database/migrations/0001_01_01_000000_create_users_table.rs` ve `2026_12_16_000100_create_guide_tables.rs`. Diyagram bu iki göçü gösterir (16.12.2026). Sonraki göçlerin eklediği tablo ve sütunlar aşağıda "Sonraki göçler" bölümündedir.
 >
 > **Kapsam dışı tablolar:**
 > - `cache` ve `jobs` göçleri framework makrolarıyla (`laravel::cache::tables!()`, `laravel::queue::tables!()`) oluşturulur ve GUIDE tarafından kullanılmaz.
-> - Mesajlaşma tabloları (ADR 0003) **henüz yoktur**. Diyagrama alınmadı.
+> - Mesajlaşma tabloları (ADR 0003) diyagrama alınmadı; "Sonraki göçler" bölümünde listelidir.
 >
 > **Gösterim kuralları:**
 > - Zamanlar Unix milisaniye (`INTEGER`, UTC). API'de ISO 8601 olarak gösterilir.
@@ -245,6 +245,19 @@ erDiagram
     }
 ```
 
+## Sonraki göçler (000200–000700)
+
+| Göç | Değişiklik |
+|---|---|
+| `2026_12_16_000200_harden_edge.rs` | Yeni tablo `login_failures` (PK `username, source_hash`). `transfers.direct_at`, `settings.message_ttl_secs`. `disposal_records` yeniden kuruldu: `subject_kind`, `message_id`, `physical_method`, `physical_verified` eklendi; `transfer_id` ve `message_id` alanlarından tam biri doludur. |
+| `2026_12_16_000300_create_messaging_tables.rs` | `conversations`, `conversation_members`, `messages`, `message_deliveries`. |
+| `2026_12_16_000400_issuing_ca_and_ldap.rs` | `csr_enrollments`, `device_certificates`, `ldap_state`. `users.auth_source`, `users.ldap_dn`, `users.ldap_guid`. |
+| `2026_12_17_000500_certificate_renewals.rs` | `certificate_renewals` (PK `device_id, csr_fingerprint`). |
+| `2026_12_17_000600_retention_and_p2p_policy.rs` | `audit_periods`, `retention_permits`. `settings`: `p2p_cidrs`, `p2p_allow_mdns`, `audit_retention_days`, `disposal_retention_days`, `receipt_retention_days`, `directory_scope`. `users.directory_group`. |
+| `2026_12_17_000700_read_receipts.rs` | `message_reads` (PK `message_id, user_id`). `settings.read_receipts_enabled`, `users.read_receipts`. |
+
+Mesajlaşma ilişkileri: `conversations` 1–n `conversation_members` ve `messages`; `messages` 1–n `message_deliveries` ve `message_reads`. Alanların anlamı ve saklama süreleri: `docs/security/data-inventory.md`.
+
 ## Kısıtlar ve indeksler
 
 | Tablo | Kısıt veya indeks | Anlamı |
@@ -259,11 +272,15 @@ erDiagram
 | settings | `id = 1` | Tek satır. Göç varsayılanları: TTL 86400 sn, kullanıcı kotası 5 GB, düğüm kotası 50 GB, CIDR `[]` |
 | transfers | indeksler `(recipient_device_id, state, expires_at)`, `(state, expires_at)`, `(sender_device_id, state)` | Kılavuz §6.2'deki alıcı+durum+süre ve durum+süre indeksleri |
 | chunks | `UNIQUE (transfer_id, idx)`, `object_key UNIQUE` | Aynı sıra tek parça |
-| leases | `kind IN ('direct','download')`. Kısmi benzersiz indeks `leases_one_active (transfer_id, device_id) WHERE active = 1` | Transfer ve cihaz başına tek etkin kira (kılavuzdan sapma, F-12) |
+| leases | `kind IN ('direct','download')`. Kısmi benzersiz indeks `leases_one_active (transfer_id, device_id) WHERE active = 1` | Transfer ve cihaz başına tek etkin kira (kılavuzdan sapma, F-12, ADR 0004) |
 | receipts | PK `transfer_id` | Transfer başına tek makbuz |
 | idempotency | `UNIQUE (actor, operation, idem_key)` | |
 | outbox | `kind IN ('cleanup','notify')`, `state IN ('PENDING','RUNNING','DONE','RETRY')`, indeks `(state, kind)` | |
-| audit_events | Tetikleyiciler `audit_events_no_update` ve `audit_events_no_delete` (`RAISE(ABORT)`), indeks `(type, at)` | Ekleme-yalnız |
+| audit_events | Tetikleyiciler `audit_events_no_update` ve `audit_events_no_delete` (`RAISE(ABORT)`), indeks `(type, at)` | Ekleme-yalnız. Silme yalnız kapanmış denetim dönemi için geçer (000600). |
+| checkpoints, audit_periods | Güncelleme ve silme tetikleyicileri (`RAISE(ABORT)`) | Ekleme-yalnız |
+| disposal_records, receipts | Güncelleme tetikleyicisi; silme yalnız `retention_permits` içindeki süre sınırından eski satırlar için | Süresi dolmadan silinemez |
+| conversations | `kind IN ('DIRECT','GROUP')`, `direct_key UNIQUE` | Aynı iki kişi için tek kişisel konuşma |
+| messages | `length(body) <= 262144`, indeksler `(conversation_id, received_at, id)`, `(purged_at, expires_at)` | |
 
 ## Veri sözlüğü
 
@@ -272,17 +289,17 @@ erDiagram
 | `roles` | users | JSON dizi: `"USER"`, `"ADMIN"`. `"SERVICE"` insan hesabına verilemez (`valid_roles`). |
 | `admin_cert_fingerprint` | users | Yönetici tarayıcı sertifikasının SHA-256 izi (base64url, 43 karakter). Cihazsız yönetici girişi buna bağlıdır. |
 | `cert_fingerprint` | devices, auth_sessions, challenges, service_keys | TLS istemci sertifikası (DER) SHA-256, base64url |
-| `current_key_version` | devices | Yeni aktarımların kullanacağı anahtar sürümü. Yenileme ucu yok (F-22). |
+| `current_key_version` | devices | Yeni aktarımların kullanacağı anahtar sürümü. Yenileme: `POST /devices/me/keys` (F-22). |
 | `fingerprint` | device_keys | `b64(SHA-256(signPub32 ‖ wrapSpkiDer))`, kriptografik anahtar parmak izi (`docs/crypto/protocol.md` §2) |
 | `sign_public_key`, `wrap_public_key` | device_keys | Ed25519 32 bayt ve RSA-3072 SPKI DER, base64url |
 | `code_hash` | enrollments | `SHA-256(büyük harfli kod)`. Kod 12 karakter, 31 harfli alfabeden. |
 | `refresh_hash`, `token_hash` | auth_sessions, refresh_tokens | `SHA-256("grt_…")` |
 | `key_hash` | service_keys | `SHA-256("gsk_…")` |
-| `allowed_cidrs` | settings | JSON dizi. Boş dizi her adrese izin verir (F-05). |
+| `allowed_cidrs` | settings | JSON dizi. Boş dizi yalnız yerleşik özel ağ aralıklarına izin verir (F-05, ADR 0006). |
 | `state` | transfers | `PREPARING, NEGOTIATING, DIRECT, UPLOADING, QUEUED, DOWNLOADING, DELIVERED, EXPIRED, CANCELLED, REJECTED, FAILED` |
 | `route` | transfers | `NONE, P2P, TCP, STORE` |
 | `version` | transfers | Her geçişte +1. Koşullu yazım için kullanılır. |
-| `reason` | transfers | Gerekçe kodu, ör. `RECIPIENT_OFFLINE`, `CONNECT_FAILED`, `TTL_EXPIRED`, `RECEIPT`, `DEVICE_REVOKED`, `CHUNK_LOST`, `LEASE_EXPIRED` |
+| `reason` | transfers | Gerekçe kodu, ör. `RECIPIENT_OFFLINE`, `CONNECT_FAILED`, `TTL_EXPIRED`, `RECEIPT`, `DEVICE_REVOKED`, `USER_LOCKED`, `CHUNK_LOST`, `LEASE_EXPIRED`, `NO_CAPACITY`, `RESTORED_WITHOUT_DATA` |
 | `cleanup_state` | transfers | `NONE, PENDING, RUNNING, DONE` |
 | `body` | envelopes | İmzalı zarf JSON'u (başlık, sarılmış DEK, şifreli tanım, şifreli özetler). Temizlikte NULL yapılır. |
 | `object_key` | chunks | `<transferId>/<uuid>`. Sunucu üretir, yalnız onaltılık karakter ve tire içerir. |

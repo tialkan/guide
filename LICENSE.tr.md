@@ -1,4 +1,4 @@
-# Avrupa Birliği Kamu Lisansı (EUPL) v1.2, Türkçe metin
+# Avrupa Birliği Kamu Lisansı (EUPL) v1.2, Türkçe not
 
 EUPL-1.2'nin Türkçe resmî metni bulunmamaktadır. Avrupa Komisyonu lisansı yalnız Avrupa Birliği'nin
 resmî dillerinde yayımlar ve Türkçe bunlar arasında değildir. Resmî dil sürümlerinin listesi:

@@ -17,9 +17,13 @@ Sertifika cihazı, parola kişiyi doğrular: oturum açmak için ikisi birlikte 
    ```sh
    guide-edge admin:create --username yonetici --display-name "Sistem Yöneticisi" --cert yonetici.crt
    ```
-   `admin:create` yalnız ilk kurulumda çalışır. **Açık iş:** sertifika yenilendiğinde veya kaybolduğunda kayıtlı
-   parmak izini değiştiren yerel bir komut henüz yok; bu durumda edge yöneticisi yeni bir komut gelene kadar
-   panele erişemez (A2'ye bildirildi).
+   `admin:create` yalnız ilk kurulumda çalışır. Sertifika yenilendiğinde veya kaybolduğunda yeni sertifikayı
+   edge'in yerel konsolunda kaydedin:
+   ```sh
+   guide-edge admin:set-cert --username yonetici --cert yeni.crt
+   ```
+   Dosya yerine `--cert-fingerprint` ile parmak izi de verilebilir. Komutun HTTP karşılığı yoktur; yöneticinin
+   açık oturumlarını kapatır ve işlemi denetim kaydına yazar.
 3. Sertifika ve anahtarı parola korumalı bir PKCS#12 dosyasına koyun:
    ```sh
    openssl pkcs12 -export -inkey yonetici.key -in yonetici.crt -certfile ca.crt -out yonetici.p12
@@ -61,7 +65,7 @@ Firefox kendi deposunu kullanır: *Ayarlar → Gizlilik ve Güvenlik → Sertifi
 | Görülen | Neden | Çözüm |
 |---|---|---|
 | "Yönetici sertifikası gerekli · sertifika sunmadı" | Sertifika yüklenmemiş ya da seçim penceresinde iptal edildi | Tarayıcıyı tamamen kapatıp açın, sertifikayı seçin |
-| "… etkin bir yöneticiye kayıtlı değil" | Başka bir sertifika seçildi, yönetici kilitli veya parmak izi değişti | Doğru sertifikayı seçin (parmak izi güncelleme komutu henüz yok, bkz. bölüm 1) |
+| "… etkin bir yöneticiye kayıtlı değil" | Başka bir sertifika seçildi, yönetici kilitli veya parmak izi değişti | Doğru sertifikayı seçin; sertifika yenilendiyse `guide-edge admin:set-cert` ile kaydedin (bkz. bölüm 1) |
 | "Bu ağdan erişim izni yok" | İzinli ağ (CIDR) listesi bu adresi kapsamıyor | Sunucuda yerel olarak `guide-edge admin:recover-network` |
 | Tarayıcı bağlantı hatası (TLS) | `ca.crt` güvenilir değil veya saat yanlış | CA'yı içe aktarın, sistem saatini düzeltin |
 

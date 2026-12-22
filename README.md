@@ -24,15 +24,20 @@ GUIDE bir **araştırma prototipidir**. Üretimde kullanıma hazır değildir.
 
 - Çalışma alanı testleri macOS'ta geçiyor (`cargo test --workspace`).
 - Yerel kabul koşusu: 17 durum geçti, 4 kısmi, 0 başarısız.
-- Edge sunucusu gerçek bir Raspberry Pi 5 üzerinde kuruldu ve çalıştırıldı; aynı yerel ağda
-  uzak kayıt ve aktarım denendi.
+- Edge sunucusu gerçek bir Raspberry Pi 5 (16 GB, SD kart, Wi-Fi) üzerinde kurulum betiğiyle
+  kuruldu, systemd altında çalıştırıldı ve yükseltildi; aynı yerel ağda uzak kayıt ve aktarım
+  denendi.
+- Aynı Pi üzerinde 24 saatlik dayanıklılık koşusu geçti: 1378 aktarımın tümü teslim edildi
+  ([docs/research/soak.md](docs/research/soak.md)).
 - iOS simülatöründe ve Android emülatöründe kayıt, giriş, dosya gönderme ve alma denendi.
 
 **Doğrulanmayanlar:**
 
 - Gerçek Windows ve Linux makinelerinde kurulum ve kaldırma.
 - Gerçek iOS ve Android cihazlar.
-- İki edge düğümüyle çalışma, uzun süreli dayanıklılık testinin tamamı, kurum pilotu.
+- İki gerçek edge düğümü arasında geçiş, Pi üzerinde yedekten geri yükleme.
+- Kılavuzun hedef donanımı (NVMe disk ve kablolu ağ).
+- Kurum pilotu.
 - Kod imzalama ve notarize.
 
 ## Nasıl çalışır
@@ -48,11 +53,11 @@ GUIDE bir **araştırma prototipidir**. Üretimde kullanıma hazır değildir.
 
 ### Hazır paketleri indirip kurmak
 
-Paketler GitHub **Releases** sayfasındadır. Her sürümde `SHA256SUMS` dosyası vardır;
+Paketler GitHub **Releases** sayfasındadır. Her sürümde `SHA256SUMS.txt` dosyası vardır;
 indirdiğiniz dosyayı doğrulayın:
 
 ```sh
-shasum -a 256 -c SHA256SUMS --ignore-missing
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 ```
 
 | Paket | Platform |
@@ -140,11 +145,12 @@ relays and stores encrypted data it cannot read; desktop, CLI and mobile clients
 mutually authenticated TLS 1.3 with certificates from the institution's own CA.
 
 Status: research prototype, not production ready. Release packages are unsigned test builds.
-Workspace tests pass on macOS and the edge has run on a real Raspberry Pi 5; real Windows/Linux
-installs, physical mobile devices and an institutional pilot have not been verified. No
-independent security audit has been done.
+Workspace tests pass on macOS. The edge has been installed, upgraded and run for a 24-hour soak
+test on a real Raspberry Pi 5 (16 GB, SD card, Wi-Fi). Real Windows/Linux installs, physical mobile
+devices, a second edge node, restore on the Pi, NVMe storage and an institutional pilot have not
+been verified. No independent security audit has been done.
 
-Try it: download packages from GitHub Releases and verify them with `SHA256SUMS`, or build from
+Try it: download packages from GitHub Releases and verify them with `SHA256SUMS.txt`, or build from
 source with `cargo xtask dev:init && cargo xtask dev:up`. Documentation is mostly in Turkish.
 
 License: EUPL-1.2 (see `LICENSE`). Images listed in `NOTICE.md` are not covered by the licence.

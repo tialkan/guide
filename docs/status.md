@@ -1,5 +1,28 @@
 # GUIDE durum tablosu
 
+## Güncel durum (22.12.2026)
+
+| Konu | Durum |
+|---|---|
+| Sürüm | v0.1.0 ön sürümü yayımlandı: https://github.com/tialkan/guide/releases/tag/v0.1.0 (EUPL-1.2, imzasız test paketleri) |
+| Site | https://kurumici.com yayında |
+| Yerel kabul | `evidence/runs/20261217T170541Z-local-20282`: 17 GEÇTİ, 4 KISMİ (T04, T05B, T12, T13), 0 BAŞARISIZ |
+| Sürüm doğrulama | `verify:release` yerel ve tam kapsamda sıfır dışı çıkar. Yerelde tek zorunlu eksik T13 paket yakalamasıdır; tam kapsamda imza, T14, hedef donanım ölçümü ve pilot da eksiktir |
+| Pi 5 | Tek düğüm, 16 GB, SD kart, Wi-Fi: `install.sh`, systemd ve yükseltme denendi; F-33/F-34 düzeltmeli paket ve 000700 göçü kurulu. NVMe, ikinci düğüm ve Pi'de geri yükleme denenmedi |
+| Dayanıklılık (T19) | GEÇTİ: 24 saat, 1378/1378 aktarım, 24/24 yeniden başlatma (`docs/research/soak.md`) |
+| Güvenlik bulguları | 34 bulgu: 32'si düzeltildi, 2'si (F-06, F-10; Orta) kısmi; açık Yüksek yok (`docs/security/findings.md`) |
+| Mobil | iOS simülatöründe ve Android emülatöründe denendi; gerçek cihaz yok. Okundu bilgisi var; arka plan bağlantısı, QR kurulum, P2P ve anlık bildirim yok |
+| Kararlar | ADR 0001–0011 (`docs/adr/`) |
+| Yapılmayanlar | Gerçek Windows/Linux kurulumu (T14), iki gerçek düğüm, kod imzası, bağımsız değerlendirme, kurum pilotu (T15) |
+
+Paket özetleri ve açık işler: `docs/release/teslim-raporu.md`. Gereksinim eşlemesi: `docs/release/traceability.md`.
+
+---
+
+**Buradan sonrası tarihseldir.** Aşağıdaki tablolar 16–17.12.2026 koşularının kaydıdır; "bekliyor", "çalışıyor" ve "yayımlanmadı" gibi ifadeler o anı anlatır. Çelişkide yukarıdaki tablo geçerlidir. `artifacts/` yolları ham kayıtlardır; yayımlanabilen bölümün temizlenmiş kopyaları `evidence/` altındadır.
+
+## İlk tablo (17.12.2026, sağlamlık turu)
+
 > Baştan yazıldı: 17.12.2026, A2/A4/A6/A8/A9 sağlamlık turu. A5 (panel), A7 (işletim/xtask) ve masaüstü GUI satırları bu turun yazma alanı dışındadır; o satırlar koddaki testlerden okunmuştur, ilgili ajanın kendi raporu esastır.
 
 | Görev | Yazma alanı | Gereksinim | Durum | Son çalıştırma (17.12.2026) | Kanıt |
@@ -25,7 +48,7 @@ Clippy: `cargo clippy --workspace --all-targets --exclude guide-desktop --exclud
 | ARM64 çapraz derleme (Pi 5, Raspberry Pi OS bookworm glibc 2.36) | `CARGO_TARGET_DIR=<ayrı> cargo zigbuild --release -p guide --bin guide-edge --target aarch64-unknown-linux-gnu.2.36` | geçti: ELF 64-bit aarch64, 27,5 MB, sha256 `9ca2e1cef855de695386896de1bf7e67d3f83411d44fc56a3067420e687e2bd4` (zig 0.x + cargo-zigbuild 0.25) | 16.12.2026 |
 | ARM64 ikilinin Pi üzerinde çalıştırılması | `./guide-edge migrate --force && ./guide-edge serve` (Pi 5 üzerinde) | ÇALIŞTIRILAMADI: Pi donanımı/Linux ortamı yok | — |
 
-## Son durum (17.12.2026 sabahı, A0)
+## Tarihsel: 17.12.2026 sabahı (A0)
 
 | Kanıt | Komut | Sonuç |
 |---|---|---|
@@ -39,7 +62,7 @@ Clippy: `cargo clippy --workspace --all-targets --exclude guide-desktop --exclud
 
 Teslim raporu: `docs/release/teslim-raporu.md`. Gereksinim eşlemesi: `docs/release/traceability.md`.
 
-## Son durum (17.12.2026, saha sonrası)
+## Tarihsel: 17.12.2026, saha sonrası
 
 Bu bölüm yukarıdaki "sabahı" tablosunun yerine geçer.
 
@@ -62,7 +85,7 @@ Bu makinede yapılamayanlar ya da sahibinin işi olanlar: T14 (gerçek Windows/L
 
 Ek (17.12.2026 öğlen): F-29 panel girişi gerçek tarayıcıda reddediliyordu (`Referrer-Policy: no-referrer` → `Origin: null`). `same-origin` yapıldı, Pi'ye kuruldu (o an `278783db…`; Pi'de şimdi `47258d6b…` çalışıyor), tarayıcı deneyi `artifacts/runs/20261217T0800Z-F29-browser-origin/`. Son kabul koşusu `artifacts/runs/20261217T170541Z-local-20282` (17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ); clippy uyarısı 0; `verify:release --scope local` tek eksik yerel T13.
 
-## Son durum (17.12 akşam)
+## Tarihsel: 17.12.2026 akşamı
 
 Bu bölüm yukarıdaki "saha sonrası" tablosunu günceller; çelişkide bu bölüm geçerlidir.
 

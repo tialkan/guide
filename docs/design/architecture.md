@@ -1,6 +1,6 @@
 # GUIDE mimarisi
 
-> **Kaynak:** kılavuz §3, ADR 0001–0003 ve kaynak kod (16.12.2026).
+> **Kaynak:** kılavuz §3, ADR 0001–0011 ve kaynak kod. İlk sürüm 16.12.2026, 22.12.2026'da bugünkü koda göre güncellendi.
 >
 > **Durum etiketleri:**
 > - **UYGULANDI:** kodda var, testi kaynakta bulunuyor.
@@ -14,15 +14,16 @@
 | Bileşen | Yol | Görev | Durum |
 |---|---|---|---|
 | Edge sunucusu (`guide`) | `src/` | Laravel for Rust 0.3 (Tokio + Axum) uygulaması. Kimlik, cihaz dizini, yetki, aktarım durum makinesi, kalıcı kuyruk, temizlik işçisi, WebSocket sinyali, denetim. | UYGULANDI (yerel) |
-| TLS dinleyicisi | `src/edge.rs`, `src/console/serve.rs` | Uygulama içinde rustls ile TLS 1.3. İstemci sertifikası el sıkışmada isteğe bağlı, uygulamada zorunlu. Sertifika izi ve IP isteğe sunucu tarafından eklenir (ADR 0002). | UYGULANDI. SIGTERM yok (F-03). |
-| PKI | `crates/guide-pki` | Laboratuvar CA, sunucu ve cihaz sertifikası, TLS yapılandırmaları | UYGULANDI. CRL yok (F-09). |
-| Sözleşmeler | `crates/guide-contracts` | API ve olay tipleri, sabitler | KISMİ. OpenAPI/JSON şema üretimi yok. Bazı tipler kök crate'te (F-24). |
+| TLS dinleyicisi | `src/edge.rs`, `src/console/serve.rs` | Uygulama içinde rustls ile TLS 1.3. İstemci sertifikası el sıkışmada isteğe bağlı, uygulamada zorunlu. Sertifika izi ve IP isteğe sunucu tarafından eklenir (ADR 0002). | UYGULANDI. SIGTERM'de açık istekler süreli boşaltılır (F-03). |
+| PKI | `crates/guide-pki` | Kök CA (edge dışında), edge'deki kısıtlı ara CA, sunucu ve cihaz sertifikası, CRL (`/pki/crl`), TLS yapılandırmaları (ADR 0005) | UYGULANDI |
+| Sözleşmeler | `crates/guide-contracts` | API ve olay tipleri, sabitler | KISMİ. OpenAPI/JSON şema üretimi yok. |
 | Kripto | `crates/guide-crypto` | Zarf, parça, makbuz, denetim özeti, `guide.message.v1` | UYGULANDI. Bağımsız inceleme yok. |
-| İstemci kütüphanesi ve CLI | `crates/guide-client` | Profil, anahtar deposu (macOS), TLS, gönderme (spool), alma (doğrula → atomik yayın), makbuz, günlük, TOFU | KISMİ. Uçtan uca test `#[ignore]`. Windows/Linux anahtar deposu yok. |
-| P2P (WebRTC) | `crates/guide-client/src/transport.rs` | Doğrudan veri kanalı | PLANLI (yalnız arayüz) |
-| Yönetim paneli | `src/routes/web.rs`, `resources/views` | MiniJinja ile sunucu tarafında üretilen panel | PLANLI. Rotalar boş. Tasarım önizlemesi var: `docs/design/panel-onizleme.html`. |
-| Masaüstü uygulaması | `crates/guide-desktop` | Rust grafik arayüzü | PLANLI |
-| Mesajlaşma sunucusu | — | Konuşma, üyelik, mühürlü mesaj kuyruğu (ADR 0003) | PLANLI |
+| İstemci kütüphanesi ve CLI | `crates/guide-client` | Profil, anahtar deposu, TLS, gönderme (spool), alma (doğrula → atomik yayın), makbuz, günlük, TOFU | UYGULANDI (macOS). Windows ve Linux anahtar deposu yazıldı, gerçek makinede denenmedi (F-10). |
+| P2P (WebRTC) | `crates/guide-client/src/p2p.rs`, `client/direct.rs` | Yalnız kurum ağında doğrudan veri kanalı (ADR 0009). Mobil derlemede yok. | UYGULANDI. Saha T04 KISMİ. |
+| Yönetim paneli | `src/routes/web.rs`, `src/http/handlers/panel/`, `resources/views/admin/`, `public/assets/` | MiniJinja ile sunucu tarafında üretilen panel | UYGULANDI |
+| Masaüstü uygulaması | `crates/guide-desktop` | Rust grafik arayüzü (eframe/egui) | UYGULANDI (macOS). Windows ve Linux paketleri gerçek makinede denenmedi. |
+| Mobil uygulamalar | `crates/guide-mobile-core`, `mobile/ios`, `mobile/android` | UniFFI ile ortak çekirdek, SwiftUI ve Jetpack Compose arayüzleri (ADR 0011) | UYGULANDI. Yalnız simülatör ve emülatörde denendi. |
+| Mesajlaşma sunucusu | `src/services/messaging.rs` | Konuşma, üyelik, mühürlü mesaj kuyruğu, okundu bilgisi (ADR 0003) | UYGULANDI |
 | SQLite | `storage/app/database.sqlite` (geliştirme) | WAL, `synchronous=full`, `busy_timeout=5000`, `foreign_keys=ON` | UYGULANDI |
 | Şifreli kuyruk | `<data_dir>/queue/objects` | Parça başına bir dosya, 0600 | UYGULANDI |
 
@@ -33,7 +34,7 @@ Kısaltmalar B1–B10, `docs/security/threat-model.md` içindeki sınırlarla ay
 ```mermaid
 flowchart LR
     subgraph U1["Gönderen cihaz (B1)"]
-        S_UI["Masaüstü arayüzü (PLANLI)"]
+        S_UI["Masaüstü arayüzü"]
         S_LIB["guide-client<br/>şifreleme + spool"]
         S_KS[("Anahtar Zinciri<br/>Ed25519 + RSA + TLS anahtarı")]
         S_UI --> S_LIB --> S_KS
@@ -44,7 +45,7 @@ flowchart LR
         R_LIB --> R_KS
     end
     subgraph ADM["Yönetici tarayıcısı (B4)"]
-        A_UI["Panel (PLANLI)<br/>yönetici sertifikası"]
+        A_UI["Panel<br/>yönetici sertifikası"]
     end
     subgraph LAN["Kurum LAN (B2): TLS 1.3 + mTLS + CIDR"]
         direction TB
@@ -57,7 +58,7 @@ flowchart LR
             CLN["Temizlik işçisi 30 sn"]
             DB[("SQLite WAL")]
             Q[("Şifreli kuyruk (B5)<br/>queue/objects")]
-            KEYS[("keys/jwt.key<br/>keys/audit.key")]
+            KEYS[("jwt.key, audit.key<br/>ara CA anahtarı")]
             API --> SM --> DB
             API --> DIR --> DB
             SM --> Q
@@ -67,20 +68,21 @@ flowchart LR
             CLN --> DB
         end
     end
-    CA[("CA özel anahtarı (B10)<br/>edge dışında olmalı, F-09")]
+    CA[("Kök CA özel anahtarı (B10)<br/>çevrimdışı, edge dışında")]
     OFF[("Düğüm dışı kontrol noktaları<br/>(operatör kopyalar)")]
-    BK[("Yönetim yedeği (B6)<br/>kuyruk hariç, PLANLI")]
+    BK[("Yönetim yedeği (B6)<br/>şifreli, kuyruk hariç")]
 
     S_LIB -- "HTTPS: zarf, şifreli parça" --> API
     R_LIB -- "HTTPS: zarf, kiralı parça, makbuz" --> API
     S_LIB <-- "WSS" --> WS
     R_LIB <-- "WSS" --> WS
     A_UI -- "HTTPS (yönetici sertifikası)" --> API
-    S_LIB <-. "WebRTC DataChannel (B8, PLANLI)" .-> R_LIB
-    CA -. "CSR imzası (çevrimdışı)" .-> U1
-    CA -. "CSR imzası" .-> U2
+    S_LIB <-. "WebRTC DataChannel (B8, yalnız kurum ağı)" .-> R_LIB
+    CA -. "ara CA sertifikası (çevrimdışı imza)" .-> KEYS
+    API -. "onaydan sonra cihaz sertifikası" .-> U1
+    API -. "onaydan sonra cihaz sertifikası" .-> U2
     AUD -. "checkpoints/*.json" .-> OFF
-    DB -. "PLANLI" .-> BK
+    DB -. "backup:create" .-> BK
 ```
 
 ## 3. Kontrol düzlemi ve veri düzlemi
@@ -88,9 +90,9 @@ flowchart LR
 | Düzlem | İçerik | Taşıyan | Edge'in gördüğü |
 |---|---|---|---|
 | Kontrol | Kayıt (`/devices/challenge`, `/devices/enroll`), oturum (`/auth/*`), dizin, aktarım oluşturma, rota, kira, commit, makbuz, iptal ve ret, yönetim uçları, sağlık ve ölçüm | HTTPS `/api/v1` (TLS 1.3, mTLS) | Taraflar, cihazlar, boyut, parça sayısı, durum, zaman, makbuz. Dosya adı yok. |
-| Sinyal ve ipucu | `presence.ready`, `rtc.offer/answer/ice/failed` (yalnız iki taraf arasında aktarılır); `transfer.available/changed`, `session.revoked`, `policy.changed` | WSS `/api/v1/ws`, aynı TLS portu | RTC yükü (SDP/ICE), denetime yazılmaz. Dosya parçası bu kanaldan gitmez. |
+| Sinyal ve ipucu | `presence.ready`, `rtc.offer/answer/ice/failed` (yalnız iki taraf arasında aktarılır); `transfer.available/changed`, `session.revoked`, `policy.changed` ve mesaj ipuçları | WSS `/api/v1/ws`, aynı TLS portu | RTC yükü (SDP/ICE), denetime yazılmaz. Dosya parçası bu kanaldan gitmez. |
 | Veri: kuyruk ve TCP yedeği | `PUT/GET /transfers/{id}/chunks/{n}`: `ciphertext‖tag` | HTTPS | Yalnız şifreli bayt ve özet |
-| Veri: doğrudan (PLANLI) | Aynı şifreli parçalar | WebRTC DataChannel (DTLS/SCTP) | Hiçbir parça. Yalnız kira ve durum. |
+| Veri: doğrudan (P2P) | Aynı şifreli parçalar | WebRTC DataChannel (DTLS/SCTP) | Hiçbir parça. Yalnız kira ve durum. |
 
 **Teslim kuralı.** "Teslim edildi" (DELIVERED) yalnız alıcının imzaladığı `guide.receipt.v1` makbuzu edge tarafından doğrulandıktan sonra yazılır (`post_receipt`). Alıcı bu makbuzu dosyayı diske yazıp tüm özetleri doğruladıktan sonra üretir (`crates/guide-client/src/recv.rs`).
 
