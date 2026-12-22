@@ -3,7 +3,7 @@ name: android
 # Android uygulaması: Rust çekirdeği (NDK), Kotlin bağlayıcıları ve debug APK derlemesi.
 on:
   push:
-    branches: [main, inceleme]
+    branches: [main]
     paths: ["mobile/android/**", "crates/**", "xtask/**", "Cargo.*", ".github/workflows/android.yml"]
   pull_request:
     paths: ["mobile/android/**", "crates/**", "xtask/**", "Cargo.*", ".github/workflows/android.yml"]
