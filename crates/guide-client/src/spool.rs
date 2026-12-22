@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 
 use guide_contracts::{CHUNK_SIZE, Envelope, Header, MAX_FILE_BYTES, TAG_LEN, chunk_count, plain_chunk_len};
 use guide_crypto::{DeviceKeys, Sealer};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::error::{ClientError, Result};
 use crate::fsutil::{create_private, ensure_space, fsync_dir, private_dir, write_atomic};
@@ -33,17 +31,6 @@ pub fn check_source(path: &Path) -> Result<u64> {
 /// Total sealed bytes the spool will need.
 pub fn spool_bytes(size: u64) -> u64 {
     size + chunk_count(size) * TAG_LEN
-}
-
-/// Spool state saved next to the chunks (no file path, no plaintext metadata beyond the base name).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SpoolState {
-    pub transfer_id: Uuid,
-    pub file_name: String,
-    pub size_bytes: u64,
-    pub chunk_count: u64,
-    pub recipient_device_id: Uuid,
 }
 
 pub fn chunk_path(dir: &Path, n: u64) -> PathBuf {
@@ -76,8 +63,6 @@ pub fn seal_to_spool(
     if f.metadata()?.len() != size {
         return Err(ClientError::State("dosya hazırlık sırasında değişti".into()));
     }
-    let transfer_id = header.transfer_id;
-    let recipient = header.recipient_device_id;
     let mut sealer = Sealer::new(header, recipient_wrap_pub)?;
     let mut buf = vec![0u8; CHUNK_SIZE as usize];
     for i in 1..=n {
@@ -99,14 +84,6 @@ pub fn seal_to_spool(
     buf.iter_mut().for_each(|b| *b = 0);
     let env = sealer.finish(&safe, keys)?;
     write_atomic(&envelope_path(dir), &serde_json::to_vec(&env).expect("json"))?;
-    let st = SpoolState {
-        transfer_id,
-        file_name: safe,
-        size_bytes: size,
-        chunk_count: n,
-        recipient_device_id: recipient,
-    };
-    write_atomic(&dir.join("state.json"), &serde_json::to_vec(&st).expect("json"))?;
     fsync_dir(dir)?;
     Ok(env)
 }
@@ -114,12 +91,6 @@ pub fn seal_to_spool(
 pub fn read_envelope(dir: &Path) -> Result<Envelope> {
     let b = std::fs::read(envelope_path(dir))
         .map_err(|_| ClientError::State("yerel şifreli kopya eksik; yeni gönderim gerekli".into()))?;
-    serde_json::from_slice(&b).map_err(|e| ClientError::Decode(e.to_string()))
-}
-
-pub fn read_state(dir: &Path) -> Result<SpoolState> {
-    let b =
-        std::fs::read(dir.join("state.json")).map_err(|_| ClientError::State("yerel şifreli kopya eksik".into()))?;
     serde_json::from_slice(&b).map_err(|e| ClientError::Decode(e.to_string()))
 }
 

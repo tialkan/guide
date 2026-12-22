@@ -4,11 +4,12 @@
 //! Format: append-only JSONL at `<profile>/local.enc`, mode 0600. Each line is
 //! `base64url(nonce[12] || AES-256-GCM(key, nonce, JSON(record), aad="guide.local.v1"))`.
 //! The 32-byte key lives only in the OS-protected KeyStore (item `local-store-key`).
-//! One fsynced write per record; a torn last line (crash mid-write) is ignored on load.
+//! One fsynced write per batch; a torn last line (crash mid-write) is ignored on load and cut off
+//! before the next append.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -19,9 +20,19 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ClientError, Result};
+use crate::fsutil::parse_rfc3339;
 use crate::keystore::{ITEM_LOCAL_STORE, KeyStore};
 
 const AAD: &[u8] = b"guide.local.v1";
+
+/// Whether timestamp `a` is after `b`. The edge omits zero milliseconds, so the text order of
+/// `…05Z` and `…05.500Z` is wrong.
+pub(crate) fn later(a: &str, b: &str) -> bool {
+    match (parse_rfc3339(a), parse_rfc3339(b)) {
+        (Some(a), Some(b)) => a > b,
+        _ => a > b,
+    }
+}
 
 /// How the sender's signing key compared with the local trust store when the message was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +195,7 @@ impl LocalState {
             }
             LocalRecord::ReadReported { conversation_id, up_to } => {
                 let e = self.reported.entry(conversation_id).or_default();
-                if up_to > *e {
+                if later(&up_to, e) {
                     *e = up_to;
                 }
             }
@@ -193,7 +204,7 @@ impl LocalState {
             }
             LocalRecord::Read { conversation_id, up_to } => {
                 let e = self.read.entry(conversation_id).or_default();
-                if up_to > *e {
+                if later(&up_to, e) {
                     *e = up_to;
                 }
             }
@@ -209,7 +220,7 @@ impl LocalState {
     /// Messages of one conversation, oldest first (edge receive time, then id).
     pub fn conversation(&self, id: Uuid) -> Vec<&StoredMessage> {
         let mut v: Vec<_> = self.messages.values().filter(|m| m.conversation_id == id).collect();
-        v.sort_by(|a, b| a.received_at.cmp(&b.received_at).then(a.message_id.cmp(&b.message_id)));
+        v.sort_by_cached_key(|m| (parse_rfc3339(&m.received_at), m.message_id));
         v
     }
 
@@ -219,12 +230,8 @@ impl LocalState {
         let mark = self.read.get(&id).map(String::as_str).unwrap_or("");
         self.messages
             .values()
-            .filter(|m| m.conversation_id == id && !m.outgoing && m.received_at.as_str() > mark)
+            .filter(|m| m.conversation_id == id && !m.outgoing && later(&m.received_at, mark))
             .count() as u64
-    }
-
-    pub fn known_ids(&self) -> HashSet<Uuid> {
-        self.messages.keys().chain(self.failed.keys()).copied().collect()
     }
 }
 
@@ -244,6 +251,22 @@ impl std::fmt::Debug for LocalStore {
 
 fn b64(b: &[u8]) -> String {
     guide_crypto::b64(b)
+}
+
+/// Length up to and including the last newline: anything after it is a torn write.
+fn complete_len(f: &mut std::fs::File, len: u64) -> std::io::Result<u64> {
+    let mut end = len;
+    let mut buf = [0u8; 8192];
+    while end > 0 {
+        let n = end.min(buf.len() as u64) as usize;
+        f.seek(SeekFrom::Start(end - n as u64))?;
+        f.read_exact(&mut buf[..n])?;
+        if let Some(i) = buf[..n].iter().rposition(|b| *b == b'\n') {
+            return Ok(end - n as u64 + i as u64 + 1);
+        }
+        end -= n as u64;
+    }
+    Ok(0)
 }
 
 impl LocalStore {
@@ -331,15 +354,24 @@ impl LocalStore {
         }
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut o = OpenOptions::new();
-        o.append(true).create(true);
+        o.read(true).append(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             o.mode(0o600);
         }
         let mut f = o.open(&self.path)?;
-        f.write_all(buf.as_bytes())?;
-        f.sync_data()?;
+        // Another process (CLI next to `watch`) may append too; not supported on every platform.
+        let _ = f.lock();
+        let len = f.metadata()?.len();
+        let keep = complete_len(&mut f, len)?;
+        if keep < len {
+            f.set_len(keep)?;
+        }
+        if let Err(e) = f.write_all(buf.as_bytes()).and_then(|()| f.sync_data()) {
+            let _ = f.set_len(keep);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -433,6 +465,44 @@ mod tests {
         old.as_object_mut().unwrap().remove("recipientUsers");
         let back: StoredMessage = serde_json::from_value(old).unwrap();
         assert_eq!((back.read_users, back.recipient_users), (0, 0));
+    }
+
+    #[test]
+    fn append_after_a_torn_write_keeps_the_store_readable() {
+        let dir = std::env::temp_dir().join(format!("guide-torn-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("local.enc");
+        let s = LocalStore::open(path.clone(), &MemKeyStore::default()).unwrap();
+        let conv = Uuid::new_v4();
+        let m: Vec<_> = (0..3)
+            .map(|i| msg(conv, &format!("{i}"), &format!("2026-12-16T10:00:0{i}Z"), false))
+            .collect();
+        s.append(&[LocalRecord::Message(m[0].clone())]).unwrap();
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"yarim-kalan-satir").unwrap();
+        for m in &m[1..] {
+            s.append(&[LocalRecord::Message(m.clone())]).unwrap();
+        }
+        let st = s.load().unwrap();
+        let texts: Vec<_> = st.conversation(conv).iter().map(|m| m.text.clone()).collect();
+        assert_eq!(texts, ["0", "1", "2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn times_without_a_fraction_order_before_times_with_one() {
+        let conv = Uuid::new_v4();
+        let mut st = LocalState::default();
+        for (text, at) in [("b", "2026-12-16T10:00:05.500Z"), ("a", "2026-12-16T10:00:05Z")] {
+            st.apply(LocalRecord::Message(msg(conv, text, at, false)));
+        }
+        let texts: Vec<_> = st.conversation(conv).iter().map(|m| m.text.clone()).collect();
+        assert_eq!(texts, ["a", "b"]);
+        st.apply(LocalRecord::Read {
+            conversation_id: conv,
+            up_to: "2026-12-16T10:00:05Z".into(),
+        });
+        assert_eq!(st.unread(conv), 1);
     }
 
     #[test]

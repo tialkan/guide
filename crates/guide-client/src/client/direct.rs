@@ -25,7 +25,8 @@ struct Route {
 /// Routes `rtc.*` events between the single edge WebSocket and the active negotiations.
 #[derive(Default)]
 pub(crate) struct SignalHub {
-    out: StdMutex<Option<mpsc::UnboundedSender<EventEnvelope>>>,
+    /// Attached sockets (`watch`, or a send's own); the newest live one carries outbound events.
+    out: StdMutex<Vec<(Uuid, mpsc::UnboundedSender<EventEnvelope>)>>,
     routes: StdMutex<HashMap<Uuid, Route>>,
 }
 
@@ -49,20 +50,27 @@ fn from_device(ev: &EventEnvelope) -> Option<Uuid> {
 }
 
 impl SignalHub {
-    pub(crate) fn attach(&self, tx: mpsc::UnboundedSender<EventEnvelope>) {
-        *self.out.lock().unwrap() = Some(tx);
+    pub(crate) fn attach(&self, tx: mpsc::UnboundedSender<EventEnvelope>) -> Uuid {
+        let id = Uuid::new_v4();
+        self.out.lock().unwrap().push((id, tx));
+        id
     }
 
-    pub(crate) fn detach(&self) {
-        *self.out.lock().unwrap() = None;
+    /// Remove only the caller's own socket.
+    pub(crate) fn detach(&self, id: Uuid) {
+        self.out.lock().unwrap().retain(|(i, _)| *i != id);
     }
 
     fn attached(&self) -> bool {
-        self.out.lock().unwrap().as_ref().is_some_and(|t| !t.is_closed())
+        self.out.lock().unwrap().iter().any(|(_, t)| !t.is_closed())
     }
 
     fn send(&self, ev: EventEnvelope) -> bool {
-        self.out.lock().unwrap().as_ref().is_some_and(|t| t.send(ev).is_ok())
+        let out = self.out.lock().unwrap();
+        out.iter()
+            .rev()
+            .find(|(_, t)| !t.is_closed())
+            .is_some_and(|(_, t)| t.send(ev).is_ok())
     }
 
     /// Register a negotiation; returns its port. Outbound messages are forwarded to the WS.
@@ -122,22 +130,27 @@ impl SignalHub {
 /// Pump a WebSocket for the hub only (sender without a running `watch`).
 async fn pump(conn: ws::WsStream, hub: &SignalHub, mut out_rx: mpsc::UnboundedReceiver<EventEnvelope>) {
     let (mut sink, mut stream) = conn.split();
+    let mut alive = ws::Liveness::new();
     loop {
         tokio::select! {
             o = out_rx.recv() => match o {
                 Some(ev) => if sink.send(Message::Text(serde_json::to_string(&ev).expect("json").into())).await.is_err() { return },
                 None => return,
             },
-            m = stream.next() => match m {
-                Some(Ok(Message::Text(t))) => {
-                    if let Ok(ev) = serde_json::from_str::<EventEnvelope>(&t) {
-                        hub.deliver(&ev);
+            ok = alive.tick() => if !ok || sink.send(Message::Ping(Default::default())).await.is_err() { return },
+            m = stream.next() => {
+                alive.seen();
+                match m {
+                    Some(Ok(Message::Text(t))) => {
+                        if let Ok(ev) = serde_json::from_str::<EventEnvelope>(&t) {
+                            hub.deliver(&ev);
+                        }
                     }
+                    Some(Ok(Message::Ping(p))) => { let _ = sink.send(Message::Pong(p)).await; }
+                    Some(Ok(_)) => {}
+                    _ => return,
                 }
-                Some(Ok(Message::Ping(p))) => { let _ = sink.send(Message::Pong(p)).await; }
-                Some(Ok(_)) => {}
-                _ => return,
-            },
+            }
         }
     }
 }
@@ -182,18 +195,17 @@ impl Guide {
             let token = self.api.access_token().await?;
             let conn = ws::connect(&self.config.edge_url, self.tls.clone(), &token).await?;
             let (tx, rx) = mpsc::unbounded_channel();
-            self.hub.attach(tx);
-            temp = Some((conn, rx));
+            temp = Some((conn, rx, self.hub.attach(tx)));
         }
         let mut port = self.hub.open(id, negotiation, v.recipient_device_id);
         let session = self.direct_send(v, env, dir, negotiation, &mut port);
         let out = match temp {
-            Some((conn, rx)) => {
+            Some((conn, rx, port)) => {
                 let r = tokio::select! {
                     r = session => r,
                     _ = pump(conn, &self.hub, rx) => DirectOutcome::Fallback(RouteReason::ConnectFailed),
                 };
-                self.hub.detach();
+                self.hub.detach(port);
                 r
             }
             None => session.await,
@@ -281,7 +293,7 @@ impl Guide {
                 },
             )
             .await;
-            renew.abort();
+            drop(renew);
             res
         }
         .await;
@@ -363,5 +375,24 @@ fn r_code(r: RouteReason) -> &'static str {
         RouteReason::ProgressTimeout => "PROGRESS_TIMEOUT",
         RouteReason::DirectReady => "DIRECT_READY",
         RouteReason::RecipientOffline => "RECIPIENT_OFFLINE",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detaching_one_socket_keeps_the_other() {
+        let hub = SignalHub::default();
+        let (watch, mut from_watch) = mpsc::unbounded_channel();
+        let (send, from_send) = mpsc::unbounded_channel();
+        let own = hub.attach(send);
+        hub.attach(watch);
+        drop(from_send);
+        hub.detach(own);
+        assert!(hub.attached());
+        assert!(hub.send(rtc_event(events::RTC_ICE, Uuid::new_v4(), Uuid::new_v4(), json!({}))));
+        assert!(from_watch.try_recv().is_ok());
     }
 }

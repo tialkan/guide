@@ -1,5 +1,5 @@
-//! Abstract direct (P2P) transport. The WebRTC engine is a later phase; until then
-//! no implementation exists and the sender reports `CONNECT_FAILED` and uses TCP.
+//! Hook for a custom direct (P2P) transport on the sending side (`Guide::with_direct_transport`).
+//! The built-in WebRTC engine lives in `p2p.rs` and does not go through this trait.
 
 use std::future::Future;
 use std::path::Path;

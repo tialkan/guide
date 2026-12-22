@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use guide_contracts::*;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -89,7 +90,7 @@ pub enum Direction {
 enum Body {
     None,
     Json(Vec<u8>),
-    Raw(Arc<Vec<u8>>),
+    Raw(Bytes),
 }
 
 /// Called with the rotated refresh token so the caller can persist it in the KeyStore.
@@ -162,10 +163,6 @@ impl ApiClient {
             access_expires_at: String::new(),
             refresh_expires_at: String::new(),
         });
-    }
-
-    pub async fn has_session(&self) -> bool {
-        self.tokens.lock().await.is_some()
     }
 
     /// Current access token, refreshed when missing or within 30 s of expiry.
@@ -246,7 +243,7 @@ impl ApiClient {
         bearer: Option<&str>,
         idem: Option<&str>,
         extra: Option<(&str, String)>,
-    ) -> Result<(u16, Vec<u8>)> {
+    ) -> Result<(u16, Bytes)> {
         let mut rb = self
             .http
             .request(method, format!("{}{}", self.base, path))
@@ -263,13 +260,11 @@ impl ApiClient {
         rb = match body {
             Body::None => rb,
             Body::Json(b) => rb.header("content-type", "application/json").body(b.clone()),
-            Body::Raw(b) => rb
-                .header("content-type", "application/octet-stream")
-                .body(b.as_ref().clone()),
+            Body::Raw(b) => rb.header("content-type", "application/octet-stream").body(b.clone()),
         };
         let resp = rb.send().await?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await?.to_vec();
+        let bytes = resp.bytes().await?;
         if (200..300).contains(&status) {
             Ok((status, bytes))
         } else {
@@ -286,7 +281,7 @@ impl ApiClient {
         auth: bool,
         idem: Option<String>,
         extra: Option<(&str, String)>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let mut attempt = 0u32;
         let mut refreshed = false;
         loop {
@@ -424,12 +419,8 @@ impl ApiClient {
     pub async fn me(&self) -> Result<MeView> {
         self.get(paths::ME).await
     }
-    pub async fn directory(&self, query: Option<&str>) -> Result<Vec<DirectoryEntry>> {
-        let mut p = paths::DIRECTORY.to_string();
-        if let Some(q) = query {
-            p = format!("{p}?q={}", urlencode(q));
-        }
-        Ok(self.get::<ListOf<DirectoryEntry>>(&p).await?.into_vec())
+    pub async fn directory(&self) -> Result<Vec<DirectoryEntry>> {
+        Ok(self.get::<ListOf<DirectoryEntry>>(paths::DIRECTORY).await?.into_vec())
     }
     pub async fn device_keys(&self, device: Uuid, version: u32) -> Result<DeviceKeysView> {
         self.get(&paths::device_keys(device, version)).await
@@ -461,6 +452,7 @@ impl ApiClient {
     pub async fn list_transfers_page(
         &self,
         dir: Option<Direction>,
+        state: Option<TransferState>,
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<guide_contracts::Page<TransferView>> {
@@ -469,6 +461,10 @@ impl ApiClient {
             Some(Direction::Incoming) => p.push_str("&direction=incoming"),
             Some(Direction::Outgoing) => p.push_str("&direction=outgoing"),
             None => {}
+        }
+        if let Some(st) = state {
+            p.push_str("&state=");
+            p.push_str(st.as_str());
         }
         if let Some(c) = cursor {
             p.push_str("&cursor=");
@@ -506,10 +502,17 @@ impl ApiClient {
     pub async fn lease(&self, id: Uuid, req: &LeaseRequest) -> Result<LeaseView> {
         self.post(&paths::transfer_sub(id, "lease"), req, true).await
     }
-    pub async fn put_chunk(&self, id: Uuid, n: u64, sealed: Arc<Vec<u8>>) -> Result<()> {
-        self.call(Method::PUT, &paths::chunk(id, n), Body::Raw(sealed), true, None, None)
-            .await
-            .map(|_| ())
+    pub async fn put_chunk(&self, id: Uuid, n: u64, sealed: Vec<u8>) -> Result<()> {
+        self.call(
+            Method::PUT,
+            &paths::chunk(id, n),
+            Body::Raw(sealed.into()),
+            true,
+            None,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
     pub async fn get_chunk(&self, id: Uuid, n: u64, lease_id: Uuid) -> Result<Vec<u8>> {
         self.call(
@@ -521,6 +524,7 @@ impl ApiClient {
             Some((H_LEASE_ID, lease_id.to_string())),
         )
         .await
+        .map(Vec::from)
     }
     pub async fn commit(&self, id: Uuid, expected_version: u64) -> Result<serde_json::Value> {
         self.post(

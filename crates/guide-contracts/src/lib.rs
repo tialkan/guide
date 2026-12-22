@@ -17,7 +17,6 @@ pub const TAG_LEN: u64 = 16;
 pub const MAX_ENVELOPE_BYTES: usize = 262_144;
 /// Data-channel message upper bound including header: 16 KiB.
 pub const MAX_FRAME_BYTES: usize = 16_384;
-pub const DEFAULT_TTL_SECS: u64 = 24 * 3600;
 pub const MIN_TTL_SECS: u64 = 5 * 60;
 pub const MAX_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const DIRECT_SETUP_SECS: u64 = 10;
@@ -954,12 +953,6 @@ pub struct CreatedServiceKey {
     pub expires_at: String,
 }
 
-/// Device key API additions (base `/api/v1`).
-pub mod device_api {
-    /// POST RotateKeyRequest → 201 KeyRotationView (USER session on an approved device).
-    pub const ROTATE_KEY: &str = "/devices/me/keys";
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,10 +987,10 @@ mod tests {
 
 // ---------------------------------------------------------------- ADR 0005: issuing CA and LDAP
 
-/// Header carrying the one-time poll secret for `GET /devices/enrollment/{enrollmentId}`.
 /// Lease id on chunk upload/download (ADR 0004, F-24): the lease from `POST /transfers/{id}/lease`.
 pub const LEASE_ID_HEADER: &str = "guide-lease-id";
 
+/// Header carrying the one-time poll secret for `GET /devices/enrollment/{enrollmentId}`.
 pub const POLL_SECRET_HEADER: &str = "x-guide-poll-secret";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

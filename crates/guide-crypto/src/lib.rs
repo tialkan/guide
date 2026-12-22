@@ -14,8 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use guide_contracts::{
-    CHUNK_SIZE, ENVELOPE_KIND, Envelope, EnvelopeBody, Header, MAX_ENVELOPE_BYTES, MAX_FILE_BYTES, Manifest,
-    PROTOCOL_VERSION, RECEIPT_KIND, Receipt, ReceiptBody, TAG_LEN, chunk_count, plain_chunk_len,
+    ENVELOPE_KIND, Envelope, EnvelopeBody, Header, MAX_ENVELOPE_BYTES, MAX_FILE_BYTES, Manifest, PROTOCOL_VERSION,
+    RECEIPT_KIND, Receipt, ReceiptBody, TAG_LEN, chunk_count, plain_chunk_len,
 };
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use rsa::traits::PublicKeyParts as _;
@@ -750,8 +750,6 @@ pub mod testing {
     pub fn seal_record(dek: &[u8; DEK_LEN], header: &Header, index: u64, plain: &[u8]) -> Result<Vec<u8>> {
         RecordKey::new(dek, header)?.seal(header, index, plain)
     }
-
-    pub const CHUNK: u64 = CHUNK_SIZE;
 }
 
 #[cfg(test)]

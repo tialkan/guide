@@ -35,8 +35,6 @@ pub struct P2pConfig {
     pub setup: Duration,
     /// No acknowledged chunk (or frame, on the recipient) for this long → PROGRESS_TIMEOUT.
     pub stall: Duration,
-    /// Direct permit renewal period (permit lifetime is 15 s on the edge).
-    pub lease_renew: Duration,
     /// Organisation policy: accept/resolve mDNS (`.local`) candidates. Default off.
     pub allow_mdns: bool,
     /// Gather loopback candidates (same-host tests only). Default off.
@@ -60,7 +58,6 @@ impl Default for P2pConfig {
         Self {
             setup: Duration::from_secs(guide_contracts::DIRECT_SETUP_SECS),
             stall: Duration::from_secs(guide_contracts::DIRECT_STALL_SECS),
-            lease_renew: Duration::from_secs(guide_contracts::LEASE_RENEW_SECS),
             allow_mdns: false,
             allow_loopback: false,
             high_water: 1024 * 1024,
@@ -73,16 +70,12 @@ impl Default for P2pConfig {
 }
 
 impl P2pConfig {
-    /// `None` when `GUIDE_P2P=off`. `GUIDE_P2P_MDNS=1` enables the mDNS policy (organisation
-    /// setting until the edge policy carries it).
+    /// `None` when `GUIDE_P2P=off`. Networks and mDNS come from the edge policy (`apply_policy`).
     pub fn from_env() -> Option<Self> {
         if std::env::var("GUIDE_P2P").is_ok_and(|v| v == "off" || v == "0") {
             return None;
         }
-        Some(Self {
-            allow_mdns: std::env::var("GUIDE_P2P_MDNS").is_ok_and(|v| v == "1"),
-            ..Default::default()
-        })
+        Some(Self::default())
     }
 }
 
@@ -114,15 +107,13 @@ pub fn in_policy(ip: IpAddr, nets: &[ipnet::IpNet]) -> bool {
     nets.iter().any(|net| net.contains(&ip))
 }
 
-/// Local / private address (RFC1918, ULA fc00::/7, link-local, loopback if allowed).
-/// IPv4-mapped IPv6 is judged by its IPv4 form.
-/// Interface names of tunnels and overlays (VPN, WireGuard, Tailscale, ZeroTier, PPP, IPsec).
 /// Teardown and bookkeeping calls into webrtc must not hang the sender once the peer is gone.
 #[cfg(feature = "p2p")]
 async fn bounded<T>(f: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(Duration::from_secs(5), f).await.ok()
 }
 
+/// Interface names of tunnels and overlays (VPN, WireGuard, Tailscale, ZeroTier, PPP, IPsec).
 pub fn is_tunnel_interface(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "utun",
@@ -148,6 +139,8 @@ pub fn is_tunnel_interface(name: &str) -> bool {
     PREFIXES.iter().any(|p| n.starts_with(p))
 }
 
+/// Local / private address (RFC1918, ULA fc00::/7, link-local, loopback if allowed).
+/// IPv4-mapped IPv6 is judged by its IPv4 form.
 pub fn is_local_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || (allow_loopback && v4.is_loopback()),

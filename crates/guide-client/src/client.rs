@@ -19,7 +19,7 @@ use crate::keystore::{
     ITEM_TLS_KEY, ITEM_TLS_KEY_NEXT, KeyStore,
 };
 use crate::localstore::{
-    LocalDirection, LocalRecord, LocalState, LocalStore, SenderTrust, StoredMessage, TransferMeta,
+    LocalDirection, LocalRecord, LocalState, LocalStore, SenderTrust, StoredMessage, TransferMeta, later,
 };
 use crate::messaging::{self, Approvals, Me, SyncReport};
 use crate::profile::{Config, Profile, TrustDecision, TrustStore};
@@ -30,6 +30,11 @@ use crate::transport::{DirectOutcome, DirectTransport};
 use crate::{backoff, tls, ws};
 
 mod direct;
+
+/// Rows in an unpaged `GET /transfers` reply.
+const LIST_CAP: usize = 200;
+/// Messages in one `pending` reply.
+const PENDING_CAP: usize = 500;
 
 /// Progress/lifecycle events for UIs.
 // `DirectPath` carries the evidence by value: boxing it would change the public enum that
@@ -153,6 +158,46 @@ pub struct SendHandle {
     pub file_name: String,
     path: PathBuf,
     to: DirectoryEntry,
+}
+
+/// Aborts the renewal when dropped: an early return or a cancelled receive must not keep the lease.
+struct LeaseRenewal(tokio::task::JoinHandle<()>);
+
+impl Drop for LeaseRenewal {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Receive work that `watch` runs next to its event pump, one at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    /// Finish a journaled receive.
+    Resume(Uuid),
+    /// Auto-accept a queued transfer.
+    Receive(Uuid),
+}
+
+struct Job<'a> {
+    /// Needs the event pump for signaling, so it ends with the connection.
+    direct: bool,
+    run: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+}
+
+/// Await `f` while the running job keeps making progress: the job may hold a lock `f` needs.
+async fn alongside<T>(job: &mut Option<Job<'_>>, f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    loop {
+        tokio::select! {
+            r = &mut f => return r,
+            _ = async { job.as_mut().expect("guarded").run.as_mut().await }, if job.is_some() => *job = None,
+        }
+    }
+}
+
+/// The edge will never accept this receipt: the transfer is closed or already has another one.
+fn receipt_is_final(e: &ClientError) -> bool {
+    e.is_permanent_transfer_error() || e.is_api_code("terminal") || e.is_api_code("receipt_exists")
 }
 
 /// A conversation with its locally tracked unread count.
@@ -689,12 +734,16 @@ impl Guide {
     }
 
     pub async fn directory(&self, q: Option<&str>) -> Result<Vec<DirectoryEntry>> {
-        self.api.directory(q).await
+        let mut all = self.api.directory().await?;
+        if let Some(q) = q.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty()) {
+            all.retain(|e| e.display_name.to_lowercase().contains(&q) || e.device_name.to_lowercase().contains(&q));
+        }
+        Ok(all)
     }
 
     /// Resolve `--to`: device id, or a unique display/device name match.
     pub async fn resolve_recipient(&self, to: &str) -> Result<DirectoryEntry> {
-        let all = self.api.directory(None).await?;
+        let all = self.api.directory().await?;
         if let Ok(id) = to.parse::<Uuid>() {
             return all
                 .into_iter()
@@ -942,7 +991,7 @@ impl Guide {
                     let base = have.len() as u64;
                     for (k, i) in (1..=n).filter(|i| !have.contains(i)).enumerate() {
                         let b = spool::read_chunk(&dir, &env, i)?;
-                        self.api.put_chunk(id, i, Arc::new(b)).await?;
+                        self.api.put_chunk(id, i, b).await?;
                         let done = base + k as u64 + 1;
                         self.emit(Progress::Uploading {
                             transfer_id: id,
@@ -987,10 +1036,32 @@ impl Guide {
 
     pub async fn inbox(&self) -> Result<Vec<TransferView>> {
         let me = self.config.device_id;
-        Ok(self
-            .api
-            .list_transfers(Some(Direction::Incoming))
-            .await?
+        let mut all = self.api.list_transfers(Some(Direction::Incoming)).await?;
+        if all.len() >= LIST_CAP {
+            // The unpaged list is capped; older transfers still waiting for this device follow.
+            let mut cursor = None;
+            loop {
+                let page = self
+                    .api
+                    .list_transfers_page(
+                        Some(Direction::Incoming),
+                        Some(TransferState::Queued),
+                        cursor.as_deref(),
+                        200,
+                    )
+                    .await?;
+                for t in page.items {
+                    if !all.iter().any(|a| a.transfer_id == t.transfer_id) {
+                        all.push(t);
+                    }
+                }
+                match page.next_cursor {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+        }
+        Ok(all
             .into_iter()
             .filter(|t| me.is_none_or(|d| t.recipient_device_id == d))
             .collect())
@@ -1043,19 +1114,57 @@ impl Guide {
         link: Option<&mut crate::p2p::Link>,
     ) -> Result<ReceiveOutcome> {
         let _g = self.journal_lock.lock().await;
+        let mut journal = self.journal()?;
+        if let Some(e) = journal.get(id).filter(|e| e.stage != Stage::Downloading).cloned()
+            && let Some(done) = self.resume_saved(&mut journal, e).await?
+        {
+            return Ok(done);
+        }
+        self.download(&mut journal, id, dest_dir, link).await
+    }
+
+    /// Forget a receive that can no longer complete: entry, unpublished plaintext, sealed prefix.
+    /// A published file is never touched.
+    fn forget_receive(&self, journal: &mut Journal, id: Uuid) -> Result<()> {
+        if let Some(e) = journal.entries.remove(&id) {
+            if let Some(tmp) = &e.temp_path {
+                let _ = std::fs::remove_file(tmp);
+            }
+            let _ = std::fs::remove_file(e.dest_dir.join(format!(".guide-{id}.part")));
+            journal.save()?;
+        }
+        let _ = std::fs::remove_dir_all(self.recv_sidecar(id));
+        Ok(())
+    }
+
+    fn recv_sidecar(&self, id: Uuid) -> PathBuf {
+        self.profile.tmp_dir().join(format!("recv-{id}"))
+    }
+
+    /// Download, verify and publish. The caller holds `journal_lock`.
+    async fn download(
+        &self,
+        journal: &mut Journal,
+        id: Uuid,
+        dest_dir: &Path,
+        link: Option<&mut crate::p2p::Link>,
+    ) -> Result<ReceiveOutcome> {
         let dest = publish::check_dest_dir(dest_dir)?;
         let me = self.my_device()?;
         let keys = self.keys()?;
-        let mut journal = self.journal()?;
-        if let Some(e) = journal.get(id).cloned()
-            && matches!(e.stage, Stage::Published | Stage::ReceiptSent | Stage::Verified)
-        {
-            drop(_g);
-            return self.resume_entry(e).await;
+        let found: Result<(Envelope, TransferView)> = async {
+            let v = self.api.get_transfer(id).await?;
+            Self::check_open(&v, me)?;
+            Ok((self.api.get_envelope(id).await?, v))
         }
-        let v = self.api.get_transfer(id).await?;
-        Self::check_open(&v, me)?;
-        let env = self.api.get_envelope(id).await?;
+        .await;
+        let (env, v) = match found {
+            Err(e) if e.is_permanent_transfer_error() || matches!(e, ClientError::State(_)) => {
+                self.forget_receive(journal, id)?;
+                return Err(e);
+            }
+            r => r?,
+        };
         let h = &env.body.header;
         if h.transfer_id != id
             || h.size_bytes != v.size_bytes
@@ -1070,7 +1179,7 @@ impl Guide {
             return Err(e);
         }
         crate::fsutil::ensure_space(&dest, v.size_bytes)?;
-        let sidecar = self.profile.tmp_dir().join(format!("recv-{id}"));
+        let sidecar = self.recv_sidecar(id);
         let have = std::fs::metadata(sidecar.join(recv::SIDECAR_SEALED))
             .map(|m| m.len())
             .unwrap_or(0);
@@ -1180,7 +1289,7 @@ impl Guide {
         let (tmp, manifest) = match opened {
             Ok(o) => (o.temp, o.manifest),
             Err(e) => {
-                renew.abort();
+                drop(renew);
                 if matches!(e, ClientError::Crypto(_)) {
                     // Edge-supplied data failed verification: forget progress, tell the edge.
                     journal.entries.remove(&id);
@@ -1189,9 +1298,7 @@ impl Guide {
                 } else if e.is_permanent_transfer_error() {
                     // Edge closed the transfer for good (e.g. 422 stored_chunk_corrupt): drop the
                     // journal entry and the sealed prefix; the `.part` is already removed. No receipt.
-                    journal.entries.remove(&id);
-                    journal.save()?;
-                    let _ = std::fs::remove_dir_all(&sidecar);
+                    self.forget_receive(journal, id)?;
                 }
                 // Otherwise (network, lease): keep the journal entry and the verified
                 // sealed prefix so `resume` continues without re-downloading it.
@@ -1214,8 +1321,8 @@ impl Guide {
         journal.put(entry.clone())?;
         let _ = std::fs::remove_dir_all(&sidecar);
 
-        let out = self.publish_and_receipt(&mut journal, entry, &keys, &env).await;
-        renew.abort();
+        let out = self.publish_and_receipt(journal, entry, &keys, &env).await;
+        drop(renew);
         out
     }
 
@@ -1248,9 +1355,7 @@ impl Guide {
                 // Re-check authorization/TTL right before publishing.
                 let v = self.api.get_transfer(id).await?;
                 if let Err(e) = Self::check_open(&v, me) {
-                    let _ = std::fs::remove_file(&tmp);
-                    journal.entries.remove(&id);
-                    journal.save()?;
+                    self.forget_receive(journal, id)?;
                     return Err(e);
                 }
                 if entry.temp_identity.is_none() {
@@ -1292,6 +1397,11 @@ impl Guide {
                 })
             }
             Err(e) => {
+                if receipt_is_final(&e) {
+                    // The file is saved, but retrying the receipt on every reconnect is pointless.
+                    journal.entries.remove(&id);
+                    journal.save()?;
+                }
                 self.emit(Progress::ReceiptPending {
                     transfer_id: id,
                     error: e.to_string(),
@@ -1306,49 +1416,92 @@ impl Guide {
         }
     }
 
-    /// Continue one journal entry after restart: verify the existing file and resend the
-    /// stored receipt; never create a second copy.
-    pub async fn resume_entry(&self, entry: JournalEntry) -> Result<ReceiveOutcome> {
-        let _g = self.journal_lock.try_lock();
-        let mut journal = self.journal()?;
+    /// Continue an entry whose file was already verified: check the existing file and resend the
+    /// stored receipt; never create a second copy. `None`: no verified copy is left (the entry is
+    /// dropped) and the file has to be downloaded again. The caller holds `journal_lock`.
+    async fn resume_saved(&self, journal: &mut Journal, entry: JournalEntry) -> Result<Option<ReceiveOutcome>> {
+        let id = entry.transfer_id;
+        let hash = entry.file_hash.clone().unwrap_or_default();
         match entry.stage {
+            Stage::Downloading => Ok(None),
             Stage::ReceiptSent | Stage::Published => {
                 let p = entry
                     .final_path
                     .clone()
                     .ok_or_else(|| ClientError::State("yayın yolu yok".into()))?;
-                recv::verify_file(&p, entry.size_bytes, entry.file_hash.as_deref().unwrap_or(""))?;
+                if let Err(e) = recv::verify_file(&p, entry.size_bytes, &hash) {
+                    // Moved or edited by the user. Nothing is left to confirm once the edge closed it.
+                    let closed = match self.api.get_transfer(id).await {
+                        Ok(v) => v.state.is_terminal(),
+                        Err(e) => e.is_permanent_transfer_error(),
+                    };
+                    if entry.stage == Stage::Published && closed {
+                        journal.entries.remove(&id);
+                        journal.save()?;
+                    }
+                    return Err(e);
+                }
                 if entry.stage == Stage::ReceiptSent {
-                    return Ok(ReceiveOutcome {
-                        transfer_id: entry.transfer_id,
+                    return Ok(Some(ReceiveOutcome {
+                        transfer_id: id,
                         path: p,
                         receipt_sent: true,
                         status: entry.status_text(),
-                    });
+                    }));
                 }
-                self.send_receipt(&mut journal, entry).await
+                self.send_receipt(journal, entry).await.map(Some)
             }
             Stage::Verified => {
-                let tmp = entry
-                    .temp_path
-                    .clone()
-                    .ok_or_else(|| ClientError::State("geçici dosya yok".into()))?;
-                recv::verify_file(&tmp, entry.size_bytes, entry.file_hash.as_deref().unwrap_or(""))?;
-                let env = self.api.get_envelope(entry.transfer_id).await?;
+                let tmp = entry.temp_path.clone().unwrap_or_default();
+                // Where publishing renames (Android) the temp file may already be the final one.
+                let copy = if tmp.exists() {
+                    Some(tmp)
+                } else {
+                    entry.file_name.as_deref().and_then(|name| {
+                        publish::find_published(
+                            &tmp,
+                            entry.temp_identity,
+                            Some(entry.size_bytes),
+                            &entry.dest_dir,
+                            name,
+                        )
+                    })
+                };
+                if !copy.is_some_and(|p| recv::verify_file(&p, entry.size_bytes, &hash).is_ok()) {
+                    self.forget_receive(journal, id)?;
+                    return Ok(None);
+                }
+                let env = match self.api.get_envelope(id).await {
+                    Err(e) if e.is_permanent_transfer_error() => {
+                        self.forget_receive(journal, id)?;
+                        return Err(e);
+                    }
+                    r => r?,
+                };
                 if env.envelope_hash != entry.envelope_hash {
                     return Err(ClientError::Crypto(guide_crypto::CryptoError::EnvelopeHash));
                 }
                 let keys = self.keys()?;
-                self.publish_and_receipt(&mut journal, entry, &keys, &env).await
-            }
-            Stage::Downloading => {
-                // The plaintext `.part` is rebuilt from the verified sealed sidecar.
-                let (id, dir) = (entry.transfer_id, entry.dest_dir.clone());
-                let _ = std::fs::remove_file(dir.join(format!(".guide-{id}.part")));
-                drop(_g);
-                Box::pin(self.receive(id, &dir)).await
+                self.publish_and_receipt(journal, entry, &keys, &env).await.map(Some)
             }
         }
+    }
+
+    /// Finish one journaled receive. The entry is read under the lock: `None` when a concurrent
+    /// receive has finished or closed it in the meantime.
+    async fn resume_receive(&self, id: Uuid) -> Option<Result<ReceiveOutcome>> {
+        let _g = self.journal_lock.lock().await;
+        let mut journal = match self.journal() {
+            Ok(j) => j,
+            Err(e) => return Some(Err(e)),
+        };
+        let entry = journal.get(id).filter(|e| e.stage != Stage::ReceiptSent).cloned()?;
+        let dir = entry.dest_dir.clone();
+        Some(match self.resume_saved(&mut journal, entry).await {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) => self.download(&mut journal, id, &dir, None).await,
+            Err(e) => Err(e),
+        })
     }
 
     /// Resume all unfinished receive journal entries and sender spools.
@@ -1357,12 +1510,9 @@ impl Guide {
         if let Ok(j) = self.journal() {
             for e in j.pending() {
                 let id = e.transfer_id;
-                out.push((
-                    id,
-                    self.resume_entry(e)
-                        .await
-                        .map(|o| format!("{} — {}", o.status, o.path.display())),
-                ));
+                if let Some(r) = self.resume_receive(id).await {
+                    out.push((id, r.map(|o| format!("{}: {}", o.status, o.path.display()))));
+                }
             }
         }
         if let Ok(rd) = std::fs::read_dir(self.profile.tmp_dir()) {
@@ -1402,9 +1552,9 @@ impl Guide {
         kind: LeaseKind,
         lease: Arc<Mutex<LeaseView>>,
         lost: Arc<AtomicBool>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> LeaseRenewal {
         let api = self.api.clone();
-        tokio::spawn(async move {
+        LeaseRenewal(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(LEASE_RENEW_SECS)).await;
                 let cur = lease.lock().await.clone();
@@ -1421,7 +1571,7 @@ impl Guide {
                     }
                 }
             }
-        })
+        }))
     }
 
     // ------------------------------------------------------------ realtime
@@ -1443,23 +1593,39 @@ impl Guide {
                 ws::send_event(&mut conn, &ws::presence_ready()).await?;
                 attempt = 0;
                 let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<EventEnvelope>();
-                self.hub.attach(out_tx);
+                let port = self.hub.attach(out_tx);
                 // Events may have been missed: reconcile from the API first.
-                self.reconcile(auto_accept).await;
+                let mut queue = self.backlog(auto_accept).await;
                 let (mut sink, mut stream) = futures_util::StreamExt::split(conn);
-                // At most one direct receive runs next to the event pump (it needs the pump for signaling).
-                let mut job: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>> = None;
+                let mut alive = ws::Liveness::new();
+                // At most one receive runs next to the event pump: a direct one needs the pump for
+                // signaling, and a long download must not hold up messages.
+                let mut job: Option<Job<'_>> = None;
                 let r: Result<()> = loop {
                     use futures_util::{SinkExt, StreamExt};
                     use tokio_tungstenite::tungstenite::Message;
+                    if job.is_none()
+                        && let Some(w) = queue.pop_front()
+                    {
+                        job = Some(Job {
+                            direct: false,
+                            run: Box::pin(self.run_work(w, auto_accept)),
+                        });
+                    }
                     tokio::select! {
                         Some(o) = out_rx.recv() => {
                             if let Err(e) = sink.send(Message::Text(serde_json::to_string(&o).expect("json").into())).await {
                                 break Err(ClientError::Network(e.to_string()));
                             }
                         }
-                        _ = async { job.as_mut().expect("guarded").await }, if job.is_some() => { job = None; }
+                        _ = async { job.as_mut().expect("guarded").run.as_mut().await }, if job.is_some() => job = None,
+                        ok = alive.tick() => {
+                            if !ok || sink.send(Message::Ping(Default::default())).await.is_err() {
+                                break Err(ClientError::Network("edge bağlantısı yanıt vermiyor".into()));
+                            }
+                        }
                         m = stream.next() => {
+                            alive.seen();
                             let ev = match m {
                                 None | Some(Ok(Message::Close(_))) => break Ok(()),
                                 Some(Err(e)) => break Err(ClientError::Network(e.to_string())),
@@ -1473,19 +1639,32 @@ impl Guide {
                             if ev.kind.starts_with("rtc.") {
                                 if !self.hub.deliver(&ev) && ev.kind == events::RTC_OFFER {
                                     match (auto_accept, job.is_none(), self.p2p.is_some()) {
-                                        (Some(dir), true, true) => job = Some(Box::pin(self.direct_receive(ev, dir))),
+                                        (Some(dir), true, true) => {
+                                            job = Some(Job { direct: true, run: Box::pin(self.direct_receive(ev, dir)) });
+                                        }
                                         _ => self.hub.refuse(&ev),
                                     }
                                 }
                                 continue;
                             }
-                            if let Err(e) = self.handle_event(ev, auto_accept).await {
-                                break Err(e);
+                            let next = alongside(&mut job, self.handle_event(ev, auto_accept.is_some())).await;
+                            // Nothing was read meanwhile; that is not the peer's silence.
+                            alive.seen();
+                            match next {
+                                Ok(Some(id)) if !queue.contains(&Work::Receive(id)) => queue.push_back(Work::Receive(id)),
+                                Ok(_) => {}
+                                Err(e) => break Err(e),
                             }
                         }
                     }
                 };
-                self.hub.detach();
+                self.hub.detach(port);
+                // A download over the edge does not need the socket: finish it before reconnecting.
+                if !matches!(r, Err(ClientError::NotLoggedIn))
+                    && let Some(j) = job.take().filter(|j| !j.direct)
+                {
+                    j.run.await;
+                }
                 r
             }
             .await;
@@ -1503,7 +1682,8 @@ impl Guide {
         }
     }
 
-    async fn handle_event(&self, ev: EventEnvelope, auto_accept: Option<&Path>) -> Result<()> {
+    /// React to one event. Returns a transfer waiting for this device when `auto` is set.
+    async fn handle_event(&self, ev: EventEnvelope, auto: bool) -> Result<Option<Uuid>> {
         self.emit(Progress::Event {
             kind: ev.kind.clone(),
             transfer_id: ev.transfer_id,
@@ -1547,36 +1727,57 @@ impl Guide {
                         state: v.state,
                         route: v.route,
                     });
-                    if let Some(dir) = auto_accept
-                        && self.config.device_id == Some(v.recipient_device_id)
-                        && v.state == TransferState::Queued
+                    if auto && self.config.device_id == Some(v.recipient_device_id) && v.state == TransferState::Queued
                     {
-                        self.auto_receive(id, dir).await;
+                        return Ok(Some(id));
                     }
                 }
             }
             _ => {}
         }
 
-        Ok(())
+        Ok(None)
     }
 
-    /// Reconcile after (re)connect: finish journaled receives, then pick up queued items.
+    /// After (re)connect: pull messages, then list journaled receives to finish and queued items.
     /// Sender spools are left to the explicit `resume` command.
-    async fn reconcile(&self, auto_accept: Option<&Path>) {
+    async fn backlog(&self, auto_accept: Option<&Path>) -> std::collections::VecDeque<Work> {
         let _ = self.sync_messages().await;
-        if let Ok(j) = self.journal() {
-            for e in j.pending() {
-                let id = e.transfer_id;
-                if let Err(err) = self.resume_entry(e).await {
-                    self.report_failure(id, &err);
+        let mut work: std::collections::VecDeque<Work> = self
+            .journal()
+            .map(|j| j.pending().iter().map(|e| Work::Resume(e.transfer_id)).collect())
+            .unwrap_or_default();
+        if auto_accept.is_some()
+            && let Ok(list) = self.inbox().await
+        {
+            work.extend(
+                list.iter()
+                    .filter(|t| t.state == TransferState::Queued)
+                    .map(|t| Work::Receive(t.transfer_id)),
+            );
+        }
+        work
+    }
+
+    async fn run_work(&self, w: Work, auto_accept: Option<&Path>) {
+        match (w, auto_accept) {
+            (Work::Resume(id), _) => {
+                if let Some(Err(e)) = self.resume_receive(id).await {
+                    self.report_failure(id, &e);
                 }
             }
-        }
-        if let (Some(dir), Ok(list)) = (auto_accept, self.inbox().await) {
-            for t in list.into_iter().filter(|t| t.state == TransferState::Queued) {
-                self.auto_receive(t.transfer_id, dir).await;
+            (Work::Receive(id), Some(dir)) => {
+                // It may have been received or closed while it waited in the queue.
+                if self
+                    .api
+                    .get_transfer(id)
+                    .await
+                    .is_ok_and(|v| v.state == TransferState::Queued)
+                {
+                    self.auto_receive(id, dir).await;
+                }
             }
+            (Work::Receive(_), None) => {}
         }
     }
 
@@ -1596,7 +1797,7 @@ impl Guide {
         self.emit(Progress::ReceiveFailed {
             transfer_id: id,
             code: e.code(),
-            suggestion: e.suggestion(),
+            suggestion: e.suggestion_for(crate::error::Surface::Gui),
         });
     }
 }
@@ -1802,7 +2003,7 @@ impl Guide {
         }
         let mut m: Vec<(Uuid, String)> = self
             .api
-            .directory(None)
+            .directory()
             .await?
             .into_iter()
             .filter(|e| e.display_name.eq_ignore_ascii_case(who) || e.device_name.eq_ignore_ascii_case(who))
@@ -1860,14 +2061,17 @@ impl Guide {
             read_users: 0,
             recipient_users: 0,
         };
-        let local = self.local_store()?;
-        local.append(&[
-            LocalRecord::Message(m.clone()),
-            LocalRecord::Read {
-                conversation_id: conv,
-                up_to: v.received_at.clone(),
-            },
-        ])?;
+        // The edge has accepted it: a local write error must not look like a failed send (the user
+        // would send it twice). The next `sync_conversation` stores the message from the edge.
+        let _ = self.local_store().and_then(|local| {
+            local.append(&[
+                LocalRecord::Message(m.clone()),
+                LocalRecord::Read {
+                    conversation_id: conv,
+                    up_to: v.received_at.clone(),
+                },
+            ])
+        });
         self.emit(Progress::MessageSent {
             conversation_id: conv,
             message_id: m.message_id,
@@ -1945,16 +2149,26 @@ impl Guide {
     pub async fn sync_messages(&self) -> Result<SyncReport> {
         let _g = self.msg_lock.lock().await;
         let keys = self.keys()?;
-        let views = self.api.pending_messages().await?;
-        let r = messaging::ingest(
-            &*self.api,
-            &*self.local_store()?,
-            &self.profile.trust_path(),
-            &keys,
-            self.my_device()?,
-            views,
-        )
-        .await?;
+        let mut r = SyncReport::default();
+        loop {
+            let views = self.api.pending_messages().await?;
+            let full = views.len() >= PENDING_CAP;
+            let pass = messaging::ingest(
+                &*self.api,
+                &*self.local_store()?,
+                &self.profile.trust_path(),
+                &keys,
+                self.my_device()?,
+                views,
+            )
+            .await?;
+            // A full page of nothing new (e.g. unverifiable messages) must not loop.
+            let more = full && !pass.new_messages.is_empty();
+            r.merge(pass);
+            if !more {
+                break;
+            }
+        }
         if !r.new_messages.is_empty() || !r.failed.is_empty() {
             self.emit(Progress::MessagesSynced {
                 new: r.new_messages.clone(),
@@ -1980,11 +2194,14 @@ impl Guide {
         .await?;
         // Purged ciphertext is no longer in the page: delivery and read state come from here.
         let _ = self.refresh_receipts(conv).await;
-        self.emit(Progress::MessagesSynced {
-            new: r.new_messages.clone(),
-            conversations: vec![conv],
-            failed: r.failed.len(),
-        });
+        // Only on change: a UI answers this event by opening the chat, which syncs again.
+        if !r.new_messages.is_empty() || !r.failed.is_empty() {
+            self.emit(Progress::MessagesSynced {
+                new: r.new_messages.clone(),
+                conversations: vec![conv],
+                failed: r.failed.len(),
+            });
+        }
         Ok(r)
     }
 
@@ -2063,7 +2280,7 @@ impl Guide {
         else {
             return Ok(false);
         };
-        if st.reported.get(&conv).is_some_and(|r| *r >= last_in.received_at) {
+        if st.reported.get(&conv).is_some_and(|r| !later(&last_in.received_at, r)) {
             return Ok(false);
         }
         if !self.read_receipts().await?.effective() {
@@ -2079,7 +2296,9 @@ impl Guide {
 
     pub fn mark_read(&self, conv: Uuid) -> Result<()> {
         let st = self.local_state()?;
-        if let Some(last) = st.conversation(conv).last() {
+        if let Some(last) = st.conversation(conv).last()
+            && st.read.get(&conv).is_none_or(|mark| later(&last.received_at, mark))
+        {
             self.local_store()?.append(&[LocalRecord::Read {
                 conversation_id: conv,
                 up_to: last.received_at.clone(),

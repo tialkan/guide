@@ -193,6 +193,18 @@ pub struct SyncReport {
     pub failed: Vec<(Uuid, String)>,
 }
 
+impl SyncReport {
+    pub(crate) fn merge(&mut self, r: SyncReport) {
+        self.new_messages.extend(r.new_messages);
+        self.failed.extend(r.failed);
+        for c in r.conversations {
+            if !self.conversations.contains(&c) {
+                self.conversations.push(c);
+            }
+        }
+    }
+}
+
 fn sender_trust(trust: &TrustStore, my_device: Uuid, device: Uuid, fp: &str) -> SenderTrust {
     if device == my_device {
         return SenderTrust::Known;
@@ -319,13 +331,7 @@ pub async fn sync_conversation<A: MessageApi>(
     for _ in 0..1000 {
         let page = api.page(conv, after.clone()).await?;
         let r = ingest(api, local, trust_path, keys, my_device, page.messages).await?;
-        all.new_messages.extend(r.new_messages);
-        all.failed.extend(r.failed);
-        for c in r.conversations {
-            if !all.conversations.contains(&c) {
-                all.conversations.push(c);
-            }
-        }
+        all.merge(r);
         match page.next_cursor {
             Some(c) if Some(&c) != after.as_ref() => after = Some(c),
             _ => break,
