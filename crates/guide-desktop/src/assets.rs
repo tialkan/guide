@@ -1,6 +1,7 @@
-//! Embedded icons and textures (A6 cila). Icons come from `public/assets/icons/*.svg`, rasterised
-//! once to 40 px PNG (2x for 20 px) under `assets/icons/`; textures from `public/assets/textures/`
-//! converted to PNG (egui has no WebP decoder here). No network, no files read at run time.
+//! Embedded icons and textures (A6 cila). Icons come from `docs/design/kaynak/ikonlar/*.svg`,
+//! rasterised once to 40 px PNG (2x for 20 px) under `assets/icons/`; textures from
+//! `public/assets/textures/` and `docs/design/kaynak/dokular/`, converted to PNG (egui has no WebP
+//! decoder here). No network, no files read at run time.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

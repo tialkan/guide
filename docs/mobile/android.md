@@ -73,7 +73,7 @@ Kurulum adımları:
   - Yazılan metin ve yanıt çubuğu gönderim başarılı olana kadar kalır.
   - Yanıtlama: balonu sağa kaydırarak ya da uzun basınca açılan menüden. Aynı menüde kopyalama da var; TalkBack özel eylemleriyle de yapılabilir.
   - Dosya kartı balonun içinde görünür. Gelen dosyada Kabul / Reddet, kayıttan sonra Aç / Paylaş düğmeleri çıkar.
-- **Parmak izi onayı:** `TrustRequired` hatası bir ModalBottomSheet açar. Sayfada ad, 4'erli gruplanmış parmak izi ve "Doğruladım, gönder" düğmesi bulunur. Cihaz değiştiyse başlık "Parmak izi değişti" olur ve önceki iz de gösterilir.
+- **Parmak izi onayı:** `TrustRequired` hatası bir ModalBottomSheet açar. Sayfada ad, 4'erli gruplanmış parmak izi ve "Doğruladım, gönder" düğmesi bulunur. Cihaz değiştiyse başlık "Parmak izi değişti" olur ve önceki iz de gösterilir. Dosya alırken gönderenin onaylanmış izi değişmişse aynı sayfa "Doğruladım, al" düğmesiyle açılır; dosya onaydan önce indirilmez.
 - **Dosyalar:** gelen ve giden sekmeleri, durum çipleri (metinler masaüstüyle aynı) ve ilerleme gösterilir. Giden aktarım sola kaydırılarak iptal edilir.
 - **Kayıt reddi:** kayıt kodu ekranına dönülür ve ret bilgisi orada gösterilir.
 - **Kurulum:** her ekranda tek soru, büyük düğmeler ve ilerleme noktaları var. Arka planda koyu doku ve gece perdesi kullanılır, metinler beyazdır.

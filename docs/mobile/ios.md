@@ -8,7 +8,7 @@ SwiftUI, iOS 17+. Çekirdek `crates/guide-mobile-core`; UniFFI ile Swift'e açı
 |---|---|
 | `GUIDE.xcodeproj` | Elle yazılmış proje (XcodeGen/Tuist yok). `GUIDE/` ve `GUIDEUITests/` eşitlenmiş klasörlerdir: yeni `.swift` dosyası projeye kendiliğinden girer. Paylaşılan şema: `GUIDE`. |
 | `GUIDE/` | `GuideApp` (kök, banner'lar, doğrulama sayfası), `SetupView` (sihirbaz), `MainTabs` (Sohbetler, Dosyalar, Kişiler, Ayarlar), `AppModel` (çekirdek köprüsü, olaylar), `KeychainStore` (`SecretStore`), `Theme` (belirteçler). |
-| `GUIDE/Assets.xcassets` | Renk belirteçleri (açık/koyu), `public/assets/icons` SVG'leri (şablon), `Logo`, `AppIcon` (açık/koyu/renklendirilmiş, `mobile/assets/icon/`), `SetupBackground` (yalnız sihirbaz; bkz. `mobile/assets/KAYNAK.md`). |
+| `GUIDE/Assets.xcassets` | Renk belirteçleri (açık/koyu), `docs/design/kaynak/ikonlar` SVG'leri (şablon), `Logo`, `AppIcon` (açık/koyu/renklendirilmiş, `mobile/assets/icon/`), `SetupBackground` (yalnız sihirbaz; bkz. `mobile/assets/KAYNAK.md`). |
 | `Support/Info.plist` | `UIAppFonts`, Dosyalar uygulamasında görünürlük (`UIFileSharingEnabled`, `LSSupportsOpeningDocumentsInPlace`). |
 | `Generated/` | `cargo xtask mobile:ios` çıktısı: `GuideMobileCore.xcframework` + `guide_mobile_core.swift`. Elle değiştirilmez. |
 | `GUIDEUITests/SmokeTests.swift` | Sır gerektirmeyen XCUITest: taze kurulumda sihirbaz açılır, adres doğrulaması ve sertifika adımı. |
@@ -81,6 +81,8 @@ Denenmeyenler: grup oluşturma ve gruptan ayrılma, ret ve iptal, Paylaş / Quic
 - **Okundu bilgisi var** (ADR 0003 ek): giden balonda tek tik (gönderildi), çift gri tik (teslim edildi), çift mavi tik (okundu); grupta kısmi okuma erişilebilirlik etiketinde "n/m kişi okudu". Okundu bildirimi yalnız sohbet ekrandayken ve uygulama etkinken gider (`markChatRead`). Ayarlar → Gizlilik → "Okundu bilgisi" anahtarı; kurum kapattıysa anahtar devre dışı ve "Kurumunuz kapattı" yazar. Simülatörde iki istemciyle elle denenmedi; akış `e2e_edge.rs` ile çekirdek düzeyinde sınandı.
 - **Sohbet arşivi/silme yok** (çekirdekte yok); kaydırma eylemi yalnız grup için "Ayrıl".
 - **Kişiler cihaz başına listeleniyor** (aynı kişinin iki cihazı iki satır). Kişi başına gruplama yapılmadı.
+- Dosya alırken gönderenin onaylanmış parmak izi değişmişse parmak izi sayfası "Doğruladım, al" düğmesiyle açılır; dosya onaydan önce indirilmez.
+- Paylaşılan dosyanın ulaşmadığı cihazlar gönderimden sonra uyarı olarak yazılır (`SharedFile.missedNote`).
 - Sohbet içi paylaşımda her alıcı cihaz için ayrı aktarım oluşur; balonda tek kart ve "n/m cihaza teslim edildi" olarak birleştirildi.
 - Bu Xcode/simülatör sürümünde bağlam menüsü öğesine ilk dokunuş bazen yutuluyor (otomasyon aracıyla); ikinci dokunuşta çalışıyor. "+" düğmesi bu yüzden menü yerine doğrudan seçiciyi açar.
 - Canlı edge'e karşı otomatik (XCUITest) uçtan uca test yok: XCUITest'in panoya yazdığı değer uygulamaya ulaşmadı ve `typeText` değerleri xcresult'a yazdığı için sırlar yazdırılmadı. Canlı akış elle (simülatör + `simctl pbcopy`) sürüldü.

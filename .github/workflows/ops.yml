@@ -3,9 +3,9 @@ name: ops
 # ops/ betikleri gerçek systemd üzerinde: kurulum, yükseltme, geri alma, yedek, kaldırma.
 on:
   push:
-    paths: ["ops/**", "tests/ops/**", ".github/workflows/ops.yml"]
+    paths: ["ops/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", ".github/workflows/ops.yml"]
   pull_request:
-    paths: ["ops/**", "tests/ops/**", ".github/workflows/ops.yml"]
+    paths: ["ops/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", ".github/workflows/ops.yml"]
 
 permissions:
   contents: read
@@ -17,17 +17,20 @@ concurrency:
 jobs:
   kurulum:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      SURUM: v0.1.0
-      PAKET: guide-edge_0.1.0_amd64.tar.gz
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: for f in $(git ls-files '*.sh'); do bash -n "$f"; done
       - run: shellcheck --severity=error $(git ls-files 'ops/*.sh' 'tests/ops/*.sh')
-      - name: Yayımlanan edge paketini indir
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Edge'i bu kaynaktan derle ve paketle
         run: |
-          curl -fsSLO "https://github.com/tialkan/guide/releases/download/$SURUM/$PAKET"
-          curl -fsSLO "https://github.com/tialkan/guide/releases/download/$SURUM/SHA256SUMS.txt"
-          sha256sum -c --ignore-missing SHA256SUMS.txt
-      - run: sudo KABUL=evet bash tests/ops/kurulum.sh "$PAKET"
+          cargo build --release --locked -p guide --bin guide-edge
+          p=guide-edge_kaynak_amd64
+          mkdir -p "$p/bin"
+          cp target/release/guide-edge "$p/bin/"
+          cp -a ops "$p/ops"
+          printf '{\n  "version": "0.0.0",\n  "arch": "amd64"\n}\n' > "$p/VERSION.json"
+          tar czf "$p.tar.gz" "$p"
+      - run: sudo KABUL=evet bash tests/ops/kurulum.sh guide-edge_kaynak_amd64.tar.gz

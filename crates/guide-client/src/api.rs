@@ -350,8 +350,30 @@ impl ApiClient {
     pub async fn challenge(&self) -> Result<ChallengeView> {
         self.post(paths::CHALLENGE, &serde_json::json!({}), false).await
     }
+    /// Sent once: the edge spends the code and the challenge when it accepts the request, so a
+    /// repeat after a lost answer could only be refused and would hide what happened.
     pub async fn enroll(&self, req: &EnrollRequest) -> Result<serde_json::Value> {
-        self.post(paths::ENROLL, req, false).await
+        let sent = self
+            .http
+            .post(format!("{}{}", self.base, paths::ENROLL))
+            .header("accept", "application/json")
+            .header(H_IDEMPOTENCY, new_idempotency_key())
+            .json(req)
+            .send()
+            .await;
+        let resp = match sent {
+            Err(e) if e.is_connect() => return Err(e.into()),
+            r => r.map_err(enrollment_unconfirmed)?,
+        };
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(enrollment_unconfirmed)?;
+        match status {
+            200..300 => decode(&body).map_err(|e| ClientError::EnrollmentUnconfirmed(e.to_string())),
+            500 | 502 | 504 => Err(ClientError::EnrollmentUnconfirmed(
+                ClientError::from_api(status, &body).to_string(),
+            )),
+            _ => Err(ClientError::from_api(status, &body)),
+        }
     }
     /// ADR 0005 poll: no client certificate, poll secret only in a header (never in the URL).
     pub async fn enrollment_status(&self, enrollment_id: &str, poll_secret: &str) -> Result<EnrollmentStatus> {
@@ -701,6 +723,10 @@ fn decode_or_null<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
     if b.is_empty() { decode(b"null") } else { decode(b) }
 }
 
+fn enrollment_unconfirmed(e: reqwest::Error) -> ClientError {
+    ClientError::EnrollmentUnconfirmed(ClientError::from(e).to_string())
+}
+
 fn urlencode(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
@@ -714,45 +740,4 @@ fn urlencode(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn client_builds_with_preconfigured_tls() {
-        let ca_key = rcgen::KeyPair::generate().unwrap();
-        let mut p = rcgen::CertificateParams::new(vec!["guide.test".into()]).unwrap();
-        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = p.self_signed(&ca_key).unwrap();
-        let cfg = crate::tls::client_config(ca.pem().as_bytes(), None).unwrap();
-        let c = ApiClient::new("https://guide.test:8443", cfg.clone()).unwrap();
-        assert_eq!(c.base(), "https://guide.test:8443/api/v1");
-        assert!(ApiClient::new("http://guide.test:8443", cfg).is_err());
-    }
-
-    #[test]
-    fn list_shapes_and_errors() {
-        let a: ListOf<u32> = serde_json::from_str("[1,2]").unwrap();
-        assert_eq!(a.into_vec(), [1, 2]);
-        let b: ListOf<u32> = serde_json::from_str(r#"{"items":[3],"nextCursor":null}"#).unwrap();
-        assert_eq!(b.into_vec(), [3]);
-        let e = ClientError::from_api(
-            409,
-            br#"{"code":"VERSION_CONFLICT","requestId":"r1","retryable":false}"#,
-        );
-        assert_eq!(e.code(), "VERSION_CONFLICT");
-        assert!(!e.is_retryable());
-        assert!(e.suggestion().contains("yeniden"));
-        assert!(ClientError::from_api(503, b"").is_retryable());
-        assert_eq!(urlencode("ayşe k"), "ay%C5%9Fe%20k");
-        let id = Uuid::nil();
-        assert_eq!(
-            msg_path(message_api::DEVICES, id),
-            format!("/conversations/{id}/devices")
-        );
-        // Plain reject stays a valid VersionRequest; with reason it carries INTEGRITY_FAILED.
-        assert!(serde_json::from_value::<VersionRequest>(serde_json::to_value(reject_body(7, None)).unwrap()).is_ok());
-        assert_eq!(
-            serde_json::to_string(&reject_body(7, Some(RejectReason::IntegrityFailed))).unwrap(),
-            r#"{"expectedVersion":7,"reason":"INTEGRITY_FAILED"}"#
-        );
-    }
-}
+mod tests;

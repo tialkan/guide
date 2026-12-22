@@ -9,6 +9,7 @@ use app::services::ldap::{self, LdapSettings};
 use futures_util::{SinkExt, StreamExt};
 use laravel::testing::prelude::*;
 use ldap3_proto::LdapCodec;
+use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::*;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -44,6 +45,11 @@ struct Directory {
     /// Accept searches (or user binds) but never answer them.
     silent_search: bool,
     silent_user_bind: bool,
+    /// Most entries returned by one search (Active Directory `MaxPageSize`); more need RFC 2696 paging.
+    max_page: Option<usize>,
+    /// Fail the page that starts at this entry, after sending its entries.
+    fail_page_at: Option<usize>,
+    pages: usize,
 }
 
 impl Directory {
@@ -192,6 +198,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     dir: Arc<Mutex<Directory>>,
 ) {
     while let Some(Ok(msg)) = framed.next().await {
+        let mut done_controls = Vec::new();
         let replies: Vec<LdapOp> = match msg.op {
             LdapOp::BindRequest(bind) => {
                 let LdapBindCred::Simple(password) = bind.cred else {
@@ -223,7 +230,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 if dir.silent_search {
                     continue;
                 }
-                let mut out: Vec<LdapOp> = dir
+                let found: Vec<LdapOp> = dir
                     .entries
                     .iter()
                     .filter(|e| e.dn.to_ascii_lowercase().ends_with(&search.base.to_ascii_lowercase()))
@@ -242,18 +249,52 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         })
                     })
                     .collect();
-                out.push(LdapOp::SearchResultDone(done(LdapResultCode::Success)));
+                let paged = msg.ctrl.iter().find_map(|c| match c {
+                    LdapControl::SimplePagedResults { size, cookie } => Some((*size as usize, cookie.clone())),
+                    _ => None,
+                });
+                let max = dir.max_page.unwrap_or(usize::MAX);
+                let (start, size): (usize, usize) = match &paged {
+                    Some((size, cookie)) => (
+                        std::str::from_utf8(cookie).unwrap().parse().unwrap_or(0),
+                        max.min(*size),
+                    ),
+                    None => (0, max),
+                };
+                dir.pages += usize::from(paged.is_some());
+                let end = found.len().min(start.saturating_add(size));
+                let more = end < found.len();
+                let code = if dir.fail_page_at == Some(start) {
+                    LdapResultCode::Busy
+                } else if more && paged.is_none() {
+                    LdapResultCode::SizeLimitExceeded
+                } else {
+                    LdapResultCode::Success
+                };
+                if paged.is_some() && code == LdapResultCode::Success {
+                    let cookie = if more { end.to_string() } else { String::new() };
+                    done_controls.push(LdapControl::SimplePagedResults {
+                        size: 0,
+                        cookie: cookie.into_bytes(),
+                    });
+                }
+                let mut out: Vec<LdapOp> = found.into_iter().skip(start).take(end - start).collect();
+                out.push(LdapOp::SearchResultDone(done(code)));
                 out
             }
             LdapOp::UnbindRequest => return,
             _ => return,
         };
         for op in replies {
+            let ctrl = match &op {
+                LdapOp::SearchResultDone(_) => std::mem::take(&mut done_controls),
+                _ => Vec::new(),
+            };
             if framed
                 .send(LdapMsg {
                     msgid: msg.msgid,
                     op,
-                    ctrl: Vec::new(),
+                    ctrl,
                 })
                 .await
                 .is_err()
@@ -734,4 +775,96 @@ async fn an_unchanged_sync_does_not_rewrite_users(app: Application) {
         .await
         .unwrap();
     assert_eq!(name.as_deref(), Some("Alice Yeni"));
+}
+
+/// A group larger than the directory's result limit (Active Directory: 1000) is read page by
+/// page: every member is provisioned and someone who left is disabled.
+#[laravel::test(app = node)]
+async fn a_group_beyond_the_result_limit_syncs_page_by_page(app: Application) {
+    let (world, directory) = setup(&app).await;
+    {
+        let mut dir = directory.dir.lock().unwrap();
+        for n in 0..10 {
+            dir.add(&format!("uye{n:02}"), PASSWORD, &[USERS]);
+        }
+        dir.max_page = Some(5);
+    }
+    let sync = world.admin.post("/api/v1/admin/ldap/sync", json!({})).await;
+    sync.expect(200);
+    assert_eq!(sync.json()["checked"], 12, "alice, carol and the ten members");
+    assert_eq!(sync.json()["provisioned"], 12);
+    assert_eq!(directory.dir.lock().unwrap().pages, 3);
+
+    directory.dir.lock().unwrap().set("uye09", "memberOf", &[]);
+    let sync = world.admin.post("/api/v1/admin/ldap/sync", json!({})).await;
+    assert_eq!(sync.expect(200).json()["disabled"], 1);
+    let left = app::services::auth::find_user(&user_id("uye09").await.unwrap()).await;
+    assert_eq!(left.unwrap().unwrap().status, "DISABLED");
+}
+
+/// A list that breaks off after the first page is no synchronisation at all: nobody is disabled
+/// because their page never arrived, and the failure is recorded.
+#[laravel::test(app = node)]
+async fn a_member_list_that_breaks_off_changes_nothing(app: Application) {
+    let (world, directory) = setup(&app).await;
+    {
+        let mut dir = directory.dir.lock().unwrap();
+        for n in 0..10 {
+            dir.add(&format!("uye{n:02}"), PASSWORD, &[USERS]);
+        }
+    }
+    world.admin.post("/api/v1/admin/ldap/sync", json!({})).await.expect(200);
+    {
+        let mut dir = directory.dir.lock().unwrap();
+        dir.add("yeni", PASSWORD, &[USERS]);
+        dir.max_page = Some(5);
+        dir.fail_page_at = Some(5);
+    }
+    world.admin.post("/api/v1/admin/ldap/sync", json!({})).await.expect(503);
+    let disabled = laravel::db::query!("SELECT COUNT(*) FROM users WHERE status != 'ACTIVE'")
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(disabled, Some(0));
+    assert!(
+        user_id("yeni").await.is_none(),
+        "a partial list provisions nobody either"
+    );
+    let status = world.admin.get("/api/v1/admin/ldap").await.json();
+    assert_eq!(status["lastErrorCode"], "ldap_search_failed");
+}
+
+/// Role and name of a directory account come from the directory: the API refuses to change them,
+/// like the panel. Locking stays possible, and sending the current values is no change.
+#[laravel::test(app = node)]
+async fn the_api_does_not_change_the_role_of_a_directory_account(app: Application) {
+    let (world, _directory) = setup(&app).await;
+    world.admin.post("/api/v1/admin/ldap/sync", json!({})).await.expect(200);
+    let alice = user_id("alice").await.unwrap();
+    let path = format!("/api/v1/admin/users/{alice}");
+    for patch in [
+        json!({"roles": ["ADMIN", "USER"]}),
+        json!({"displayName": "Başka Ad"}),
+        json!({"roles": ["ADMIN", "USER"], "status": "LOCKED"}),
+    ] {
+        let refused = world.admin.patch(&path, patch).await;
+        refused.expect(409);
+        assert_eq!(refused.code(), "ldap_managed");
+    }
+    let row = app::services::auth::find_user(&alice).await.unwrap().unwrap();
+    assert_eq!((row.roles.as_str(), row.status.as_str()), (r#"["USER"]"#, "ACTIVE"));
+    world
+        .admin
+        .patch(&path, json!({"roles": ["USER"], "status": "LOCKED"}))
+        .await
+        .expect(200);
+    let carol = user_id("carol").await.unwrap();
+    world
+        .admin
+        .patch(
+            &format!("/api/v1/admin/users/{carol}"),
+            json!({"roles": ["USER", "ADMIN"]}),
+        )
+        .await
+        .expect(200);
 }

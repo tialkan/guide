@@ -193,15 +193,26 @@ fn new_refresh_token() -> String {
     format!("grt_{}", b64(&random_bytes::<32>()))
 }
 
-/// Issue a token pair for a session inside the current transaction.
+/// How long the response to a refresh can be fetched again with the token it consumed.
+const REFRESH_REPLAY_MS: i64 = 10_000;
+
+/// The token that replaces `token`: HMAC-SHA256 under a node key. Only hashes are stored, so this
+/// is what lets a lost response be repeated with the very same successor instead of a second one.
+fn successor_token(token: &str) -> laravel::Result<String> {
+    let key = EncodingKey::from_secret(&secret_key("refresh")?);
+    let mac = jsonwebtoken::crypto::sign(token.as_bytes(), &key, Algorithm::HS256)?;
+    Ok(format!("grt_{mac}"))
+}
+
+/// Store `refresh` as the session's current token and issue the pair, inside the current transaction.
 async fn issue(
+    refresh: String,
     session: &str,
     user: &str,
     device: Option<&str>,
     fingerprint: &str,
     session_expires: i64,
 ) -> laravel::Result<TokenPair> {
-    let refresh = new_refresh_token();
     let hash = sha256_b64(refresh.as_bytes());
     let now = now_ms();
     db::query!("INSERT INTO refresh_tokens (token_hash, session_id, created_at) VALUES ({hash}, {session}, {now})")
@@ -210,6 +221,17 @@ async fn issue(
     db::query!("UPDATE auth_sessions SET refresh_hash = {hash}, rotated_at = {now} WHERE id = {session}")
         .update()
         .await?;
+    token_pair(refresh, session, user, device, fingerprint, session_expires)
+}
+
+fn token_pair(
+    refresh: String,
+    session: &str,
+    user: &str,
+    device: Option<&str>,
+    fingerprint: &str,
+    session_expires: i64,
+) -> laravel::Result<TokenPair> {
     let (access, access_exp) = access_token(session, user, device, fingerprint)?;
     Ok(TokenPair {
         access_token: access,
@@ -402,7 +424,8 @@ pub async fn login(peer: &Peer, username: &str, password: &str) -> ApiResult<Tok
                 .device(device_id.as_deref()),
         )
         .await?;
-        issue(&session, &user_id, device_id.as_deref(), &fingerprint, expires).await
+        let refresh = new_refresh_token();
+        issue(refresh, &session, &user_id, device_id.as_deref(), &fingerprint, expires).await
     })
     .await
 }
@@ -416,9 +439,12 @@ struct RefreshRow {
     cert_fingerprint: String,
     expires_at: i64,
     revoked_at: Option<i64>,
+    refresh_hash: String,
 }
 
-/// POST /auth/refresh: one-time rotation; reusing an old token ends the session.
+/// POST /auth/refresh: one-time rotation; reusing an old token ends the session. The one
+/// exception is a client whose response was lost: for [`REFRESH_REPLAY_MS`] after the rotation,
+/// with the same certificate and while the successor is unused, it gets that successor again.
 pub async fn refresh(peer: &Peer, token: &str) -> ApiResult<TokenPair> {
     let fingerprint = peer.fingerprint()?.to_string();
     let hash = sha256_b64(token.as_bytes());
@@ -427,7 +453,7 @@ pub async fn refresh(peer: &Peer, token: &str) -> ApiResult<TokenPair> {
     let now = now_ms();
     let outcome = tx(async |_| {
         let row = db::query!(
-            "SELECT r.session_id, r.used_at, s.user_id, s.device_id, s.cert_fingerprint, s.expires_at, s.revoked_at
+            "SELECT r.session_id, r.used_at, s.user_id, s.device_id, s.cert_fingerprint, s.expires_at, s.revoked_at, s.refresh_hash
              FROM refresh_tokens r JOIN auth_sessions s ON s.id = r.session_id WHERE r.token_hash = {hash}"
         )
         .select_one_as::<RefreshRow>()
@@ -438,7 +464,10 @@ pub async fn refresh(peer: &Peer, token: &str) -> ApiResult<TokenPair> {
         if row.revoked_at.is_some() || row.expires_at <= now || row.cert_fingerprint != fingerprint {
             return Ok(Err(ApiErr::unauthorized("session_ended")));
         }
-        if row.used_at.is_some() {
+        let next = successor_token(token)?;
+        let replay = row.used_at.is_some_and(|used| (0..REFRESH_REPLAY_MS).contains(&(now - used)))
+            && row.refresh_hash == sha256_b64(next.as_bytes());
+        if row.used_at.is_some() && !replay {
             revoke_session_rows(&row.session_id, "REFRESH_REUSE").await?;
             audit::append(
                 Event::new("auth.refresh")
@@ -453,10 +482,22 @@ pub async fn refresh(peer: &Peer, token: &str) -> ApiResult<TokenPair> {
         if let Err(error) = ok {
             return Ok(Err(error));
         }
+        if replay {
+            audit::append(Event::new("auth.refresh").actor(row.user_id.as_str()).reason("REFRESH_REPLAY")).await?;
+            return Ok(Ok(token_pair(
+                next,
+                &row.session_id,
+                &row.user_id,
+                row.device_id.as_deref(),
+                &fingerprint,
+                row.expires_at,
+            )?));
+        }
         db::query!("UPDATE refresh_tokens SET used_at = {now} WHERE token_hash = {hash}")
             .update()
             .await?;
         Ok(Ok(issue(
+            next,
             &row.session_id,
             &row.user_id,
             row.device_id.as_deref(),
@@ -476,8 +517,8 @@ pub async fn refresh(peer: &Peer, token: &str) -> ApiResult<TokenPair> {
 
 /// ADR 0005: a directory account that was disabled or left the GUIDE group is refused at
 /// refresh; its sessions end and the local record is disabled. An unreachable directory lets
-/// the refresh through. Only a token the rotation would accept is worth asking about: any other
-/// is left to `refresh`, which reports it.
+/// the refresh through. Only a token `refresh` would accept (unused, or inside the replay window)
+/// is worth asking about: any other is left to `refresh`, which reports it.
 async fn ldap_refresh_check(token_hash: &str, fingerprint: &str) -> ApiResult<()> {
     #[derive(db::FromRow)]
     struct Row {
@@ -488,10 +529,11 @@ async fn ldap_refresh_check(token_hash: &str, fingerprint: &str) -> ApiResult<()
         ldap_guid: Option<String>,
     }
     let now = now_ms();
+    let replay_since = now - REFRESH_REPLAY_MS;
     let row = db::query!(
         "SELECT s.id AS session_id, u.id AS user_id, u.username, u.auth_source, u.ldap_guid
          FROM refresh_tokens r JOIN auth_sessions s ON s.id = r.session_id JOIN users u ON u.id = s.user_id
-         WHERE r.token_hash = {token_hash} AND r.used_at IS NULL AND s.revoked_at IS NULL AND s.expires_at > {now}
+         WHERE r.token_hash = {token_hash} AND (r.used_at IS NULL OR r.used_at > {replay_since}) AND s.revoked_at IS NULL AND s.expires_at > {now}
            AND s.cert_fingerprint = {fingerprint} AND u.status = 'ACTIVE'"
     )
     .select_one_as::<Row>()

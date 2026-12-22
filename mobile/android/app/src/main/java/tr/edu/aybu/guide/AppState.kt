@@ -41,7 +41,9 @@ import uniffi.guide_mobile_core.TransferLists
 data class Progress(val done: Long, val total: Long, val phase: String)
 
 /** Kullanıcıya gösterilip onay beklenen parmak izleri; onaylanırsa [onApprove] aynı izlerle yeniden dener. */
-class TrustPrompt(val pending: List<PendingDevice>, val onCancel: () -> Unit, val onApprove: (List<Approval>) -> Unit)
+class TrustPrompt(
+    val pending: List<PendingDevice>, val receiving: Boolean, val onCancel: () -> Unit, val onApprove: (List<Approval>) -> Unit,
+)
 
 /** Çekirdek ile arayüz arasındaki durum. Tüm alanlar ana iş parçacığında değiştirilir. */
 class AppState(private val ctx: Context) : EventListener {
@@ -215,15 +217,15 @@ class AppState(private val ctx: Context) : EventListener {
 
     // ----------------------------------------------------------------- aktarımlar
 
-    fun accept(id: String) = launch {
+    fun accept(id: String) = attempt(receiving = true) { c, approvals ->
         val r = try {
-            it.acceptTransfer(id, receivedDir.absolutePath)
+            c.acceptTransfer(id, receivedDir.absolutePath, approvals)
         } finally {
             progress.remove(id)
         }
         remember(id, r.path)
         notice = "Dosya alındı ve doğrulandı: ${File(r.path).name}"
-        transfers = it.transfers()
+        transfers = c.transfers()
     }
 
     private fun remember(id: String, path: String) {
@@ -259,11 +261,12 @@ class AppState(private val ctx: Context) : EventListener {
     }
 
     /**
-     * Gönderim: parmak izi onayı gerekirse sorar ve onaylanan izlerle yeniden dener. [onDone] iş bitince
+     * Gönderim ya da alım ([receiving]): parmak izi onayı gerekirse sorar ve onaylanan izlerle yeniden dener. [onDone] iş bitince
      * (başarı, hata ya da vazgeçme) bir kez çağrılır; onay beklerken çağrılmaz.
      */
     private fun attempt(
-        approvals: List<Approval> = emptyList(), onDone: () -> Unit = {}, block: suspend (GuideCore, List<Approval>) -> Unit,
+        receiving: Boolean = false, approvals: List<Approval> = emptyList(), onDone: () -> Unit = {},
+        block: suspend (GuideCore, List<Approval>) -> Unit,
     ): Job = launch { c ->
         var waiting = false
         try {
@@ -271,7 +274,7 @@ class AppState(private val ctx: Context) : EventListener {
         } catch (e: CoreException.TrustRequired) {
             waiting = true
             cancelTrust()
-            trustPrompt = TrustPrompt(e.pending, onDone) { more -> attempt(approvals + more, onDone, block) }
+            trustPrompt = TrustPrompt(e.pending, receiving, onDone) { more -> attempt(receiving, approvals + more, onDone, block) }
         } finally {
             if (!waiting) onDone()
         }
@@ -333,7 +336,7 @@ class AppState(private val ctx: Context) : EventListener {
         val text = drafts[id].orEmpty()
         val reply = replyTo
         withCopy(uri) { c, f, approvals ->
-            c.shareFile(id, f.absolutePath, text.trim(), approvals)
+            c.shareFile(id, f.absolutePath, text.trim(), approvals).missedNote?.let { notice = it }
             sent(c, id, text, reply)
             transfers = c.transfers()
         }

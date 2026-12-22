@@ -29,10 +29,10 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-/// Icons, textures and fonts never change under a name (a new file gets a new name), so they are
+/// Textures and fonts never change under a name (a new file gets a new name), so they are
 /// cached for a year; the stylesheet and script keep a short lifetime.
 fn cache_control(path: &str) -> &'static str {
-    if ["assets/icons/", "assets/textures/", "assets/fonts/"]
+    if ["assets/textures/", "assets/fonts/"]
         .iter()
         .any(|dir| path.starts_with(dir))
     {

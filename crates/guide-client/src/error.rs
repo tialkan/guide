@@ -59,6 +59,17 @@ pub enum ClientError {
     FingerprintUnconfirmed { device_id: uuid::Uuid, fingerprint: String },
     #[error("{} cihazın parmak izi onay bekliyor", .0.len())]
     TrustRequired(Vec<PendingTrust>),
+    /// The sender's key differs from the confirmed one: nothing was downloaded or saved.
+    #[error(
+        "gönderenin parmak izi değişti: önceki {}, şimdiki {}",
+        .0.stored.as_deref().unwrap_or("-"), .0.entry.fingerprint
+    )]
+    SenderKeyChanged(Box<PendingTrust>),
+    /// The enrollment request went out and its answer never arrived: the code may be spent.
+    #[error("kayıt isteğinin yanıtı alınamadı: {0}")]
+    EnrollmentUnconfirmed(String),
+    #[error("bu profil başka bir GUIDE sürecinde açık")]
+    ProfileInUse,
     #[error("cihaz yönetici onayı bekliyor")]
     DevicePending { request_id: String },
     #[error("doğrulama hatası: {0}")]
@@ -173,6 +184,15 @@ impl ClientError {
             Self::TrustRequired(_) => {
                 "Konuşmada onaylanmamış cihaz var. Parmak izlerini ayrı kanaldan doğrulayıp `guide chat send --trust <cihaz>=<parmak izi>` ile onaylayın."
             }
+            Self::SenderKeyChanged(_) => {
+                "Dosya kaydedilmedi. Yeni parmak izini gönderenle ayrı kanaldan karşılaştırın, sonra `guide receive <id> --dir <dizin> --trust-new-key <parmak izi>` ile onaylayın."
+            }
+            Self::EnrollmentUnconfirmed(_) => {
+                "Kayıt kodu kullanılmış olabilir. Yöneticinizden yeni kod isteyin ve kaydı yeni kodla yapın. Bu cihaz için onay bekleyen yarım bir kayıt varsa yöneticiniz onu reddetsin."
+            }
+            Self::ProfileInUse => {
+                "Bu profili kullanan masaüstü uygulamasını ya da diğer `guide` komutunu (ör. `guide watch`) kapatıp yeniden deneyin."
+            }
             Self::DevicePending { .. } => {
                 "Cihazınız yönetici onayı bekliyor. Parmak izini (`guide whoami`) yöneticinize ayrı kanaldan iletin."
             }
@@ -202,6 +222,12 @@ impl ClientError {
             Self::TrustRequired(_) => {
                 "Konuşmada onaylanmamış cihaz var. Parmak izlerini ayrı kanaldan doğrulayıp onaylayın."
             }
+            Self::SenderKeyChanged(_) => {
+                "Gönderenin parmak izi değişti, dosya kaydedilmedi. Gelen dosyayı yeniden kabul edip yeni parmak izini onaylayabilirsiniz."
+            }
+            Self::ProfileInUse => {
+                "Bu profili kullanan diğer GUIDE penceresini ya da komut satırı aracını kapatın; uygulama kendiliğinden devam eder."
+            }
             Self::State(_) => "Aktarım bu işlem için uygun durumda değil. Listeyi yenileyin.",
             _ => return None,
         })
@@ -221,6 +247,9 @@ impl ClientError {
             Self::FingerprintChanged { .. } => "FINGERPRINT_CHANGED".into(),
             Self::FingerprintUnconfirmed { .. } => "FINGERPRINT_UNCONFIRMED".into(),
             Self::TrustRequired(_) => "TRUST_REQUIRED".into(),
+            Self::SenderKeyChanged(_) => "SENDER_KEY_CHANGED".into(),
+            Self::EnrollmentUnconfirmed(_) => "ENROLLMENT_UNCONFIRMED".into(),
+            Self::ProfileInUse => "PROFILE_IN_USE".into(),
             Self::DevicePending { .. } => "DEVICE_PENDING".into(),
             Self::Crypto(_) => "VERIFY_FAILED".into(),
             Self::State(_) => "STATE".into(),

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use guide_contracts::Role;
 pub use guide_contracts::{LdapStatus, LdapSyncReport, LdapTestResult};
 use laravel::db;
+use ldap3::adapters::{Adapter, EntriesOnly, PagedResults};
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,8 @@ use crate::config::guide::Guide;
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub const DEFAULT_USER_FILTER: &str = "(&(objectClass=user)(sAMAccountName={username}))";
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Entries asked for per page (RFC 2696); below Active Directory's default `MaxPageSize` of 1000.
+const PAGE_SIZE: i32 = 500;
 /// AD `userAccountControl` ACCOUNTDISABLE.
 const ACCOUNTDISABLE: u64 = 0x2;
 /// `password_hash` of LDAP accounts: not a PHC string, so no local password can ever match.
@@ -570,9 +573,32 @@ struct LdapUserRow {
     roles: String,
 }
 
+/// Every entry matching `filter`, page by page. Complete or an error: a page that fails, times
+/// out or hits a size limit discards the pages before it.
+async fn search_all(ldap: &mut Ldap, config: &LdapConfig, filter: &str) -> ldap3::result::Result<Vec<SearchEntry>> {
+    let adapters: Vec<Box<dyn Adapter<_, _>>> =
+        vec![Box::new(EntriesOnly::new()), Box::new(PagedResults::new(PAGE_SIZE))];
+    let mut stream = ldap
+        .with_timeout(timeout())
+        .streaming_search_with(
+            adapters,
+            &config.settings.user_base,
+            Scope::Subtree,
+            filter,
+            ATTRS.to_vec(),
+        )
+        .await?;
+    let mut entries = Vec::new();
+    while let Some(entry) = stream.next().await? {
+        entries.push(SearchEntry::construct(entry));
+    }
+    stream.finish().await.success()?;
+    Ok(entries)
+}
+
 /// One synchronisation pass: provision GUIDE-group members, disable local records of accounts
 /// that left the group, were disabled or vanished, and close their sessions and sockets. An
-/// unreachable directory or an empty member list changes nothing.
+/// unreachable directory, an incomplete or an empty member list changes nothing.
 pub async fn sync() -> ApiResult<LdapSyncReport> {
     let config = match config() {
         Ok(Some(config)) => config,
@@ -587,22 +613,19 @@ pub async fn sync() -> ApiResult<LdapSyncReport> {
         }
     };
     let filter = format!("(memberOf={})", escape_filter_value(&config.settings.user_group_dn));
-    let result = ldap
-        .with_timeout(timeout())
-        .search(&config.settings.user_base, Scope::Subtree, &filter, ATTRS.to_vec())
-        .await
-        .and_then(|r| r.success());
+    let result = search_all(&mut ldap, &config, &filter).await;
     let _ = ldap.unbind().await;
     let entries = match result {
-        Ok((entries, _)) => entries,
-        Err(_) => {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(error = %error, "LDAP member list incomplete; nothing changed");
             record_state(Some("ldap_search_failed")).await;
             return Err(ApiErr::unavailable("ldap_unavailable"));
         }
     };
     let members: Vec<DirUser> = entries
         .into_iter()
-        .filter_map(|e| dir_user(&config, SearchEntry::construct(e)))
+        .filter_map(|e| dir_user(&config, e))
         .filter(|u| u.member)
         .collect();
     let rows = db::query!("SELECT id, ldap_guid, status, roles FROM users WHERE auth_source = 'ldap'")

@@ -15,13 +15,13 @@ gerekmez; her şey tek bir klasörde durur ve tek komutla kaldırılır. Üretim
 ## 1. Paketi ve betiği indirin
 
 ```sh
-curl -LO https://github.com/tialkan/guide/releases/download/v0.1.0/guide-edge_0.1.0_arm64.tar.gz
-curl -LO https://github.com/tialkan/guide/releases/download/v0.1.0/SHA256SUMS.txt
+curl -LO https://github.com/tialkan/guide/releases/download/v0.1.1/guide-edge_0.1.1_arm64.tar.gz
+curl -LO https://github.com/tialkan/guide/releases/download/v0.1.1/SHA256SUMS.txt
 curl -LO https://raw.githubusercontent.com/tialkan/guide/main/ops/ilk-deneme.sh
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
-Beklenen: `guide-edge_0.1.0_arm64.tar.gz: OK`. x86_64 sunucuda dosya adındaki `arm64` yerine `amd64` yazın.
+Beklenen: `guide-edge_0.1.1_arm64.tar.gz: OK`. x86_64 sunucuda dosya adındaki `arm64` yerine `amd64` yazın.
 
 ## 2. Kurulumu çalıştırın
 
@@ -29,7 +29,7 @@ Beklenen: `guide-edge_0.1.0_arm64.tar.gz: OK`. x86_64 sunucuda dosya adındaki `
 ADRES=192.168.1.50 AG=192.168.1.0/24 bash ilk-deneme.sh
 ```
 
-x86_64 sunucuda başına `PAKET=guide-edge_0.1.0_amd64` ekleyin. Betik paketi `~/guide-deneme` altına açar,
+x86_64 sunucuda başına `PAKET=guide-edge_0.1.1_amd64` ekleyin. Betik paketi `~/guide-deneme` altına açar,
 paket içindeki her dosyanın özetini denetler, ayar dosyasını ve anahtarları üretir, deneme için bir kök
 ve ara sertifika otoritesi, sunucu sertifikası ve yönetici tarayıcı sertifikası çıkarır, veritabanını hazırlar.
 Son satır: `Kurulum tamam: /home/<kullanıcı>/guide-deneme`.

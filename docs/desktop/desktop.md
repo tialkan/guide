@@ -57,10 +57,14 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
   sağda akış: gönderen, saat (tr-TR; bugün değilse tarih), giden mesajda tek tik (gönderildi), çift gri tik (teslim edildi), çift mavi tik (okundu), yanıt (alıntı), dosya
   ekle/sürükle-bırak (grupta alıcı cihaz başına ayrı aktarım, Giden'de izlenir), sahip için üye ekle/çıkar, gruptan ayrıl.
   Gönderimde yeni/değişen cihaz varsa tüm cihazlar tek pencerede (gruplanmış parmak izi, önceki iz) listelenir; onaylanmadan gönderilmez.
+  Aynı pencere, gönderenin onaylanmış izi değiştiğinde dosya alımında da çıkar ("Onayla ve al"); dosya o ana kadar indirilmez.
+  Paylaşılan dosya bazı cihazlara ulaşmadıysa üst şeritte hangileri olduğu yazar.
   Gelen mesajda gönderenin parmak izi onaylanmamış/değişmişse rozet gösterilir.
 - **Ayarlar**: cihaz kimliği ve parmak izi, anahtar deposu, profil, oturum, kurum adresi, bağlantı sağlığı
   (`health/live`+`ready`, canlı bildirim durumu), yerel geçici alan boyutu, sürüm, çıkış.
 - **Hatalar**: ana metin öneridir (`UiError::text`); ham kod gösterilmez. Yöneticiye iletilecek istek kimliği varsa ikinci satırdadır.
+- **Profil başka yerde açık**: aynı profil ikinci pencerede ya da `guide` komutunda açıksa sihirbaz yerine bu bilgi
+  gösterilir; öteki süreç kapanınca uygulama kendiliğinden sürer.
 - **Kapanış**: tamamlanmamış gönderim/indirme/teslim onayı varsa kapanış iptal edilir ve uyarı penceresi açılır.
 
 ## Paketleme (`crates/guide-desktop/packaging/`)
@@ -89,7 +93,7 @@ istem onaylanmadı, görüntü ilk yoklamadan önce alındı. Geçici profil ve 
 
 ## İkon ve dokular (A6 cila)
 
-İkonlar `public/assets/icons/*.svg` kaynağından bir kez `rsvg-convert` ile 40 px PNG'ye (20 px'in 2x'i) çevrilip
+İkonlar `docs/design/kaynak/ikonlar/*.svg` kaynağından bir kez `rsvg-convert` ile 40 px PNG'ye (20 px'in 2x'i) çevrilip
 `crates/guide-desktop/assets/icons/` altına kondu (birincil düğmeler için `-light` açık varyant); dokular WebP'den
 PNG'ye (`assets/textures/`, egui'de WebP çözücü yok). Hepsi `include_bytes!` ile gömülü, `png` crate'iyle çözülür
 (`src/assets.rs`); egui_extras/resvg yok. Sekmeler, durum rozetleri, rota, mesaj teslimi, parmak izi ve eylem

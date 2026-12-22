@@ -114,7 +114,7 @@ struct TrustSheet: View {
                 Text(changed ? "Parmak izi değişti" : "Kişiyi doğrulayın").font(G.display(26, .title)).foregroundStyle(G.ink)
                     .accessibilityAddTraits(.isHeader)
                 Text(changed
-                     ? "Bu kişinin cihazının parmak izi daha önce doğruladığınızdan farklı. Yüz yüze ya da telefonda karşılaştırmadan göndermeyin."
+                     ? "Bu kişinin cihazının parmak izi daha önce doğruladığınızdan farklı. Yüz yüze ya da telefonda karşılaştırmadan \(prompt.receiving ? "dosyayı almayın. Dosya henüz indirilmedi." : "göndermeyin.")"
                      : "Aşağıdaki parmak izini kişinin kendi Ayarlar ekranındakiyle yüz yüze ya da telefonda karşılaştırın. Aynıysa gönderebilirsiniz.")
                     .font(G.body(15, .subheadline)).foregroundStyle(G.muted).multilineTextAlignment(.center)
                 ForEach(prompt.pending, id: \.contact.deviceId) { p in
@@ -133,7 +133,7 @@ struct TrustSheet: View {
                     }
                 }
                 VStack(spacing: 10) {
-                    Button("Doğruladım, gönder") { m.approveTrust() }
+                    Button(prompt.receiving ? "Doğruladım, al" : "Doğruladım, gönder") { m.approveTrust() }
                     .buttonStyle(PrimaryButton()).accessibilityIdentifier("approveFingerprint")
                     Button("Vazgeç") { m.cancelTrust() }.font(G.bold(16)).frame(minHeight: 44)
                 }

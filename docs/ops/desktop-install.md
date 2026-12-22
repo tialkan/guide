@@ -14,9 +14,9 @@ mimari ve en düşük işletim sistemi sürümleri: [../release/platforms.md](..
 ## macOS (arm64, macOS 11+)
 
 ```sh
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing        # GUIDE_0.1.0_macos_arm64.zip: OK
-ditto -x -k GUIDE_0.1.0_macos_arm64.zip ~/Downloads/
-mv ~/Downloads/GUIDE_0.1.0_macos_arm64/GUIDE.app /Applications/
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing        # GUIDE_0.1.1_macos_arm64.zip: OK
+ditto -x -k GUIDE_0.1.1_macos_arm64.zip ~/Downloads/
+mv ~/Downloads/GUIDE_0.1.1_macos_arm64/GUIDE.app /Applications/
 codesign --verify --deep --strict /Applications/GUIDE.app   # ad-hoc imza bütünlüğü
 ```
 
@@ -28,7 +28,7 @@ kapatılmaz (`spctl --master-disable` KULLANMAYIN).
 
 - Anahtarlar Anahtar Zinciri'nde `GUIDE/<profil>` hizmet adıyla tutulur.
 - Profil dizini `~/Library/Application Support/GUIDE` altındadır.
-- Komut satırı istemcisi `guide` zip içindedir: `sudo install -m 0755 GUIDE_0.1.0_macos_arm64/guide /usr/local/bin/guide`.
+- Komut satırı istemcisi `guide` zip içindedir: `sudo install -m 0755 GUIDE_0.1.1_macos_arm64/guide /usr/local/bin/guide`.
 
 **Güncelleme:** Yeni `GUIDE.app` eskisinin üzerine kopyalanır. Profil ve anahtarlar korunur.
 
@@ -42,14 +42,14 @@ Kaldırmadan önce yöneticiden cihazınızı iptal etmesini isteyin.
 
 ## Windows (x86_64, Windows 10+)
 
-1. `GUIDE_0.1.0_windows_x86_64.zip` dosyasını doğrulayın:
-   `Get-FileHash .\GUIDE_0.1.0_windows_x86_64.zip -Algorithm SHA256` sonucunu `SHA256SUMS.txt` ile karşılaştırın.
+1. `GUIDE_0.1.1_windows_x86_64.zip` dosyasını doğrulayın:
+   `Get-FileHash .\GUIDE_0.1.1_windows_x86_64.zip -Algorithm SHA256` sonucunu `SHA256SUMS.txt` ile karşılaştırın.
 2. Zip'i `C:\Program Files\GUIDE\` altına açın (yönetici izni gerekir) veya kullanıcı dizinine açın.
 3. `guide-desktop.exe` dosyasını çalıştırın.
 
 **SmartScreen uyarısı:** "Windows bilgisayarınızı korudu" uyarısı beklenir, çünkü Authenticode
 imzası yoktur. "Ek bilgi" → "Yine de çalıştır" seçilir. SmartScreen'i KAPATMAYIN. Kurum dağıtımı için
-`GUIDE_0.1.0_windows_x86_64.msi` da vardır (wixl ile üretildi, imzasız; Windows'ta kurulumu ÇALIŞTIRILAMADI).
+`GUIDE_0.1.1_windows_x86_64.msi` da vardır (wixl ile üretildi, imzasız; Windows'ta kurulumu ÇALIŞTIRILAMADI).
 İmzalı paket Windows'ta şu komutla üretilip kurum sertifikasıyla imzalanır:
 `wix build packaging\guide-desktop.wxs -d BinDir=. -o GUIDE.msi`
 
@@ -72,11 +72,11 @@ yardımı gösterir. Kontrol için: `busctl --user status org.freedesktop.secret
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-sudo apt install ./guide-desktop_0.1.0_amd64.deb      # bağımlılıkları çözer (Recommends: GL/X11/Wayland, portal, keyring)
+sudo apt install ./guide-desktop_0.1.1_amd64.deb      # bağımlılıkları çözer (Recommends: GL/X11/Wayland, portal, keyring)
 guide-desktop &                                        # veya uygulama menüsü → GUIDE
 ```
 
-`.deb` dışında `.tar.gz` de vardır: `tar xzf GUIDE_0.1.0_linux_x86_64.tar.gz && ./GUIDE_0.1.0_linux_x86_64/guide-desktop`.
+`.deb` dışında `.tar.gz` de vardır: `tar xzf GUIDE_0.1.1_linux_x86_64.tar.gz && ./GUIDE_0.1.1_linux_x86_64/guide-desktop`.
 
 **Güncelleme:** `sudo apt install ./guide-desktop_<yeni>_amd64.deb`.
 **Kaldırma:** `sudo apt remove guide-desktop`. Ardından `rm -rf ~/.local/share/guide` (veya `$XDG_DATA_HOME/guide`) ile profil

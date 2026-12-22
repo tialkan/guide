@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "guide"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "guide-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.22.1",
@@ -2687,7 +2687,7 @@ dependencies = [
 
 [[package]]
 name = "guide-contracts"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "guide-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.22.1",
@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "guide-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "guide-client",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "guide-field"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "guide-client",
  "guide-contracts",
@@ -2750,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "guide-mobile-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "guide-client",
  "guide-contracts",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "guide-pki"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "rcgen 0.14.12",
@@ -2778,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "guide-system"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "guide-client",
@@ -8561,7 +8561,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "libc",

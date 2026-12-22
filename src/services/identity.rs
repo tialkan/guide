@@ -180,6 +180,12 @@ pub async fn create_user(actor: &str, input: NewUser) -> ApiResult<UserView> {
     Ok(user_view(&user))
 }
 
+fn same_roles(a: &[Role], b: &[Role]) -> bool {
+    [Role::User, Role::Admin]
+        .iter()
+        .all(|role| a.contains(role) == b.contains(role))
+}
+
 /// Edit, lock or re-role a user. Any security-relevant change ends the user's sessions.
 pub async fn update_user(actor: &str, id: &str, patch: UserPatch) -> ApiResult<UserView> {
     if let Some(status) = &patch.status
@@ -199,7 +205,13 @@ pub async fn update_user(actor: &str, id: &str, patch: UserPatch) -> ApiResult<U
     let now = now_ms();
     tx(async |_| {
         let Some(user) = auth::find_user(id).await? else { return fail(ApiErr::not_found()) };
-        if user.auth_source == "ldap" && hash.is_some() {
+        // ADR 0005: password, roles and name of a directory account come from the directory; a
+        // change here would last only until the next sync.
+        if user.auth_source == "ldap"
+            && (hash.is_some()
+                || patch.roles.as_ref().is_some_and(|r| !same_roles(r, &user.roles()))
+                || patch.display_name.as_ref().is_some_and(|n| *n != user.display_name))
+        {
             return fail(ApiErr::conflict("ldap_managed"));
         }
         let roles = patch.roles.clone().unwrap_or_else(|| user.roles());

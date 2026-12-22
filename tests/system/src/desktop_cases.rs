@@ -37,6 +37,8 @@ struct Desk {
 
 fn describe(e: &Evt) -> String {
     match e {
+        Evt::ProfileInUse(e) => format!("ProfileInUse({})", e.code),
+        Evt::SenderChanged { id, pending, .. } => format!("SenderChanged({id}, {})", pending.entry.device_name),
         Evt::KeyStoreMissing(m) => format!("KeyStoreMissing({m})"),
         Evt::Step {
             step,
@@ -114,7 +116,7 @@ fn describe(e: &Evt) -> String {
                 .map(|p| (p.entry.device_name.clone(), p.status))
                 .collect::<Vec<_>>()
         ),
-        Evt::Posted { conv } => format!("Posted({conv})"),
+        Evt::Posted { conv, .. } => format!("Posted({conv})"),
         Evt::PostFailed { err } => format!("PostFailed({} {})", err.code, err.detail),
         Evt::Left(c) => format!("Left({c})"),
     }
@@ -479,6 +481,7 @@ async fn flow(
         Cmd::Receive {
             id: tid,
             dir: target.clone(),
+            approvals: vec![],
         },
     );
     let (out, status) = bob
@@ -624,7 +627,7 @@ async fn post(rep: &mut CaseReport, d: &mut Desk, conv: Uuid, text: &str) -> R<(
     d.send("Post", Cmd::Post(msg));
     let r = d
         .until("Posted/TrustNeeded", |e| match e {
-            Evt::Posted { conv: c } if *c == conv => Some(None),
+            Evt::Posted { conv: c, .. } if *c == conv => Some(None),
             Evt::TrustNeeded { msg, pending } => Some(Some((
                 msg.clone(),
                 pending
@@ -644,7 +647,7 @@ async fn post(rep: &mut CaseReport, d: &mut Desk, conv: Uuid, text: &str) -> R<(
         msg.approvals = approvals;
         d.send("Post(onaylı)", Cmd::Post(msg));
         d.until("Posted", |e| {
-            matches!(e, Evt::Posted { conv: c } if *c == conv).then_some(())
+            matches!(e, Evt::Posted { conv: c, .. } if *c == conv).then_some(())
         })
         .await?;
     }

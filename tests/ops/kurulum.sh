@@ -9,6 +9,8 @@ set -euo pipefail
 TAR="$(readlink -f "$1")"; DEPO="$(cd "$(dirname "$0")/../.." && pwd)"
 W="$(mktemp -d)"; chmod 755 "$W"; DATA=/var/lib/guide; OPT=/opt/guide
 mkdir "$W/ham"; tar xzf "$TAR" -C "$W/ham" --strip-components=1
+# 0.1.0 ikilisi arşiv şifrelemeyi ve geri yüklemede cihazları onaya döndürmeyi bilmez; ilgili beklentiler ayrılır.
+grep -aq 'backup:seal-archive' "$W/ham/bin/guide-edge" && YENI=evet || YENI=hayır
 
 ADIM=""
 adim() { ADIM="$1"; printf '\n### %s\n' "$1"; }
@@ -86,14 +88,38 @@ kos bash $OPT/current/ops/rollback.sh --restore-pre-migration; bekle "başka sü
 
 adim "paket ve göç öncesi yedekle geri dönüş"
 kur "$D"; bekle "çıkış" 0 "$RC"
-kos bash $OPT/current/ops/rollback.sh --restore-pre-migration; bekle "geri alma" 0 "$RC"; bekle "sürüm" 9.0.1 "$(surum)"
+[ "$YENI" = evet ] && BEKLENEN=0 || BEKLENEN=23
+kos bash $OPT/current/ops/rollback.sh --restore-pre-migration; bekle "geri alma" "$BEKLENEN" "$RC"; bekle "sürüm" 9.0.1 "$(surum)"
+bekle_hazir; bekle "hazır" evet "$(hazir)"
 
 adim "yedek budama"
 install -d -o guide -g guide $DATA/audit-archive $DATA/checkpoints
-for _ in 1 2 3; do bash $OPT/current/ops/backup.sh --keep 2 >/dev/null; sleep 1; done
-for d in 'guide-*.gbk' 'audit-archive-*.tar.gz' 'checkpoints-*.tar.gz'; do
-  bekle "$d" 2 "$(find $DATA/backups -maxdepth 1 -name "$d" | wc -l)"
-done
+echo '{"seq":1}' > $DATA/audit-archive/period-1-1.jsonl
+if [ "$YENI" = evet ]; then
+  for t in audit-archive checkpoints; do tar -C $DATA -czf "$DATA/backups/$t-20200101T000000Z.tar.gz" "$t"; done # 0.1.0'dan kalan
+  bash $OPT/current/ops/backup.sh --keep 2 >/dev/null; sleep 1
+  tar -tzf $DATA/backups/audit-archive-20200101T000000Z.tar.gz >/dev/null && tamam "eski şifresiz arşiv okunuyor"
+  for _ in 1 2; do bash $OPT/current/ops/backup.sh --keep 2 >/dev/null; sleep 1; done
+  for d in 'guide-*.gbk' 'audit-archive-*.tar.gz.gbk' 'checkpoints-*.tar.gz.gbk'; do
+    bekle "$d" 2 "$(find $DATA/backups -maxdepth 1 -name "$d" | wc -l)"
+  done
+  bekle "şifresiz arşiv" 0 "$(find $DATA/backups -maxdepth 1 -name '*.tar.gz' | wc -l)"
+  adim "denetim arşivi yedek anahtarıyla açılır"
+  ARSIV="$(find $DATA/backups -name 'audit-archive-*.gbk' | sort | tail -n 1)"
+  bekle "izin" 600 "$(stat -c %a "$ARSIV")"
+  kos tar -tzf "$ARSIV"; [ "$RC" -ne 0 ] && tamam "anahtarsız açılmıyor" || hata "arşiv şifresiz"
+  install -d -o guide -g guide "$W/ac"
+  ac() ( set -a; . /etc/guide/guide.env; set +a; cd $DATA; runuser -u guide -- $OPT/current/bin/guide-edge backup:open-archive --in "$ARSIV" --out "$W/ac/arsiv.tar.gz" --key-file "$1" )
+  kos ac /etc/guide/yanlis.key; [ "$RC" -ne 0 ] && [ ! -e "$W/ac/arsiv.tar.gz" ] && tamam "yanlış anahtar reddedildi" || hata "yanlış anahtarla açıldı"
+  kos ac /etc/guide/backup.key; bekle "açma" 0 "$RC"
+  bekle "içerik" "$(cat $DATA/audit-archive/period-1-1.jsonl)" "$(tar -xzOf "$W/ac/arsiv.tar.gz" audit-archive/period-1-1.jsonl)"
+  adim "anahtar yoksa yedek dosyası yazılmaz"
+  ONCEKI="$(find $DATA/backups -type f | wc -l)"
+  kos bash $OPT/current/ops/backup.sh --key-file /etc/guide/yok.key; bekle "anahtar yok" 30 "$RC"
+  bekle "dosya sayısı" "$ONCEKI" "$(find $DATA/backups -type f | wc -l)"
+else
+  echo "ATLANDI  yedek budama ve arşiv şifreleme: paketteki ikili 0.1.1'den eski"
+fi
 
 adim "kaldırıp yeniden kurma, kullanıcı numarası değişir"
 ESKI="$(id -u guide)"; ONCE="$(find $DATA/backups -name 'pre-migrate-*' | wc -l)"

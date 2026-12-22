@@ -675,7 +675,7 @@ pub fn finalize_dist() -> R<()> {
     write(&d.join("SHA256SUMS"), &sums)?;
     let manifest = json!({
         "product": "GUIDE", "version": version(), "generatedAt": now_rfc3339(),
-        "sourceTree": {"algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.* (tests/system tree_digest)", "valueNow": tree.0, "files": tree.1,
+        "sourceTree": {"algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, resources, public, Cargo.*, build.rs (tests/system tree_digest)", "valueNow": tree.0, "files": tree.1,
             "note": "Her paket girdisinin treeDigestAtBuild alanı derleme anındaki özettir; valueNow'dan farklıysa paket eski kaynaktan derlenmiştir."},
         "licenses": "LICENSES/<paket>/THIRD-PARTY.md", "sbom": "SBOM/<paket>.cdx.json (CycloneDX 1.5)",
         "artifacts": entries,

@@ -92,14 +92,8 @@ async fn cleanup_queries_use_the_state_and_purge_indexes(app: Application) {
         .collect();
     let mut plans = Vec::new();
     for (sql, bindings) in statements {
-        let mut query = db::default_connection()
-            .unwrap()
-            .query(db::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
-        for _ in 0..bindings {
-            query = query.bind(0_i64);
-        }
-        for row in query.select().await.unwrap() {
-            plans.push((sql.clone(), row.try_get::<String>("detail").unwrap()));
+        for detail in explain(&sql, bindings).await {
+            plans.push((sql.clone(), detail));
         }
     }
     let scans: Vec<_> = plans
@@ -446,4 +440,133 @@ async fn the_cleanup_command_leaves_hints_to_the_serving_process(app: Applicatio
     assert_eq!(count(pending).await, 1);
     cleanup::run_once().await.unwrap();
     assert_eq!(count(pending).await, 0);
+}
+
+/// The query plan of a captured statement, one line per step.
+async fn explain(sql: &str, bindings: usize) -> Vec<String> {
+    let mut query = db::default_connection()
+        .unwrap()
+        .query(db::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+    for _ in 0..bindings {
+        query = query.bind(0_i64);
+    }
+    let rows = query.select().await.unwrap();
+    rows.iter().map(|row| row.try_get("detail").unwrap()).collect()
+}
+
+/// Makes every new disposal record fail, like a crash or a full disk at that point.
+async fn break_disposal_records() {
+    db::query!(
+        "CREATE TRIGGER test_no_records BEFORE INSERT ON disposal_records BEGIN SELECT RAISE(ABORT, 'test'); END"
+    )
+    .unprepared()
+    .await
+    .unwrap();
+}
+
+async fn repair_disposal_records() {
+    db::query!("DROP TRIGGER test_no_records").unprepared().await.unwrap();
+}
+
+/// Deletion and its evidence are one transaction: when the record cannot be written nothing
+/// counts as deleted, and the next pass records what was really there.
+#[laravel::test(app = node)]
+async fn a_failed_disposal_record_leaves_no_unrecorded_deletion(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let t = create(&alice, &bob, 40_000).await;
+    let sealed = seal(&t, &alice, &bob, &plain(40_000));
+    assert_eq!(upload(&alice, &t, &sealed).await.state, TransferState::Queued);
+    let (_, direct) = crate::messaging::conversation(&alice, "DIRECT", &[&bob], None).await;
+    let set = crate::messaging::devices(&alice, direct.conversation_id).await;
+    let message = crate::messaging::seal(&alice, direct.conversation_id, set.version, &set, "merhaba");
+    crate::messaging::post(&alice, &message).await.expect(201);
+    let (chunks, bytes) = (
+        count("SELECT COUNT(*) FROM chunks").await,
+        count("SELECT SUM(cipher_len) FROM chunks").await,
+    );
+    assert!(chunks > 0 && bytes > 0);
+
+    app.travel(40.days());
+    break_disposal_records().await;
+    let _ = cleanup::run_once().await;
+    assert_eq!(count("SELECT COUNT(*) FROM messages WHERE body IS NULL").await, 0);
+    assert_eq!(count("SELECT COUNT(*) FROM chunks").await, chunks);
+
+    // A restart in between must not forget what the unlinked files were.
+    cleanup::reconcile().await.unwrap();
+    repair_disposal_records().await;
+    cleanup::run_once().await.unwrap();
+    app.travel_back();
+    assert_eq!(count("SELECT COUNT(*) FROM chunks").await, 0);
+    let transfer = "FROM disposal_records WHERE subject_kind = 'transfer'";
+    assert_eq!(count("SELECT COUNT(*) FROM disposal_records").await, 2);
+    for (column, expected) in [("objects", chunks), ("bytes", bytes), ("physical_verified", 1)] {
+        let value = db::default_connection()
+            .unwrap()
+            .query(db::AssertSqlSafe(format!("SELECT {column} {transfer}")))
+            .scalar::<i64>()
+            .await
+            .unwrap();
+        assert_eq!(value, Some(expected), "{column}");
+    }
+    assert_eq!(
+        count("SELECT COUNT(*) FROM disposal_records WHERE subject_kind = 'message' AND physical_verified = 1").await,
+        1
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM audit_events WHERE type IN ('message.purged', 'transfer.disposed')").await,
+        2
+    );
+}
+
+/// A pass that stopped between the deletion and the WAL checkpoint leaves a record without
+/// physical evidence. The next pass completes it, once; nothing else about it can change.
+#[laravel::test(app = node)]
+async fn open_physical_evidence_is_completed_once(app: Application) {
+    let _world = World::new(&app).await;
+    let now = app::services::support::now_ms();
+    db::query!(
+        "INSERT INTO disposal_records (subject_kind, message_id, method, objects, bytes, verified, result, created_at)
+         VALUES ('message', 'm-1', 'sealed message body nulled in place', 1, 10, 1, 'DONE', {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+    let rewrite = db::query!("UPDATE disposal_records SET physical_method = 'x', bytes = 0")
+        .update()
+        .await;
+    assert!(rewrite.is_err(), "only the physical evidence may be added");
+    cleanup::run_once().await.unwrap();
+    assert_eq!(
+        count("SELECT COUNT(*) FROM disposal_records WHERE physical_verified = 1 AND physical_method IS NOT NULL")
+            .await,
+        1
+    );
+    let again = db::query!("UPDATE disposal_records SET physical_method = 'x', physical_verified = 0")
+        .update()
+        .await;
+    assert!(again.is_err(), "completed evidence is final");
+}
+
+/// `GET /transfers` finds a user's rows through the user indexes; the plan is that of the
+/// statement as it ran.
+#[laravel::test(app = node)]
+async fn the_transfer_list_uses_the_user_indexes(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let seen = capture();
+    alice.client.get("/api/v1/transfers").await.expect(200);
+    let (sql, bindings) = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(sql, _)| sql.contains("recipient_user_id = ") && sql.contains("ORDER BY created_at DESC"))
+        .cloned()
+        .expect("list statement");
+    let plan = explain(&sql, bindings).await.join("\n");
+    assert!(
+        plan.contains("transfers_sender_user") && plan.contains("transfers_recipient_user"),
+        "{plan}"
+    );
 }

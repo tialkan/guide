@@ -75,6 +75,18 @@ enum NewChat {
     Group,
 }
 
+/// What continues once the user has confirmed the fingerprints.
+enum TrustFor {
+    Post(Outgoing),
+    Receive { id: Uuid, dir: PathBuf },
+}
+
+struct TrustAsk {
+    then: TrustFor,
+    pending: Vec<PendingTrust>,
+    confirmed: bool,
+}
+
 /// Messages tab state.
 #[derive(Default)]
 struct Chat {
@@ -92,7 +104,6 @@ struct Chat {
     group_title: String,
     picked: std::collections::BTreeSet<Uuid>,
     manage: bool,
-    trust: Option<(Outgoing, Vec<PendingTrust>, bool)>,
     /// Set when showing only the local copy without an edge session.
     offline: Option<String>,
     loaded: bool,
@@ -126,6 +137,9 @@ pub struct App {
     rx: Receiver<Evt>,
     offset: time::UtcOffset,
     keystore_missing: Option<String>,
+    profile_in_use: Option<UiError>,
+    /// Open fingerprint prompts; the first one is on screen.
+    trust: Vec<TrustAsk>,
     step: Option<Step>,
     wiz: Wizard,
     me: Option<(MeView, Info)>,
@@ -176,6 +190,8 @@ impl App {
             rx,
             offset,
             keystore_missing: None,
+            profile_in_use: None,
+            trust: vec![],
             step: None,
             wiz: Wizard {
                 device,
@@ -227,6 +243,7 @@ impl App {
         self.session_ended = false;
         self.banner = None;
         self.chat = Chat::default();
+        self.trust.clear();
         self.directory.clear();
         self.selected = None;
         self.trust_ok = false;
@@ -297,13 +314,18 @@ impl App {
 
     fn handle(&mut self, ev: Evt) {
         match ev {
-            Evt::KeyStoreMissing(s) => self.keystore_missing = Some(s),
+            Evt::KeyStoreMissing(s) => {
+                self.profile_in_use = None;
+                self.keystore_missing = Some(s);
+            }
+            Evt::ProfileInUse(e) => self.profile_in_use = Some(e),
             Evt::Step {
                 step,
                 csr,
                 username,
                 fingerprint,
             } => {
+                self.profile_in_use = None;
                 self.step = Some(step);
                 self.wiz.busy = false;
                 if fingerprint.is_some() && self.wiz.device_fp.is_none() {
@@ -449,6 +471,15 @@ impl App {
                 self.receiving.remove(&id);
                 self.receive_result.insert(id, Err(err));
             }
+            Evt::SenderChanged { id, dir, pending, err } => {
+                self.receiving.remove(&id);
+                self.receive_result.insert(id, Err(err));
+                self.trust.push(TrustAsk {
+                    then: TrustFor::Receive { id, dir },
+                    pending: vec![pending],
+                    confirmed: false,
+                });
+            }
             Evt::Health(h) => self.health = Some(h),
             Evt::WatchEnded(_) => self.session_ended = true,
             Evt::Error(e) => {
@@ -519,9 +550,16 @@ impl App {
             }
             Evt::TrustNeeded { msg, pending } => {
                 self.chat.posting = false;
-                self.chat.trust = Some((msg, pending, false));
+                self.trust.push(TrustAsk {
+                    then: TrustFor::Post(msg),
+                    pending,
+                    confirmed: false,
+                });
             }
-            Evt::Posted { conv } => {
+            Evt::Posted { conv, missed } => {
+                if let Some(note) = missed {
+                    self.banner = Some((Tone::Warn, "Dosya bazı cihazlara ulaşmadı.".into(), note));
+                }
                 self.chat.posting = false;
                 self.chat.post_err = None;
                 if self.chat.selected == Some(conv) {
@@ -891,7 +929,13 @@ impl eframe::App for App {
                         });
                     ui.add_space(10.0);
                 }
-                if let Some(help) = &self.keystore_missing {
+                if let Some(e) = &self.profile_in_use {
+                    card(ui, |ui| {
+                        section_title(ui, "Profil başka bir yerde açık");
+                        ui.label(&e.detail);
+                        ui.label(&e.suggestion);
+                    });
+                } else if let Some(help) = &self.keystore_missing {
                     card(ui, |ui| {
                         section_title(ui, "Korumalı anahtar deposu gerekli");
                         ui.label(help);
@@ -938,6 +982,7 @@ impl eframe::App for App {
                 }
             });
 
+        self.trust_modal(&ctx);
         if self.confirm_close {
             egui::Modal::new(egui::Id::new("close")).show(&ctx, |ui| {
                 ui.set_width(420.0);
@@ -1618,6 +1663,17 @@ impl App {
             .unwrap_or_else(|| format!("cihaz {}", &t.sender_device_id.to_string()[..8]))
     }
 
+    fn receive(&mut self, id: Uuid, dir: PathBuf, approvals: Vec<(Uuid, String)>) {
+        let size = self
+            .inbox
+            .iter()
+            .find(|t| t.transfer_id == id)
+            .map_or(0, |t| t.size_bytes);
+        self.receiving.insert(id, (0, size, Meter::default()));
+        self.receive_result.remove(&id);
+        self.worker.send(Cmd::Receive { id, dir, approvals });
+    }
+
     fn inbox_screen(&mut self, ui: &mut Ui) {
         let journal_ids: Vec<Uuid> = self.journal.iter().map(|e| e.transfer_id).collect();
         card(ui, |ui| {
@@ -1668,10 +1724,7 @@ impl App {
                             if primary(ui, "Kabul et", true)
                                 && let Some(dir) = rfd::FileDialog::new().set_title("Hedef klasör").pick_folder()
                             {
-                                self.receiving
-                                    .insert(t.transfer_id, (0, t.size_bytes, Meter::default()));
-                                self.receive_result.remove(&t.transfer_id);
-                                self.worker.send(Cmd::Receive { id: t.transfer_id, dir });
+                                self.receive(t.transfer_id, dir, vec![]);
                             }
                         } else {
                             let (l, tone) = logic::state_label(t.state);
@@ -2130,7 +2183,6 @@ impl App {
                 self.chat_pane(ui)
             });
         });
-        self.trust_modal(&ui.ctx().clone());
     }
 
     fn chat_list(&mut self, ui: &mut Ui) {
@@ -2570,19 +2622,38 @@ impl App {
 
     #[allow(deprecated)]
     fn trust_modal(&mut self, ctx: &egui::Context) {
-        let Some((msg, pending, ok)) = self.chat.trust.as_mut() else {
+        let Some(TrustAsk {
+            then,
+            pending,
+            confirmed: ok,
+        }) = self.trust.first_mut()
+        else {
             return;
         };
-        let mut close = false;
-        let mut send = None;
+        let (why, yes, no) = match then {
+            TrustFor::Post(_) => (
+                "Mesaj bu konuşmadaki her cihaza ayrı şifrelenir. Aşağıdaki cihazlar yeni veya anahtarı değişmiş. Her parmak izini sahibiyle ayrı bir kanaldan (telefon, yüz yüze) karşılaştırın.",
+                "Onayla ve gönder",
+                "Gönderme",
+            ),
+            TrustFor::Receive { .. } => (
+                "Bu dosyayı gönderen cihazın anahtarı, daha önce onayladığınızdan farklı. Dosya henüz indirilmedi. Yeni parmak izini gönderenle ayrı bir kanaldan (telefon, yüz yüze) karşılaştırın.",
+                "Onayla ve al",
+                "Alma",
+            ),
+        };
+        let (mut close, mut accept) = (false, false);
         egui::Modal::new(egui::Id::new("chat-trust")).show(ctx, |ui| {
             ui.set_width(520.0);
             section_title(ui, "Cihaz parmak izi onayı");
-            ui.label("Mesaj bu konuşmadaki her cihaza ayrı şifrelenir. Aşağıdaki cihazlar yeni veya anahtarı değişmiş. Her parmak izini sahibiyle ayrı bir kanaldan (telefon, yüz yüze) karşılaştırın.");
+            ui.label(why);
             for p in pending.iter() {
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} · {}", p.entry.display_name, p.entry.device_name)).font(FontId::new(14.0, theme::bold())));
+                    ui.label(
+                        RichText::new(format!("{} · {}", p.entry.display_name, p.entry.device_name))
+                            .font(FontId::new(14.0, theme::bold())),
+                    );
                     match p.status {
                         TrustStatus::Changed => badge(ui, "Anahtar değişti", Tone::Err),
                         _ => badge(ui, "Yeni cihaz", Tone::Warn),
@@ -2590,31 +2661,48 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     assets::show_icon(ui, "fingerprint", 18.0);
-                    ui.label(RichText::new(logic::group_fingerprint(&p.entry.fingerprint)).font(FontId::monospace(13.0)).color(INK));
+                    ui.label(
+                        RichText::new(logic::group_fingerprint(&p.entry.fingerprint))
+                            .font(FontId::monospace(13.0))
+                            .color(INK),
+                    );
                 });
                 if let Some(old) = &p.stored {
-                    ui.label(RichText::new(format!("Önceki: {}", logic::group_fingerprint(old))).font(FontId::monospace(12.0)).color(MUTED));
+                    ui.label(
+                        RichText::new(format!("Önceki: {}", logic::group_fingerprint(old)))
+                            .font(FontId::monospace(12.0))
+                            .color(MUTED),
+                    );
                 }
             }
             ui.separator();
             ui.checkbox(ok, "Bu parmak izlerinin hepsini ayrı kanaldan doğruladım.");
             ui.horizontal(|ui| {
-                if primary(ui, "Onayla ve gönder", *ok) {
-                    let mut m = msg.clone();
-                    m.approvals.extend(pending.iter().map(|p| (p.entry.device_id, p.entry.fingerprint.clone())));
-                    send = Some(m);
-                }
-                if secondary(ui, "Gönderme", true) {
-                    close = true;
-                }
+                accept = primary(ui, yes, *ok);
+                close = secondary(ui, no, true);
             });
         });
-        if let Some(m) = send {
-            self.chat.trust = None;
-            self.chat.posting = true;
-            self.worker.send(Cmd::Post(m));
-        } else if close {
-            self.chat.trust = None;
+        if accept || close {
+            let ask = self.trust.remove(0);
+            if accept {
+                self.confirm_trust(ask);
+            }
+        }
+    }
+
+    /// Continue what the prompt interrupted, with exactly the fingerprints that were on screen.
+    fn confirm_trust(&mut self, ask: TrustAsk) {
+        let approved = ask
+            .pending
+            .into_iter()
+            .map(|p| (p.entry.device_id, p.entry.fingerprint));
+        match ask.then {
+            TrustFor::Post(mut m) => {
+                m.approvals.extend(approved);
+                self.chat.posting = true;
+                self.worker.send(Cmd::Post(m));
+            }
+            TrustFor::Receive { id, dir } => self.receive(id, dir, approved.collect()),
         }
     }
 }
@@ -2660,6 +2748,58 @@ mod tests {
         assert!(a.receiving.is_empty() && a.receive_result.is_empty());
         assert!(a.health.is_none() && a.file.is_none());
         assert_eq!(a.unfinished(), 0);
+    }
+
+    #[test]
+    fn a_changed_sender_key_asks_before_the_file_is_received() {
+        let (mut a, mut cmds) = app();
+        let (id, device) = (Uuid::new_v4(), Uuid::new_v4());
+        let ask = |a: &mut App| {
+            a.handle(Evt::SenderChanged {
+                id,
+                dir: "indirilenler".into(),
+                pending: PendingTrust {
+                    entry: DirectoryEntry {
+                        user_id: id,
+                        display_name: "Ayşe".into(),
+                        device_id: device,
+                        device_name: "Mac".into(),
+                        key_version: 1,
+                        sign_public_key: String::new(),
+                        wrap_public_key: String::new(),
+                        fingerprint: "yeni".into(),
+                    },
+                    status: TrustStatus::Changed,
+                    stored: Some("eski".into()),
+                },
+                err: UiError::msg("parmak izi değişti"),
+            });
+        };
+        a.receiving.insert(id, (0, 1, Meter::default()));
+        ask(&mut a);
+        assert!(a.receiving.is_empty() && matches!(a.receive_result.get(&id), Some(Err(_))));
+        assert!(cmds.try_recv().is_err(), "nothing continues without the user");
+        let ask_open = a.trust.remove(0);
+        a.confirm_trust(ask_open);
+        let Ok(Cmd::Receive { id: got, approvals, .. }) = cmds.try_recv() else {
+            panic!("alım sürmedi")
+        };
+        assert_eq!((got, approvals), (id, vec![(device, "yeni".to_owned())]));
+        ask(&mut a);
+        a.handle(Evt::LoggedOut);
+        assert!(a.trust.is_empty());
+    }
+
+    #[test]
+    fn a_partly_shared_file_names_the_missed_devices() {
+        let (mut a, _cmds) = app();
+        a.chat.posting = true;
+        a.handle(Evt::Posted {
+            conv: Uuid::new_v4(),
+            missed: Some("Ayşe (Telefon)".into()),
+        });
+        assert!(!a.chat.posting);
+        assert!(a.banner.is_some_and(|(_, _, note)| note.contains("Ayşe (Telefon)")));
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::api::{ApiClient, DeviceKeysView};
 use crate::error::{ClientError, PendingTrust, Result};
 use crate::fsutil::now_rfc3339;
 use crate::localstore::{LocalRecord, LocalState, LocalStore, SenderTrust, StoredMessage};
-use crate::profile::{TrustStatus, TrustStore, TrustedDevice};
+use crate::profile::{TrustStatus, TrustStore};
 
 /// The edge calls messaging needs (implemented by [`ApiClient`]; faked in tests).
 pub trait MessageApi: Send + Sync {
@@ -99,15 +99,7 @@ pub fn check_devices(trust_path: &Path, devices: &[DirectoryEntry], me: &Me<'_>,
             .iter()
             .any(|(d, fp)| *d == e.device_id && *fp == e.fingerprint)
         {
-            store.devices.insert(
-                e.device_id,
-                TrustedDevice {
-                    user_id: e.user_id,
-                    key_version: e.key_version,
-                    fingerprint: e.fingerprint.clone(),
-                    confirmed_at: now_rfc3339(),
-                },
-            );
+            store.confirm(e.device_id, e.user_id, e.key_version, e.fingerprint.clone());
             changed = true;
         } else {
             let stored = store.devices.get(&e.device_id).map(|t| t.fingerprint.clone());
@@ -205,7 +197,7 @@ impl SyncReport {
     }
 }
 
-fn sender_trust(trust: &TrustStore, my_device: Uuid, device: Uuid, fp: &str) -> SenderTrust {
+pub(crate) fn sender_trust(trust: &TrustStore, my_device: Uuid, device: Uuid, fp: &str) -> SenderTrust {
     if device == my_device {
         return SenderTrust::Known;
     }

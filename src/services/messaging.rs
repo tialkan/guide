@@ -894,7 +894,9 @@ pub async fn purge_expired_reads() -> ApiResult<u64> {
 
 /// Messages whose ciphertext can go: TTL passed, or every device that can still receive it
 /// (active device of an active current member) acknowledged it.
-pub async fn purge_due() -> ApiResult<Vec<(String, i64, &'static str)>> {
+/// Body, disposal record and audit event change in one transaction per message; the worker adds
+/// the physical evidence after the WAL checkpoint. Returns how many bodies were purged.
+pub async fn purge_due() -> ApiResult<usize> {
     let now = now_ms();
     let rows = db::query!(
         "SELECT m.id, m.size_bytes, CASE WHEN m.expires_at <= {now} THEN 'TTL_EXPIRED' ELSE 'ALL_ACKED' END AS reason
@@ -908,46 +910,29 @@ pub async fn purge_due() -> ApiResult<Vec<(String, i64, &'static str)>> {
     )
     .select()
     .await?;
-    let mut purged = Vec::new();
+    let mut purged = 0;
     for row in rows {
         let (id, size, reason): (String, i64, String) =
             (row.try_get("id")?, row.try_get("size_bytes")?, row.try_get("reason")?);
-        let reason: &'static str = if reason == "TTL_EXPIRED" {
-            "TTL_EXPIRED"
-        } else {
-            "ALL_ACKED"
-        };
-        let done = tx(async |_| {
+        purged += tx(async |_| {
             let changed = db::query!(
                 "UPDATE messages SET body = NULL, purged_at = {now}, purge_reason = {reason} WHERE id = {id} AND body IS NOT NULL"
             )
             .update()
             .await?;
-            Ok(changed == 1)
-        })
-        .await?;
-        if done {
-            purged.push((id, size, reason));
-        }
-    }
-    Ok(purged)
-}
-
-/// Disposal evidence for purged messages, written after the WAL checkpoint.
-pub async fn record_purged(purged: &[(String, i64, &'static str)], physical: bool) -> ApiResult<()> {
-    let now = now_ms();
-    let method = crate::transfers::cleanup::PHYSICAL_METHOD;
-    tx(async |_| {
-        for (id, size, reason) in purged {
+            if changed != 1 {
+                return Ok(0);
+            }
             db::query!(
-                "INSERT INTO disposal_records (subject_kind, message_id, method, objects, bytes, verified, result, physical_method, physical_verified, created_at)
-                 VALUES ('message', {id}, 'sealed message body nulled in place', 1, {size}, 1, 'DONE', {method}, {physical}, {now})"
+                "INSERT INTO disposal_records (subject_kind, message_id, method, objects, bytes, verified, result, created_at)
+                 VALUES ('message', {id}, 'sealed message body nulled in place', 1, {size}, 1, 'DONE', {now})"
             )
             .insert()
             .await?;
-            audit::append(Event::new("message.purged").reason(*reason)).await?;
-        }
-        Ok(())
-    })
-    .await
+            audit::append(Event::new("message.purged").reason(reason.as_str())).await?;
+            Ok(1)
+        })
+        .await?;
+    }
+    Ok(purged)
 }

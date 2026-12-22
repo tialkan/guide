@@ -77,7 +77,7 @@
 |---|---|---|---|---|
 | audit_events | seq, at, type, transfer_ref, actor_ref, event (JCS: seq, at, type, result, nodeId, actorRef, deviceRef, transferRef, reasonCode), prev_hash, hash | Evet (takma kimlik: tam UUID'ler) | Açık. Zincir özetli. Dosya adı, ham IP, anahtar ve belirteç yazılmaz. | Ekleme-yalnız. `audit_retention_days` (varsayılan 1095 gün) dolunca imzalı dönem kapanışıyla `<data_dir>/audit-archive/` altına taşınır (ADR 0010). |
 | checkpoints | seq, head_hash, signature, key_id, created_at | Hayır | İmzalı | Süresiz. Ayrıca `<data_dir>/checkpoints/*.json` dosyalarına yazılır. |
-| disposal_records | subject_kind (`transfer`/`message`), transfer_id, message_id, method, objects, bytes, verified, result, physical_method, physical_verified, created_at | Dolaylı (aktarım ya da mesaj kimliği) | Açık | `disposal_retention_days` (varsayılan ve alt sınır 1095 gün), sonra işçi siler. Alt sınır kurumla doğrulanacak (Yönetmelik m.7/3). |
+| disposal_records | subject_kind (`transfer`/`message`), transfer_id, message_id, method, objects, bytes, verified, result, physical_method, physical_verified, created_at | Dolaylı (aktarım ya da mesaj kimliği) | Açık | `disposal_retention_days` (varsayılan ve alt sınır 1095 gün), sonra işçi siler. Kayıt silmeyle aynı işlemde yazılır; fiziksel kanıt alanları WAL kesmesinden sonra bir kez tamamlanır (göç 000800). Alt sınır kurumla doğrulanacak (Yönetmelik m.7/3). |
 | audit_periods | first_seq, last_seq, last_hash, archive_sha256, signature, key_id, closed_at | Hayır | İmzalı | Ekleme-yalnız, süresiz |
 | retention_permits | kind, cutoff | Hayır | Açık | Yalnız süre temizliği sırasında var olan izin satırı |
 

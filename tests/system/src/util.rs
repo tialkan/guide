@@ -111,10 +111,14 @@ pub fn list_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Source tree digest (no VCS in this workspace): SHA-256 over sorted "path\0sha\n" lines of
-/// the sources that make up the system under test.
+/// the sources that make up the system under test. Same algorithm as
+/// `xtask/src/util.rs::tree_digest_of`; panel files (`resources`, `public`) count whatever their
+/// type: they are compiled into the edge.
 pub fn tree_digest(root: &Path) -> R<(String, usize)> {
     let mut lines = vec![];
-    let mut roots: Vec<PathBuf> = vec!["src".into(), "database".into(), "tests".into(), "crates".into()];
+    let mut roots: Vec<PathBuf> = ["src", "database", "tests", "crates", "resources", "public"]
+        .map(PathBuf::from)
+        .to_vec();
     roots.retain(|r| root.join(r).exists());
     for top in ["Cargo.toml", "Cargo.lock", "build.rs"] {
         if root.join(top).exists() {
@@ -125,9 +129,12 @@ pub fn tree_digest(root: &Path) -> R<(String, usize)> {
         for f in list_files(&root.join(&r)) {
             let rel = r.join(&f);
             let s = rel.to_string_lossy();
-            if s.contains("/target/")
-                || !(s.ends_with(".rs") || s.ends_with(".toml") || s.ends_with(".sql") || s.ends_with(".json"))
-            {
+            let hidden = f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            let counted = match r.to_str() {
+                Some("resources" | "public") => !hidden,
+                _ => [".rs", ".toml", ".sql", ".json"].iter().any(|e| s.ends_with(e)),
+            };
+            if s.contains("/target/") || !counted {
                 continue;
             }
             lines.push(format!("{s}\0{}\n", sha256_file(&root.join(&rel))?));

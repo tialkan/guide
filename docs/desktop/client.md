@@ -12,7 +12,8 @@ Kod: `crates/guide-client` (kütüphane `guide_client`, ikili `guide`). Masaüst
 |---|---|
 | `config.json` | edge adresi, CA yolu, kullanıcı/cihaz kimliği, anahtar sürümü, cihaz anahtar parmak izi (açık; onay ekranı Anahtar Zinciri'ne dokunmadan gösterir) |
 | `device.csr.pem`, `device.crt.pem` | TLS CSR ve cihaz sertifikası: yaprak + ara (issuing) CA; kök sunulmaz (açık veri) |
-| `trust.json` | TOFU alıcı parmak izi deposu |
+| `trust.json` | TOFU parmak izi deposu (alıcılar, mesaj ve dosya gönderenler) |
+| `profile.lock` | profil başına tek süreç kilidi (içeriksiz; işletim sistemi kilidi) |
 | `journal.json` | alma günlüğü: transferId, hedef dizin, aşama, imzalı makbuz |
 | `tmp/send-<id>/` | göndericinin şifreli parça kopyası (`NNNNNN.chunk`, `envelope.json`, `state.json`) |
 
@@ -21,6 +22,12 @@ yalnız `KeyStore` arkasında, macOS'ta Anahtar Zinciri'nde (`security-framework
 Linux'ta Secret Service, Windows'ta Kimlik Bilgisi Yöneticisi kullanılır. Korumalı depo yoksa istemci açık metne düşmez, hata ve kurulum yardımı verir.
 Bellek içi depo yalnız `#[cfg(test)]` ve `tests/` içinde tanımlıdır; üretim ikilisi seçemez.
 Erişim JWT'si yalnız bellekte, yalnız `Authorization` başlığında (HTTP ve WS yükseltmesi); URL'ye/loga girmez.
+
+**Tek süreç.** Masaüstü uygulaması çalıştığı sürece, CLI de `health` dışındaki her komut boyunca `Profile::lock` ile
+profil kilidini tutar. Süreç nasıl biterse bitsin işletim sistemi kilidi bırakır; dosyanın kalması bir şey ifade etmez.
+CLI en çok 5 sn bekler, sonra `PROFILE_IN_USE` ile çıkar; masaüstü durumu ekranda söyler ve kilit boşalınca kendiliğinden
+sürer. `guide watch` çalışırken aynı profille başka komut verilemez. `Guide::open` kilit almaz: mobil uygulamalar tek
+süreçtir, test araçları da aynı profili bilerek birkaç süreçte açar.
 
 ## İlk kurulum (CLI)
 
@@ -42,7 +49,7 @@ guide --profile alice whoami
 guide --profile alice directory
 guide --profile alice send --to <cihazId|ad> [--trust] [--trust-new-key] dosya.bin
 guide --profile bob inbox
-guide --profile bob receive <transferId> --dir ~/İndirilenler    |   reject <id>
+guide --profile bob receive <transferId> --dir ~/İndirilenler [--trust-new-key <parmak izi>]    |   reject <id>
 guide --profile bob watch --auto-accept --dir ~/İndirilenler      # kabul testleri
 guide --profile alice status <id> | cancel <id> | outbox | resume | health | logout
 ```
@@ -56,19 +63,31 @@ guide --profile alice status <id> | cancel <id> | outbox | resume | health | log
 → TOFU (ilk görüşte ve değişimde açık onay; dizin parmak izi anahtarlarla yeniden hesaplanır)
 → disk kontrolü → `POST /transfers` (Idempotency-Key) → `Header` (`random_nonce_prefix`)
 → tek geçiş, 1 MiB tampon, `Sealer` → `tmp/send-<id>` (0600, fsync) → `finish` → `PUT envelope`
-→ döngü: `NEGOTIATING`/`DIRECT` ve `DirectTransport` yok → `POST route {CONNECT_FAILED|PROGRESS_TIMEOUT}`;
+→ döngü: `NEGOTIATING`/`DIRECT` ve doğrudan yol yok → `POST route {CONNECT_FAILED|PROGRESS_TIMEOUT}`;
 `UPLOADING` → `storedChunks`'ta olmayan parçalar spool'dan (zarf özetiyle denetlenerek) yüklenir → `commit`
 → `QUEUED` → spool silinir. Yeniden şifreleme yok; spool kaybında aktarım iptal edilip yeni gönderim istenir.
 
 **Alma** — durum/hedef/TTL kontrolü → zarf + başlık edge kaydıyla karşılaştırılır → gönderici anahtarı
-`/devices/{id}/keys/{v}` → journal `DOWNLOADING` → `lease download` (5 sn'de yenilenir; yenileme başarısızsa
+`/devices/{id}/keys/{v}`, parmak izi `trust.json` ile karşılaştırılır (aşağıda) → journal `DOWNLOADING` → `lease download` (5 sn'de yenilenir; yenileme başarısızsa
 indirme durur) → `Opener` ile sıralı doğrulama, hedef dizinde `.guide-<id>.part` (0600) → `finish` + fsync
 → journal `VERIFIED` → durum/TTL yeniden okunur → `link(2)` ile çakışmasız yayın (`ad (1).ext`, var olanın
 üzerine yazmaz, hedefteki sembolik bağlantıyı izlemez; hedef dizin bağlantı olamaz) → imzalı makbuz journal'a
 (`PUBLISHED`) → `POST receipt` → `RECEIPT_SENT`. Makbuz gönderilemezse durum
-**"Kaydedildi, teslim onayı alınamadı"**; `guide resume` dosyayı (boyut + tüm dosya SHA-256) doğrulayıp
-aynı makbuz baytlarını yeniden gönderir; inode eşleşmesiyle ikinci kopya oluşmaz. Doğrulama hatasında
+**"Kaydedildi, teslim onayı alınamadı"**; `guide resume` aynı
+makbuz baytlarını yeniden gönderir. Makbuz dosyanın o anda doğrulanıp kaydedildiğini söyler; dosya sonradan taşınmış ya da
+silinmiş olsa da gönderilir. Inode eşleşmesiyle ikinci kopya oluşmaz. Doğrulama hatasında
 geçici dosya silinir, yayın ve makbuz yok.
+
+**Gönderenin anahtarı:** mesajlardaki güven modeliyle aynıdır. Onaylı iz: alım sürer. İlk kez görülen cihaz: alım sürer,
+iz kendiliğinden onaylanmaz (`ReceiveOutcome::sender_trust = New`). Onaylanandan farklı iz: hiçbir şey indirilmeden
+`ClientError::SenderKeyChanged(PendingTrust)` döner, aktarım kuyrukta kalır. Kullanıcı eski ve yeni izi görür; onaylarsa
+`receive_approved(id, dir, &[(cihaz, iz)])` yalnız o iz için sürer ve izi `trust.json`'a yazar.
+
+**Sohbette dosya paylaşımı:** `share_file_in_conversation` her alıcı cihaz için ayrı aktarım açar. Ulaşılamayan cihaz
+diğerlerini durdurmaz: aktarımı iptal edilir ve `SharedFile::missed` içinde döner. Başka hiçbir üyeye ulaşmadıysa ya da
+mesaj gönderilemediyse açılan bütün aktarımlar iptal edilir ve hata döner. Bağlantı yokken iptal edilemeyenler
+`tmp/send-<id>/` boş dizini olarak işaretlenir, bağlantı gelince (`resume`, `watch`) iptal edilir.
+Paylaşım sürerken aktarımları `tmp/share-<id>.json` tutar; uygulama mesajı göndermeden kapanırsa sonraki açılışta hepsi iptal edilir.
 
 **Gerçek zamanlı** — `wss://<edge>/api/v1/ws`, `Authorization: Bearer`, ilk ileti `presence.ready`.
 `transfer.available/changed` yalnız ipucu: durum her zaman `GET /transfers/{id}` ile okunur. Her bağlanışta
@@ -103,6 +122,8 @@ WS pompası onu beklemez. Bağlantı koparsa edge üzerinden süren indirme biti
 
 Kurulum (ağsız): `Profile::open`, `Guide::init`, `Guide::ensure_tls_csr`, `Guide::import_cert`, `os_keystore`.
 Kayıt (ADR 0005): `enroll_csr` → `poll_enrollment` / `wait_enrollment` → (APPROVED) sertifika kurulur; `enrollment_pending`; `renew_certificate`.
+Kayıt isteği bir kez gönderilir, yinelenmez: edge isteği kabul edince kod harcanır. Yanıt alınamazsa
+`ENROLLMENT_UNCONFIRMED` döner ve kullanıcıya yöneticiden yeni kod istemesi söylenir.
 Oturum: `Guide::open(profile, store).await`, `.with_progress(sink)`, `enroll` (elle akış), `login`, `logout`, `whoami`, `device_fingerprint`, `tls_config`.
 
 **Sertifika yenileme ve yanıt kaybı (ADR 0008).** Edge yeni sertifikayı keserken aynı işlemde cihaz bağını
@@ -113,14 +134,14 @@ istemci sertifikası olmadan `POST /devices/certificate/recover` ile aynı CSR i
 Bekleyen aday varken yeni CSR üretilmez, önce kurtarma denenir. `Guide::open` CSR'lı adayı silmez (kurtarma için
 saklar); sertifika adayla eşleşiyorsa adayı terfi ettirir. Pencere kaçtıysa veya yönetici cihazı iptal ettiyse
 **yeniden kayıt**: `Guide::reenroll(code, user, password, device_name)` / `guide enroll --reenroll --code .. --user ..`
-eski TLS anahtarını, sertifikayı, CSR'ı, oturumu ve bekleyen yenilemeyi atar, yeni cihaz anahtarları üretir (eski
-anahtarlar yerel geçmiş için `device-keys-previous` öğesinde kalır) ve yeni kayıt açar; yönetici yeni izi karşılaştırır.
+eski TLS anahtarını, sertifikayı, CSR'ı, oturumu ve bekleyen yenilemeyi atar, yeni cihaz anahtarları üretir (eskileri
+silinir; yerel geçmişin kendi anahtarı `local-store-key` kalır) ve yeni kayıt açar; yönetici yeni izi karşılaştırır.
 Kanıt: T02 (yanıt kaybı ve yeniden kayıt kolları), edge `issuing_ca::e06_lost_renewal_response_is_recovered_idempotently`,
 istemci `pending_renewal_candidate_is_kept_for_recovery`. REJECTED yoklamasında `deviceId` ve iz config'ten silinir (sihirbaz 2. adıma döner).
 Gönder: `directory`, `resolve_recipient`, `trust_status` (onay ekranı için New/Known/Changed), `send_file(entry, TrustDecision, path)`, `drive_upload(id)`, `cancel`, `outbox`.
-Al: `inbox`, `receive(id, dir)`, `reject`, `status`, `journal()` (`JournalEntry::status_text`), `resume` (yarım kalan bütün alımlar ve gönderimler).
+Al: `inbox`, `receive(id, dir)`, `receive_approved(id, dir, onaylar)`, `reject`, `status`, `journal()` (`JournalEntry::status_text`), `resume` (yarım kalan bütün alımlar ve gönderimler).
 Canlı: `watch(Option<dir>)` (uzun süreli görev; iptal için tokio görevini durdurun).
-P2P: `with_p2p(P2pConfig)` yerleşik WebRTC motoru (CLI ve masaüstü varsayılan açık; `GUIDE_P2P=off` kapatır) ya da `with_direct_transport(Arc<dyn DirectTransport>)` özel motor. Ayrıntı: `docs/desktop/p2p.md`.
+P2P: `with_p2p(P2pConfig)` yerleşik WebRTC motoru (CLI ve masaüstü varsayılan açık; `GUIDE_P2P=off` kapatır). Ayrıntı: `docs/desktop/p2p.md`.
 
 Kurum P2P politikası (ADR 0009, F-27): istemci her doğrudan denemeden önce `GET /me` yanıtındaki `p2pPolicy {allowedCidrs, allowMdns, version}` alanını okur ve `P2pConfig::apply_policy` ile uygular. Aday süzgeci ve seçili çift özel adres, tünel olmayan arayüz **ve** politika listesi koşullarının hepsini arar; iki uçtan biri listede değilse `CONNECT_FAILED` → TCP. Politika yoksa (eski edge, hata) P2P denenmez. mDNS yalnız politikadaki `allowMdns` ile belirlenir. Sayfalı liste: `Api::list_transfers_page(dir, state, cursor, limit)` (F-15).
 İlerleme: `Progress::{Sealing, Uploading, Downloading, State, RouteFallback, Published, ReceiptSent, ReceiptPending, Event, Reconnecting, DirectPath}`
@@ -140,10 +161,10 @@ Gerçek edge'e karşı istemci testi: `tests/system/tests/client.rs`.
 - **Yeniden mühürleme kuralı:** `409 conversation_version`/`recipients_mismatch` → cihazlar yeniden okunur, TOFU yeniden çalışır, **yeni messageId** ile mühürlenir (sözleşme: aynı id + farklı gövde → 409). Başka 409 → bir kez yeni id. En çok iki yeniden mühürleme. Ağ yeniden denemesi aynı baytları gönderir (aynı id + aynı gövde → 200).
 - **Grup TOFU:** tüm yeni/değişen cihazlar `ClientError::TrustRequired(Vec<PendingTrust>)` ile birlikte döner; onay (cihaz, parmak izi) çiftine bağlıdır. Kendi cihazın dizin kaydı yerel anahtarla karşılaştırılır. Onaylanmayan cihaz atlanmaz (edge tam küme ister), mesaj gönderilmez.
 - **Gelen:** gönderen anahtarı `/devices/{id}/keys/{v}`; parmak izi güven deposuyla karşılaştırılır (Known/New/Changed olarak saklanır, otomatik onaylanmaz). Doğrulanamayan mesaj yerelde `Failed` olarak işaretlenir, ack edilmez, yeniden denenmez. Okunmamış sayısı yereldir.
-- **Yerel şifreli depo** `profil/local.enc`: satır başına AES-256-GCM (anahtar KeyStore'da `local-store-key`), mesaj içeriği, konuşma görünümü ve aktarım üst verisi (dosya adı, karşı taraf). Edge'e dosya adı gönderilmez.
+- **Yerel şifreli depo** `profil/local.enc`: satır başına AES-256-GCM (anahtar KeyStore'da `local-store-key`), mesaj içeriği, konuşma görünümü ve aktarım üst verisi (dosya adı, karşı taraf). Edge'e dosya adı gönderilmez. Dosyaya yalnız ekleme yapılır; açılışta, yerini yenisi almış satırlar en az 64 ve toplamın dörtte biri kadarsa dosya yeniden yazılır: güncel durum yeni rastgele nonce'larla mühürlenir, geri açılıp karşılaştırılır, geçici dosya + fsync + yeniden adlandırma ile yerine konur. Mesaj silinmez. Okunamayan satır varsa dosyaya dokunulmaz (yarım kalmış son ekleme hariç). Ekleme ve yeniden yazma `local.enc.lock` ile sıralanır.
 - **İki aşamalı gönderim:** `begin_send` (kimlik hemen, `Progress::SendStarted`) + `finish_send`.
 - **Devam eden indirme:** doğrulanmış parçalar şifreli olarak `tmp/recv-<id>/sealed.bin`'e eklenir; yeniden denemede yeni bir `Opener`'dan geçirilerek `.part` yeniden kurulur, yalnız kalan parçalar indirilir. Geçici disk ~2× dosya boyutu (guide-crypto'ya "doğrulanmış düz metin önekinden devam" API'si eklenirse kalkar).
 - **Bütünlük bildirimi:** edge kaynaklı doğrulama hatasında `POST /transfers/{id}/reject {expectedVersion, reason:"INTEGRITY_FAILED"}` (en iyi çaba).
 - `ClientError::DevicePending` (403 `*pending*`), `suggestion_for(Surface::Cli|Gui)`.
-- F-10: Linux Secret Service (zbus, saf Rust) ve Windows Credential Manager (`keyring` 3.6, cfg ile); sırlar 2048 baytlık parçalara bölünür; servis yoksa açık metne düşülmez.
+- F-10: Linux Secret Service (zbus, saf Rust) ve Windows Credential Manager (`keyring` 3.6, cfg ile); sırlar 2048 baytlık parçalara bölünür. Yeni değer önce kullanılmayan parça adlarına yazılıp geri okunur, sonra başlık değişir, en son eski parçalar silinir; yarıda kalan yazma eski anahtarı bozmaz. Servis yoksa açık metne düşülmez.
 - CLI: `guide chat list|new --with|group --title --members|send <konuşma> "metin" [--file] [--reply-to] [--trust cihaz=iz]|read|members [--add|--remove]|leave`, `--json`.

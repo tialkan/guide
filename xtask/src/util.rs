@@ -153,9 +153,15 @@ pub fn list_files(dir: &Path) -> Vec<PathBuf> {
 /// Same algorithm as `tests/system/src/util.rs::tree_digest` (acceptance `treeDigest`), so a
 /// package manifest and an acceptance run can be compared to the same source revision.
 pub fn tree_digest() -> R<(String, usize)> {
-    let root = root();
+    tree_digest_of(&root())
+}
+
+/// Panel files (`resources`, `public`) count whatever their type: they are compiled into the edge.
+fn tree_digest_of(root: &Path) -> R<(String, usize)> {
     let mut lines = vec![];
-    let mut roots: Vec<PathBuf> = vec!["src".into(), "database".into(), "tests".into(), "crates".into()];
+    let mut roots: Vec<PathBuf> = ["src", "database", "tests", "crates", "resources", "public"]
+        .map(PathBuf::from)
+        .to_vec();
     roots.retain(|r| root.join(r).exists());
     for top in ["Cargo.toml", "Cargo.lock", "build.rs"] {
         if root.join(top).exists() {
@@ -166,9 +172,12 @@ pub fn tree_digest() -> R<(String, usize)> {
         for f in list_files(&root.join(&r)) {
             let rel = r.join(&f);
             let s = rel.to_string_lossy();
-            if s.contains("/target/")
-                || !(s.ends_with(".rs") || s.ends_with(".toml") || s.ends_with(".sql") || s.ends_with(".json"))
-            {
+            let hidden = f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            let counted = match r.to_str() {
+                Some("resources" | "public") => !hidden,
+                _ => [".rs", ".toml", ".sql", ".json"].iter().any(|e| s.ends_with(e)),
+            };
+            if s.contains("/target/") || !counted {
                 continue;
             }
             lines.push(format!("{s}\0{}\n", sha256_file(&root.join(&rel))?));
@@ -309,4 +318,38 @@ pub fn host_triple() -> &'static str {
 
 pub fn read_json(p: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_digest_covers_the_panel_files() {
+        let dir = std::env::temp_dir().join(format!("xtask-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let digest = || tree_digest_of(&dir).unwrap_or_else(|_| panic!("digest"));
+        put("src/lib.rs", "a");
+        let mut last = digest();
+        for (path, text) in [
+            ("resources/views/panel/login.html", "a"),
+            ("resources/views/panel/login.html", "b"),
+            ("public/assets/guide.css", "a"),
+            ("public/assets/textures/zemin.webp", "a"),
+        ] {
+            put(path, text);
+            let now = digest();
+            assert_ne!(now.0, last.0, "{path}");
+            last = now;
+        }
+        put("public/.DS_Store", "a");
+        put("src/notes.md", "a");
+        assert_eq!(digest(), last, "neither is part of the build");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

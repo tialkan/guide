@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use guide_client::journal::Stage;
+use guide_client::localstore::SenderTrust;
 use guide_client::p2p::P2pConfig;
-use guide_client::{Guide, Progress, TrustDecision};
-use guide_contracts::Route;
+use guide_client::profile::{TrustStore, TrustedDevice};
+use guide_client::{ClientError, Guide, Profile, Progress, TrustDecision};
+use guide_contracts::{EnrollmentState, Route, TransferState};
 use guide_system::admin::Admin;
 use guide_system::edge::Edge;
 use guide_system::util::{list_files, sha256_file, write_synthetic};
@@ -25,6 +28,7 @@ struct World {
     files: PathBuf,
     bob_device: Uuid,
     bob_user: Uuid,
+    carol_user: Uuid,
     admin: Admin,
 }
 
@@ -199,6 +203,224 @@ async fn queued_transfer_during_a_direct_receive(w: &World) {
     assert_eq!(std::fs::metadata(&store).unwrap().len(), before);
 }
 
+/// A file goes through the same trust store as a message: a first-seen sender passes and is marked,
+/// a changed key stops the receive until exactly the new fingerprint is approved.
+async fn a_changed_sender_key_stops_the_receive(w: &World) {
+    let (alice, _) = w.guide("alice").await;
+    let (bob, _) = w.guide("bob").await;
+    let trust = bob.profile.trust_path();
+    let _ = std::fs::remove_file(&trust);
+    let src = w.source("anahtar.bin", 300_000);
+    let first = bob
+        .receive(w.send(&alice, &src).await, &w.dest("ilk-gorulen"))
+        .await
+        .unwrap();
+    assert_eq!(first.sender_trust, Some(SenderTrust::New));
+    assert!(!trust.exists(), "ilk görülen anahtar kendiliğinden onaylanmaz");
+
+    let device = alice.config.device_id.unwrap();
+    let mut store = TrustStore::default();
+    store.devices.insert(
+        device,
+        TrustedDevice {
+            user_id: alice.config.user_id.unwrap(),
+            key_version: 1,
+            fingerprint: "ab".repeat(32),
+            confirmed_at: "2026-12-01T00:00:00Z".into(),
+        },
+    );
+    store.save(&trust).unwrap();
+    let id = w.send(&alice, &src).await;
+    let dest = w.dest("degisen-anahtar");
+    let current = alice.device_fingerprint().unwrap();
+    for wrong in [
+        vec![],
+        vec![(device, "cd".repeat(32))],
+        vec![(w.bob_device, current.clone())],
+    ] {
+        let r = bob.receive_approved(id, &dest, &wrong).await;
+        let Err(ClientError::SenderKeyChanged(p)) = r else {
+            panic!("durmalıydı: {r:?}")
+        };
+        assert_eq!(p.stored, Some("ab".repeat(32)));
+        assert_eq!((p.entry.device_id, &p.entry.fingerprint), (device, &current));
+        assert_eq!(list_files(&dest), Vec::<PathBuf>::new());
+        assert!(!bob.profile.tmp_dir().join(format!("recv-{id}")).exists());
+        assert!(bob.journal().unwrap().get(id).is_none());
+        assert_eq!(bob.status(id).await.unwrap().state, TransferState::Queued);
+    }
+    let r = bob
+        .receive_approved(id, &dest, &[(device, current.clone())])
+        .await
+        .unwrap();
+    assert!(r.receipt_sent);
+    assert_eq!(sha256_file(&r.path), sha256_file(&src));
+    assert_eq!(TrustStore::load(&trust).unwrap().devices[&device].fingerprint, current);
+    let next = bob.receive(w.send(&alice, &src).await, &dest).await.unwrap();
+    assert_eq!(next.sender_trust, Some(SenderTrust::Known));
+}
+
+/// The process dies between saving the file and sending the receipt; the user moves the file.
+async fn a_moved_file_still_gets_its_receipt(w: &World) {
+    let (alice, _) = w.guide("alice").await;
+    let id = w.send(&alice, &w.source("tasinan.bin", 300_000)).await;
+    let dest = w.dest("tasinan");
+    let bob = member::open(&w.clients, "bob", None)
+        .await
+        .unwrap()
+        .with_progress(Arc::new(|p: &Progress| {
+            assert!(!matches!(p, Progress::Published { .. }), "benzetilen çökme");
+        }));
+    let target = dest.clone();
+    let crashed = tokio::spawn(async move { bob.receive(id, &target).await }).await;
+    assert!(crashed.is_err());
+    std::fs::rename(dest.join("tasinan.bin"), w.files.join("baska-yer.bin")).unwrap();
+
+    let (bob, _) = w.guide("bob").await;
+    assert_eq!(bob.journal().unwrap().get(id).unwrap().stage, Stage::Published);
+    for (i, r) in bob.resume().await {
+        r.unwrap_or_else(|e| panic!("{i}: {e}"));
+    }
+    assert_eq!(alice.status(id).await.unwrap().state, TransferState::Delivered);
+    assert_eq!(list_files(&dest), Vec::<PathBuf>::new(), "ikinci kopya yazılmaz");
+}
+
+fn started(seen: &Seen) -> Vec<Uuid> {
+    let seen = seen.lock().unwrap();
+    seen.iter()
+        .filter_map(|p| match p {
+            Progress::SendStarted { transfer_id, .. } => Some(*transfer_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A group of alice, bob and carol, with every device already confirmed by alice.
+async fn group(w: &World, alice: &Guide) -> (Uuid, Vec<(Uuid, String)>) {
+    let v = alice
+        .create_group("paylaşım", vec![w.bob_user, w.carol_user])
+        .await
+        .unwrap();
+    let pending = alice.conversation_trust(v.conversation_id).await.unwrap();
+    let approvals = pending.into_iter().map(|p| (p.entry.device_id, p.entry.fingerprint));
+    (v.conversation_id, approvals.collect())
+}
+
+async fn no_open_sends(alice: &Guide, ids: &[Uuid]) {
+    for id in ids {
+        assert_eq!(alice.status(*id).await.unwrap().state, TransferState::Cancelled);
+        assert!(!alice.profile.send_spool(*id).exists());
+    }
+}
+
+async fn a_share_reports_the_device_it_missed(w: &World) {
+    let (alice, seen) = w.guide("alice").await;
+    let (other, _) = w.guide("alice").await;
+    let (conv, approvals) = group(w, &alice).await;
+    let src = w.source("grup.bin", 12_000_000);
+    let (shared, lost) = tokio::join!(alice.share_file_in_conversation(conv, &src, "", &approvals), async {
+        until("iki gönderim", || started(&seen).len() == 2).await;
+        other.cancel(started(&seen)[1]).await.unwrap()
+    });
+    let shared = shared.unwrap();
+    let missed: Vec<_> = shared.missed.iter().map(|d| d.device_id).collect();
+    assert_eq!(missed, [lost.recipient_device_id]);
+    let ids = started(&seen);
+    assert_eq!(shared.message.transfer_ids, [ids[0]]);
+    assert_eq!(alice.status(ids[0]).await.unwrap().state, TransferState::Queued);
+    no_open_sends(&alice, &ids[1..]).await;
+}
+
+async fn a_share_that_reaches_nobody_leaves_nothing_open(w: &World) {
+    let (alice, seen) = w.guide("alice").await;
+    let (other, _) = w.guide("alice").await;
+    let (conv, approvals) = group(w, &alice).await;
+    let src = w.source("kimse.bin", 12_000_000);
+    let (shared, ()) = tokio::join!(alice.share_file_in_conversation(conv, &src, "", &approvals), async {
+        until("iki gönderim", || started(&seen).len() == 2).await;
+        for id in started(&seen) {
+            other.cancel(id).await.unwrap();
+        }
+    });
+    assert!(shared.is_err());
+    no_open_sends(&alice, &started(&seen)).await;
+    alice.sync_conversation(conv).await.unwrap();
+    assert!(alice.conversation_messages(conv).unwrap().is_empty());
+}
+
+/// The app quits (here: the task is dropped) when the first copy is already queued.
+async fn a_share_cut_short_by_quitting_is_closed_on_resume(w: &World) {
+    let (alice, seen) = w.guide("alice").await;
+    let (conv, approvals) = group(w, &alice).await;
+    let src = w.source("yarim.bin", 12_000_000);
+    let queued = || {
+        let seen = seen.lock().unwrap();
+        seen.iter().any(|p| {
+            matches!(
+                p,
+                Progress::State {
+                    state: TransferState::Queued,
+                    ..
+                }
+            )
+        })
+    };
+    tokio::select! {
+        r = alice.share_file_in_conversation(conv, &src, "", &approvals) => panic!("yarıda kesilmeliydi: {r:?}"),
+        _ = until("ilk kopya", queued) => {}
+    }
+    let ids = started(&seen);
+    assert_eq!(ids.len(), 2);
+    let closed = alice.resume().await;
+    assert!(ids.iter().all(|id| closed.iter().any(|(i, r)| i == id && r.is_ok())));
+    no_open_sends(&alice, &ids).await;
+    assert!(alice.resume().await.is_empty());
+}
+
+async fn a_share_cut_off_by_the_network_is_closed_later(w: &World, edge: &mut Edge) {
+    let (alice, seen) = w.guide("alice").await;
+    let (conv, approvals) = group(w, &alice).await;
+    let src = w.source("kopan.bin", 12_000_000);
+    let (shared, ()) = tokio::join!(alice.share_file_in_conversation(conv, &src, "", &approvals), async {
+        until("iki gönderim", || started(&seen).len() == 2).await;
+        edge.kill9().unwrap();
+    });
+    assert!(matches!(shared, Err(ClientError::Network(_))), "{shared:?}");
+    edge.start().await.unwrap();
+    let ids = started(&seen);
+    for id in &ids {
+        assert!(!alice.status(*id).await.unwrap().state.is_terminal());
+    }
+    for (i, r) in alice.resume().await {
+        r.unwrap_or_else(|e| panic!("{i}: {e}"));
+    }
+    no_open_sends(&alice, &ids).await;
+}
+
+/// The answer to an enrollment was lost: the same device keys and CSR enroll again with a new code.
+async fn a_second_code_enrolls_after_a_lost_answer(w: &World, edge: &Edge) {
+    let password = guide_system::util::random_secret();
+    let user = w.admin.create_user("dilek", &password).await.unwrap();
+    let profile = Profile::open_in(&w.clients, "dilek").unwrap();
+    Guide::init(&profile, &edge.url(), &edge.ca_cert()).unwrap();
+    let mut g = Guide::open(profile, member::store_for(&w.clients, "dilek").unwrap())
+        .await
+        .unwrap();
+    let first = w.admin.enrollment_code(&user).await.unwrap();
+    let lost = g.enroll_csr(&first, "dilek", &password, "mac").await.unwrap();
+    let second = w.admin.enrollment_code(&user).await.unwrap();
+    let r = g.enroll_csr(&second, "dilek", &password, "mac").await.unwrap();
+    assert_ne!(r.device_id, lost.device_id);
+    w.admin.approve(&r.device_id).await.unwrap();
+    let state = g
+        .wait_enrollment(Duration::from_secs(2), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(state, EnrollmentState::Approved);
+    let me = g.login("dilek", &password).await.unwrap();
+    assert_eq!(me.device_id.map(|d| d.to_string()), Some(r.device_id));
+}
+
 async fn scenario(root: &Path) {
     let mut edge = Edge::new(root).unwrap();
     edge.setup().unwrap();
@@ -209,7 +431,7 @@ async fn scenario(root: &Path) {
     member::create(&mut edge, &admin, &clients, "alice", &mut steps)
         .await
         .unwrap();
-    member::create(&mut edge, &admin, &clients, "carol", &mut steps)
+    let carol = member::create(&mut edge, &admin, &clients, "carol", &mut steps)
         .await
         .unwrap();
     let bob = member::create(&mut edge, &admin, &clients, "bob", &mut steps)
@@ -220,6 +442,7 @@ async fn scenario(root: &Path) {
         files: root.join("files"),
         bob_device: bob.device_id,
         bob_user: bob.user_id.parse().unwrap(),
+        carol_user: carol.user_id.parse().unwrap(),
         admin,
     };
     std::fs::create_dir_all(&w.files).unwrap();
@@ -227,6 +450,13 @@ async fn scenario(root: &Path) {
     resume_during_a_download(&w).await;
     closed_transfer_leaves_nothing_behind(&w).await;
     queued_transfer_during_a_direct_receive(&w).await;
+    a_changed_sender_key_stops_the_receive(&w).await;
+    a_moved_file_still_gets_its_receipt(&w).await;
+    a_share_reports_the_device_it_missed(&w).await;
+    a_share_that_reaches_nobody_leaves_nothing_open(&w).await;
+    a_share_cut_short_by_quitting_is_closed_on_resume(&w).await;
+    a_second_code_enrolls_after_a_lost_answer(&w, &edge).await;
+    a_share_cut_off_by_the_network_is_closed_later(&w, &mut edge).await;
     edge.stop().unwrap();
 }
 

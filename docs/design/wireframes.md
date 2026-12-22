@@ -266,7 +266,7 @@ Linux ve Windows'ta anahtar deposu yoksa akış (1)'de durur ve kurulum yardım�
 │ CİHAZ        ayse-laptop · durum ● Etkin · anahtar v1                            │
 │              Anahtar izi q8Zt…Lm2   Sertifika izi Xy3k…9Qa                       │
 │ OTURUM       ayse.k · oturum bitişi 17.12.2026 02:50   [Çıkış yap]               │
-│ SÜRÜM        guide 0.1.0 · protokol v1                                           │
+│ SÜRÜM        guide 0.1.1 · protokol v1                                           │
 │ YEREL ALAN   Geçici şifreli alan: 210 MB (2 bekleyen gönderim)                   │
 │ BAĞLANTI     ✔ https://guide.test:8443 · TLS 1.3 · son yanıt 18:50:02            │
 │ GÜVENİLEN ALICILAR (TOFU)  12 kayıt  [Listeyi gör]                               │

@@ -26,6 +26,11 @@ türevinizde kendi görsellerinizi kullanın.
 
 - `mobile/assets/kurulum-arka-plan-koyu.jpg` ve platform projelerindeki kopyaları (Midjourney ile
   üretilmiş doku).
+- Yönetim panelinin dokuları `public/assets/textures/` altındaki `giris.webp`, `serit.webp`,
+  `zemin.webp` ve `bos-durum.webp`; `docs/admin/screens/textures/` altındaki kopyaları,
+  `crates/guide-desktop/assets/textures/` altındaki masaüstü kopyaları ve
+  `docs/design/kaynak/dokular/` altındaki `kapak.png`, `kapak.webp`, `yan-panel.webp` (Midjourney
+  ile üretilmiş dokular; kaynak kaydı `docs/design/dokular.md`).
 - `mobile/assets/icon/` altındaki uygulama ikonu ve iOS/Android projelerindeki türevleri.
 - GUIDE logosu (nerede yer alırsa).
 

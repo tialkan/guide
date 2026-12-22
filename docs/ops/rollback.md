@@ -21,8 +21,9 @@ sudo /opt/guide/current/ops/rollback.sh --restore-pre-migration --key-file /etc/
 ```
 
 Göç edilmiş veritabanı silinmez; `backups/guide.sqlite.rolledback-<UTC>` adıyla kenara alınır.
-Yedek önceki ikiliyle `backup:restore` edilir. Sonuçlar [backup-restore.md](backup-restore.md)
-ile aynıdır: oturumlar biter, yedekten sonra açılan aktarımlar `RESTORED_WITHOUT_DATA` olur.
+Yedek çalışan sürümün ikilisiyle, o yükleyemezse önceki ikiliyle `backup:restore` edilir. Sonuçlar ve
+sonrasında yapılacaklar [backup-restore.md](backup-restore.md) ile aynıdır: oturumlar biter, bütün cihazlar
+yönetici onayına döner, açık aktarımlar `RESTORED_WITHOUT_DATA` olur.
 
 | Çıkış | Anlam |
 |---|---|
@@ -32,6 +33,7 @@ ile aynıdır: oturumlar biter, yedekten sonra açılan aktarımlar `RESTORED_WI
 | 21 | göç öncesi yedek ya da anahtar yok, ya da yedek başka bir sürüme ait; servis durdurulmaz |
 | 22 | geri yükleme başarısız; veritabanı yerine konur ve çalışan sürüm yeniden başlatılır |
 | 16 | hazır olmadı |
+| 23 | geri alındı ve hazır, ama geri yüklemeyi eski ikili yaptı ve cihazlar onaya dönmedi: panelde cihazları gözden geçirin, yedekten sonra iptal ettiklerinizi yeniden iptal edin |
 
 ## 3. Kaldırma
 

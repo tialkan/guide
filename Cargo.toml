@@ -1,6 +1,6 @@
 [package]
 name = "guide"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -23,7 +23,7 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.99"
 license = "EUPL-1.2"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies]
 guide-contracts = { path = "crates/guide-contracts" }

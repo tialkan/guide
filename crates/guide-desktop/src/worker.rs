@@ -72,6 +72,8 @@ pub enum Cmd {
     Receive {
         id: Uuid,
         dir: PathBuf,
+        /// Sender fingerprints confirmed in the trust prompt.
+        approvals: Vec<(Uuid, String)>,
     },
     Reject(Uuid),
     ResumeReceipts,
@@ -124,6 +126,8 @@ pub struct Info {
 
 pub enum Evt {
     KeyStoreMissing(String),
+    /// Another process works with this profile; retried until it ends (`Step` follows).
+    ProfileInUse(UiError),
     Step {
         step: Step,
         csr: Option<PathBuf>,
@@ -169,6 +173,13 @@ pub enum Evt {
         id: Uuid,
         err: UiError,
     },
+    /// The sender's key is not the confirmed one: nothing was saved, the user decides.
+    SenderChanged {
+        id: Uuid,
+        dir: PathBuf,
+        pending: PendingTrust,
+        err: UiError,
+    },
     Health(Result<String, UiError>),
     Progress(Progress),
     WatchEnded(Option<UiError>),
@@ -196,6 +207,8 @@ pub enum Evt {
     },
     Posted {
         conv: Uuid,
+        /// Devices a shared file did not reach.
+        missed: Option<String>,
     },
     PostFailed {
         err: UiError,
@@ -303,6 +316,19 @@ async fn run(name: String, rx: UnboundedReceiver<Cmd>, tx: Sender<Evt>, repaint:
     let profile = match Profile::open(&name) {
         Ok(p) => p,
         Err(e) => return out.err(&e),
+    };
+    let mut told = false;
+    let _lock = loop {
+        match profile.lock() {
+            Ok(l) => break l,
+            Err(e @ ClientError::ProfileInUse) => {
+                if !std::mem::replace(&mut told, true) {
+                    out.emit(Evt::ProfileInUse((&e).into()));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(e) => return out.err(&e),
+        }
     };
     // Only the OS-protected store; no plaintext fallback.
     let store: Arc<dyn KeyStore> = match guide_client::os_keystore(&name) {
@@ -618,14 +644,25 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
             Ok(v) => o.emit(Evt::Updated(v)),
             Err(e) => o.err(&e),
         },
-        Cmd::Receive { id, dir } => {
-            match g.receive(id, &dir).await {
+        Cmd::Receive { id, dir, approvals } => {
+            match g.receive_approved(id, &dir, &approvals).await {
                 Ok(r) => o.emit(Evt::Received {
                     id,
                     path: r.path,
                     status: r.status,
                 }),
-                Err(e) => o.emit(Evt::ReceiveFailed { id, err: (&e).into() }),
+                Err(e) => {
+                    let err = (&e).into();
+                    o.emit(match e {
+                        ClientError::SenderKeyChanged(p) => Evt::SenderChanged {
+                            id,
+                            dir,
+                            pending: *p,
+                            err,
+                        },
+                        _ => Evt::ReceiveFailed { id, err },
+                    });
+                }
             }
             refresh(&g, &o).await;
         }
@@ -690,18 +727,18 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
         },
         Cmd::Post(msg) => {
             let r = match &msg.file {
-                Some(p) => {
-                    g.share_file_in_conversation(msg.conv, p, &msg.text, &msg.approvals)
-                        .await
-                }
-                None => {
-                    g.send_message(msg.conv, &msg.text, msg.reply_to, vec![], &msg.approvals)
-                        .await
-                }
+                Some(p) => g
+                    .share_file_in_conversation(msg.conv, p, &msg.text, &msg.approvals)
+                    .await
+                    .map(|s| guide_client::missed_note(&s.missed)),
+                None => g
+                    .send_message(msg.conv, &msg.text, msg.reply_to, vec![], &msg.approvals)
+                    .await
+                    .map(|_| None),
             };
             match r {
-                Ok(_) => {
-                    o.emit(Evt::Posted { conv: msg.conv });
+                Ok(missed) => {
+                    o.emit(Evt::Posted { conv: msg.conv, missed });
                     open_chat(&g, &o, msg.conv).await;
                     if msg.file.is_some() {
                         refresh(&g, &o).await;

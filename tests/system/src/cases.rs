@@ -626,11 +626,7 @@ async fn t02_live(rep: &mut CaseReport, w: &World) -> R<()> {
     let previous = member::store_for(&w.clients, "bob")?
         .get(guide_client::keystore::ITEM_DEVICE_KEYS_PREVIOUS)
         .map_err(|e| e.to_string())?;
-    rep.eq(
-        "eski cihaz anahtarları yerel geçmiş için saklandı",
-        true,
-        previous.is_some(),
-    );
+    rep.eq("iptal edilen cihazın anahtarları saklanmaz", true, previous.is_none());
     Ok(())
 }
 
@@ -832,7 +828,7 @@ async fn t05(rep: &mut CaseReport, exe: &Path) -> R<()> {
         .iter()
         .any(|e| e.contains("RouteFallback") && e.contains("ConnectFailed"));
     rep.check(
-        "DirectTransport yok → CONNECT_FAILED ile yedek yol",
+        "doğrudan yol kapalı → CONNECT_FAILED ile yedek yol",
         "RouteFallback ConnectFailed",
         fb,
         fb,

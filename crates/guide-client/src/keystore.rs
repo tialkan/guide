@@ -15,7 +15,8 @@ pub const ITEM_ENROLLMENT_ID: &str = "enroll-id";
 pub const ITEM_TLS_KEY_NEXT: &str = "tls-key-next";
 /// The CSR sent with the candidate key: a retried renewal must send the same CSR (ADR 0008).
 pub const ITEM_TLS_CSR_NEXT: &str = "tls-csr-next";
-/// Device keys of a previous enrollment, kept after `reenroll` so local history stays readable.
+/// Written by v0.1.0 on `reenroll` and never read: nothing on this device is encrypted to it (the
+/// local store has its own key). Only deleted now.
 pub const ITEM_DEVICE_KEYS_PREVIOUS: &str = "device-keys-previous";
 
 /// Secret storage. Implementations must keep data in an OS-protected store.
@@ -56,43 +57,56 @@ pub fn os_keystore(profile: &str) -> Result<Box<dyn KeyStore>> {
 /// secrets are split into numbered parts. Also used on Linux for uniformity.
 pub const PART_BYTES: usize = 2048;
 
-/// Split a secret into `(item name, bytes)` parts. Part 0 carries a one-byte part count.
-pub fn split_parts(item: &str, secret: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let chunks: Vec<&[u8]> = if secret.is_empty() {
-        vec![&[][..]]
-    } else {
-        secret.chunks(PART_BYTES - 1).collect()
-    };
-    let n = chunks.len();
-    assert!(n < 256, "secret too large for the key store");
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, c)| {
-            if i == 0 {
-                let mut v = Vec::with_capacity(c.len() + 1);
-                v.push(n as u8);
-                v.extend_from_slice(c);
-                (item.to_owned(), v)
-            } else {
-                (format!("{item}#{i}"), c.to_vec())
-            }
-        })
-        .collect()
+/// Where the parts after the header live. A replacement is written to the slot the current secret
+/// does not use, so the old secret stays complete until the header names the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// `item#1`, `item#2`...; header `[count, bytes...]` (the v0.1.0 format).
+    First,
+    /// `item#b1`, `item#b2`...; header `[0, count, bytes...]` (a v0.1.0 count is never 0).
+    Second,
 }
 
-/// Inverse of [`split_parts`]: `first` is part 0, `rest(i)` fetches part `i`.
-pub fn join_parts(first: &[u8], mut rest: impl FnMut(usize) -> Result<Option<Vec<u8>>>) -> Result<Zeroizing<Vec<u8>>> {
-    let (&n, head) = first
-        .split_first()
-        .ok_or_else(|| ClientError::KeyStore("boş depo kaydı".into()))?;
-    let mut out = Zeroizing::new(head.to_vec());
-    for i in 1..n as usize {
-        let p = rest(i)?.ok_or_else(|| ClientError::KeyStore("depo kaydının bir parçası eksik".into()))?;
-        out.extend_from_slice(&p);
-        drop(Zeroizing::new(p));
+impl Slot {
+    const ALL: [Slot; 2] = [Slot::First, Slot::Second];
+
+    fn part(self, item: &str, i: usize) -> String {
+        match self {
+            Self::First => format!("{item}#{i}"),
+            Self::Second => format!("{item}#b{i}"),
+        }
     }
-    Ok(out)
+
+    fn other(self) -> Self {
+        match self {
+            Self::First => Self::Second,
+            Self::Second => Self::First,
+        }
+    }
+}
+
+/// Split a secret into the header value and the parts `1..count`.
+fn split_parts(slot: Slot, secret: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut chunks = secret.chunks(PART_BYTES - 2);
+    let head = chunks.next().unwrap_or_default();
+    let rest: Vec<Vec<u8>> = chunks.map(<[u8]>::to_vec).collect();
+    let n = u8::try_from(rest.len() + 1).expect("secret too large for the key store");
+    let mut first = Vec::with_capacity(PART_BYTES);
+    if slot == Slot::Second {
+        first.push(0);
+    }
+    first.push(n);
+    first.extend_from_slice(head);
+    (first, rest)
+}
+
+/// Slot, part count and leading secret bytes of a header value.
+fn parse_header(first: &[u8]) -> Result<(Slot, usize, &[u8])> {
+    match first {
+        [0, n @ (1..), head @ ..] => Ok((Slot::Second, *n as usize, head)),
+        [n @ (1..), head @ ..] => Ok((Slot::First, *n as usize, head)),
+        _ => Err(ClientError::KeyStore("anahtar deposu kaydı bozuk".into())),
+    }
 }
 
 /// One OS credential item per call (Secret Service / Credential Manager). Kept separate from
@@ -103,41 +117,109 @@ pub trait PartBackend {
     fn delete_one(&self, item: &str) -> Result<()>;
 }
 
-/// A secret stored as numbered parts over a [`PartBackend`]. Writes put parts `1..n` before
-/// part 0 (which carries the count), so a reader never sees a header pointing at parts not yet
-/// written; a missing part reads as an error, never as a shorter key.
+/// A secret stored as numbered parts over a [`PartBackend`]. A write puts and reads back the new
+/// parts, then replaces the header (one credential, the switch from old to new), then removes the
+/// old parts: a failure at any step leaves the old secret readable. A missing part reads as an
+/// error, never as a shorter key.
 pub struct Parted<B>(pub B);
 
 impl<B: PartBackend> Parted<B> {
+    fn header(&self, item: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Ok(self.0.get_one(item)?.map(Zeroizing::new))
+    }
+
     pub fn get(&self, item: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        let Some(first) = self.0.get_one(item)? else {
+        let Some(first) = self.header(item)? else {
             return Ok(None);
         };
-        let first = Zeroizing::new(first);
-        join_parts(&first, |i| self.0.get_one(&format!("{item}#{i}"))).map(Some)
+        let (slot, n, head) = parse_header(&first)?;
+        let mut out = Zeroizing::new(head.to_vec());
+        for i in 1..n {
+            let part = self
+                .0
+                .get_one(&slot.part(item, i))?
+                .map(Zeroizing::new)
+                .ok_or_else(|| ClientError::KeyStore("depo kaydının bir parçası eksik".into()))?;
+            out.extend_from_slice(&part);
+        }
+        Ok(Some(out))
     }
 
     pub fn put(&self, item: &str, secret: &[u8]) -> Result<()> {
-        self.delete(item)?;
-        let mut parts = split_parts(item, secret);
-        let head = parts.remove(0);
-        for (name, data) in parts {
-            self.0.put_one(&name, data)?;
+        let old = self.header(item)?;
+        let slot = match old.as_deref().map(|h| parse_header(h)) {
+            Some(Ok((slot, n, _))) if n > 1 => slot.other(),
+            _ => Slot::First,
+        };
+        let (first, parts) = split_parts(slot, secret);
+        let first = Zeroizing::new(first);
+        let count = parts.len() + 1;
+        for (i, data) in parts.into_iter().enumerate() {
+            let data = Zeroizing::new(data);
+            let name = slot.part(item, i + 1);
+            let written = self
+                .0
+                .put_one(&name, data.to_vec())
+                .and_then(|()| self.0.get_one(&name));
+            let written = written.map(|w| w.map(Zeroizing::new));
+            if !matches!(&written, Ok(Some(w)) if **w == *data) {
+                self.sweep(item, slot, 1);
+                return Err(written.err().unwrap_or_else(unverified));
+            }
         }
-        self.0.put_one(&head.0, head.1)
+        let switched = self.0.put_one(item, first.to_vec());
+        if switched.is_ok() && self.get(item).is_ok_and(|v| v.is_some_and(|v| *v == secret)) {
+            // The new secret is in place; what cannot be removed now goes with the next write.
+            self.sweep(item, slot.other(), 1);
+            self.sweep(item, slot, count);
+            return Ok(());
+        }
+        // Back to the old header, whose parts are untouched. The new parts go only once the header
+        // is known not to name them.
+        let is_old = || matches!(self.header(item), Ok(h) if h == old);
+        if !is_old() {
+            let _ = match &old {
+                Some(old) => self.0.put_one(item, old.to_vec()),
+                None => self.0.delete_one(item),
+            };
+        }
+        if is_old() {
+            self.sweep(item, slot, 1);
+        }
+        Err(switched.err().unwrap_or_else(unverified))
+    }
+
+    /// Remove the parts `from..` of a slot that the header does not name, best effort. Last part
+    /// first, so an interrupted sweep leaves no gap that would hide the rest.
+    fn sweep(&self, item: &str, slot: Slot, from: usize) {
+        let stale = (from..=u8::MAX as usize)
+            .map(|i| slot.part(item, i))
+            .take_while(|name| matches!(self.0.get_one(name).map(|p| p.map(Zeroizing::new)), Ok(Some(_))));
+        for name in stale.collect::<Vec<_>>().iter().rev() {
+            if self.0.delete_one(name).is_err() {
+                return;
+            }
+        }
     }
 
     pub fn delete(&self, item: &str) -> Result<()> {
-        if let Some(first) = self.0.get_one(item)? {
-            let first = Zeroizing::new(first);
-            let n = first.first().copied().unwrap_or(1) as usize;
-            // Parts before the header, so an interrupted delete can be retried from the header.
+        // Parts before the header, so an interrupted delete can be retried from the header.
+        if let Some(first) = self.header(item)?
+            && let Ok((slot, n, _)) = parse_header(&first)
+        {
             for i in 1..n {
-                self.0.delete_one(&format!("{item}#{i}"))?;
+                self.0.delete_one(&slot.part(item, i))?;
+            }
+            for s in Slot::ALL {
+                self.sweep(item, s, 1);
             }
         }
         self.0.delete_one(item)
     }
+}
+
+fn unverified() -> ClientError {
+    ClientError::KeyStore("yazılan anahtar geri okunamadı; eski kayıt korundu".into())
 }
 
 /// Linux Secret Service (GNOME Keyring/KWallet over D-Bus, pure-Rust zbus client) and
@@ -313,101 +395,119 @@ pub(crate) mod mem {
 mod tests {
     use super::*;
 
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    /// Fails (or silently damages) the n-th write.
+    #[derive(Default)]
+    struct Mem {
+        items: RefCell<BTreeMap<String, Vec<u8>>>,
+        puts: Cell<usize>,
+        fail_put_at: Cell<Option<usize>>,
+        damage_put_at: Cell<Option<usize>>,
+    }
+
+    impl PartBackend for &Mem {
+        fn get_one(&self, item: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self.items.borrow().get(item).cloned())
+        }
+        fn put_one(&self, item: &str, mut data: Vec<u8>) -> Result<()> {
+            assert!(data.len() <= PART_BYTES, "each part fits a 2560-byte Windows blob");
+            let n = self.puts.replace(self.puts.get() + 1);
+            if self.fail_put_at.get() == Some(n) {
+                return Err(ClientError::KeyStoreUnavailable("taklit: depo kilitli".into()));
+            }
+            if self.damage_put_at.get() == Some(n) {
+                data.pop();
+            }
+            self.items.borrow_mut().insert(item.into(), data);
+            Ok(())
+        }
+        fn delete_one(&self, item: &str) -> Result<()> {
+            self.items.borrow_mut().remove(item);
+            Ok(())
+        }
+    }
+
+    fn secret(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
+    }
+
+    fn read(store: &Parted<&Mem>) -> Vec<u8> {
+        store.get("device-keys").unwrap().unwrap().to_vec()
+    }
+
     #[test]
-    fn parted_store_over_a_memory_backend() {
-        use std::cell::RefCell;
-        use std::collections::BTreeMap;
-
-        #[derive(Default)]
-        struct Mem {
-            items: RefCell<BTreeMap<String, Vec<u8>>>,
-            writes: RefCell<Vec<String>>,
-            fail_put_at: RefCell<Option<usize>>,
-        }
-        impl PartBackend for &Mem {
-            fn get_one(&self, item: &str) -> Result<Option<Vec<u8>>> {
-                Ok(self.items.borrow().get(item).cloned())
-            }
-            fn put_one(&self, item: &str, data: Vec<u8>) -> Result<()> {
-                let n = self.writes.borrow().len();
-                if *self.fail_put_at.borrow() == Some(n) {
-                    return Err(ClientError::KeyStoreUnavailable("taklit: depo kilitli".into()));
-                }
-                self.writes.borrow_mut().push(item.into());
-                self.items.borrow_mut().insert(item.into(), data);
-                Ok(())
-            }
-            fn delete_one(&self, item: &str) -> Result<()> {
-                self.items.borrow_mut().remove(item);
-                Ok(())
-            }
-        }
-
+    fn parted_store_replaces_and_removes_secrets_of_any_length() {
         let mem = Mem::default();
         let store = Parted(&mem);
-        let big: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
-        store.put("device-keys", &big).unwrap();
-        assert_eq!(store.get("device-keys").unwrap().unwrap().as_slice(), big.as_slice());
-        let parts = mem.items.borrow().len();
-        assert!(parts > 1, "9000 bytes need several Windows-sized parts");
-        assert!(mem.items.borrow().values().all(|v| v.len() <= PART_BYTES));
-        assert_eq!(
-            mem.writes.borrow().last().unwrap(),
-            "device-keys",
-            "the header part is written last"
-        );
-
-        // A shorter secret replaces the longer one without leaving its extra parts behind.
-        store.put("device-keys", b"short").unwrap();
-        assert_eq!(store.get("device-keys").unwrap().unwrap().as_slice(), b"short");
-        assert_eq!(mem.items.borrow().len(), 1);
-
-        // A write failing midway leaves no readable header: the read is `None`, not a truncated key.
-        mem.writes.borrow_mut().clear();
-        *mem.fail_put_at.borrow_mut() = Some(1);
-        assert!(store.put("device-keys", &big).is_err());
-        assert!(store.get("device-keys").unwrap().is_none());
-        *mem.fail_put_at.borrow_mut() = None;
-
-        // A part lost behind an intact header is an error.
-        store.put("device-keys", &big).unwrap();
-        mem.items.borrow_mut().remove("device-keys#1");
+        let sizes = [9000, 9000, 5, 0, 1, PART_BYTES - 2, PART_BYTES - 1, 5000, 20_000, 3000];
+        for (seed, len) in sizes.into_iter().enumerate() {
+            let s = secret(len, seed as u8);
+            store.put("device-keys", &s).unwrap();
+            assert_eq!(read(&store), s);
+            assert_eq!(
+                mem.items.borrow().len(),
+                len.div_ceil(PART_BYTES - 2).max(1),
+                "no part of the previous secret is left"
+            );
+        }
+        // A part lost behind an intact header is an error, never a shorter key.
+        let part = mem.items.borrow().keys().find(|k| k.contains('#')).cloned().unwrap();
+        mem.items.borrow_mut().remove(&part);
         assert!(store.get("device-keys").is_err());
         store.delete("device-keys").unwrap();
-        assert!(
-            mem.items.borrow().is_empty(),
-            "delete removes the header and every part"
-        );
+        assert!(mem.items.borrow().is_empty());
         assert!(store.get("missing").unwrap().is_none());
         store.delete("missing").unwrap();
     }
 
     #[test]
-    fn parts_roundtrip_and_windows_blob_limit() {
-        for len in [0usize, 1, PART_BYTES - 1, PART_BYTES, 5000] {
-            let secret: Vec<u8> = (0..len).map(|i| i as u8).collect();
-            let parts = split_parts("device-keys", &secret);
-            assert!(
-                parts.iter().all(|(_, p)| p.len() <= PART_BYTES),
-                "each part fits a 2560-byte Windows blob"
-            );
-            let map: std::collections::HashMap<_, _> = parts.iter().cloned().collect();
-            let back = join_parts(&map["device-keys"], |i| {
-                Ok(map.get(&format!("device-keys#{i}")).cloned())
-            })
-            .unwrap();
-            assert_eq!(&back[..], &secret[..]);
+    fn a_failed_replacement_keeps_the_old_secret() {
+        for (old_len, new_len) in [(9000, 9000), (9000, 40), (40, 9000), (40, 40)] {
+            let (old, new) = (secret(old_len, 1), secret(new_len, 2));
+            let writes = new_len.div_ceil(PART_BYTES - 2);
+            for at in 0..writes {
+                for damage in [false, true] {
+                    let mem = Mem::default();
+                    let store = Parted(&mem);
+                    store.put("device-keys", &old).unwrap();
+                    let before = mem.items.borrow().clone();
+                    let n = Some(mem.puts.get() + at);
+                    if damage {
+                        mem.damage_put_at.set(n);
+                    } else {
+                        mem.fail_put_at.set(n);
+                    }
+                    assert!(store.put("device-keys", &new).is_err());
+                    assert_eq!(read(&store), old, "{old_len} -> {new_len}, write {at}");
+                    assert_eq!(*mem.items.borrow(), before, "nothing of the failed write is left");
+                    store.put("device-keys", &new).unwrap();
+                    assert_eq!(read(&store), new);
+                }
+            }
         }
-        // A missing part is an error, never a silently truncated key.
-        let parts = split_parts("k", &[7u8; 5000]);
-        assert!(join_parts(&parts[0].1, |_| Ok(None)).is_err());
-        // The real device-key bundle needs splitting on Windows; the adapter handles it.
-        let bundle = guide_crypto::DeviceKeys::generate().to_pkcs8_bundle();
-        assert!(
-            split_parts("device-keys", &bundle)
-                .iter()
-                .all(|(_, p)| p.len() <= PART_BYTES)
-        );
+    }
+
+    #[test]
+    fn a_v0_1_0_record_is_read_and_replaced() {
+        let old = secret(5000, 3);
+        let mem = Mem::default();
+        for (i, c) in old.chunks(2047).enumerate() {
+            let (name, data) = match i {
+                0 => ("device-keys".to_owned(), [&[3u8], c].concat()),
+                i => (format!("device-keys#{i}"), c.to_vec()),
+            };
+            mem.items.borrow_mut().insert(name, data);
+        }
+        let store = Parted(&mem);
+        assert_eq!(read(&store), old);
+        mem.fail_put_at.set(Some(1));
+        assert!(store.put("device-keys", &secret(5000, 4)).is_err());
+        assert_eq!(read(&store), old);
+        store.put("device-keys", &secret(5000, 4)).unwrap();
+        assert_eq!(read(&store), secret(5000, 4));
+        assert_eq!(mem.items.borrow().len(), 3);
     }
 
     #[test]

@@ -33,8 +33,8 @@ kayıt — her ağ kesintisinde yönetici onayı ister. (c) Sertifikasız, cihaz
 Pencere kaçtıysa, sertifika iptal edildiyse veya yönetici cihazı iptal ettiyse istemci `Guide::reenroll` /
 `guide enroll --reenroll` ile yeni kayıt kodu kullanır: eski TLS anahtarı, sertifika, CSR, yenileme belirteci,
 bekleyen kayıt/yenileme silinir; **yeni cihaz anahtarları** üretilir (iptal edilmiş cihazın anahtarları
-yeniden kullanılmaz; ele geçirilmiş olabilir), eskiler yerel geçmişi okumak için `device-keys-previous`
-öğesinde kalır. Edge'de yeni cihaz kaydı açılır; yönetici yeni parmak izini karşılaştırarak onaylar (F-01).
+yeniden kullanılmaz; ele geçirilmiş olabilir). Eski cihaz anahtarı 0.1.1'den beri saklanmaz: yerel geçmişin ayrı
+anahtarı vardır (`local-store-key`), v0.1.0'dan kalan `device-keys-previous` öğesi de silinir. Edge'de yeni cihaz kaydı açılır; yönetici yeni parmak izini karşılaştırarak onaylar (F-01).
 Eski cihaz kaydını iptal etmek yöneticinin işidir (varsayım).
 
 ## 3. Tek yazıcı (kılavuz 9 "İki düğüm", 6.2 WAL yerel disk)

@@ -93,6 +93,7 @@ async fn enrollment_approval_login_refresh_rotation(app: Application) {
         .await;
     rotated.expect(200);
     let rotated: TokenPair = serde_json::from_slice(&rotated.body).unwrap();
+    app.travel(11.seconds());
     let reuse = device
         .post("/api/v1/auth/refresh", json!({"refreshToken": tokens.refresh_token}))
         .await;
@@ -411,4 +412,96 @@ async fn repeated_bad_passwords_lock_the_account(app: Application) {
         .await
         .expect(200);
     app.travel_back();
+}
+
+async fn sign_in(client: &crate::support::Client, username: &str) -> TokenPair {
+    let login = client
+        .post(
+            "/api/v1/auth/login",
+            json!({"username": username, "password": PASSWORD}),
+        )
+        .await;
+    serde_json::from_slice(&login.expect(200).body).unwrap()
+}
+
+async fn refresh(client: &crate::support::Client, token: &str) -> crate::support::Resp {
+    client
+        .post("/api/v1/auth/refresh", json!({"refreshToken": token}))
+        .await
+}
+
+fn pair(response: &crate::support::Resp) -> TokenPair {
+    serde_json::from_slice(&response.expect(200).body).unwrap()
+}
+
+/// A refresh whose response was lost can be repeated for a few seconds: the same successor comes
+/// back, so there is never a second usable token. A repeat does not extend the window.
+#[laravel::test(app = node)]
+async fn a_lost_refresh_response_can_be_fetched_again_briefly(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let device = world.node.client(Some(&alice.identity));
+    let first = sign_in(&device, "alice").await;
+    let second = pair(&refresh(&device, &first.refresh_token).await);
+    app.travel(6.seconds());
+    let again = pair(&refresh(&device, &first.refresh_token).await);
+    assert_eq!(
+        again.refresh_token, second.refresh_token,
+        "one successor, not a second branch"
+    );
+    device
+        .with_token(&again.access_token)
+        .get("/api/v1/me")
+        .await
+        .expect(200);
+    let audited = laravel::db::query!(
+        "SELECT COUNT(*) FROM audit_events WHERE type = 'auth.refresh' AND event LIKE '%REFRESH_REPLAY%'"
+    )
+    .scalar::<i64>()
+    .await
+    .unwrap();
+    assert_eq!(audited, Some(1));
+
+    app.travel(6.seconds());
+    let late = refresh(&device, &first.refresh_token).await;
+    late.expect(401);
+    assert_eq!(late.code(), "refresh_reused", "12 s after the first use");
+    refresh(&device, &second.refresh_token).await.expect(401);
+}
+
+/// Inside the window every other check still applies: the successor must be unused, the
+/// certificate must be the same and the session must be alive.
+#[laravel::test(app = node)]
+async fn the_refresh_replay_window_keeps_every_other_check(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let device = world.node.client(Some(&alice.identity));
+
+    // The successor was already used: the old token is a reuse, window or not.
+    let first = sign_in(&device, "alice").await;
+    let second = pair(&refresh(&device, &first.refresh_token).await);
+    let third = pair(&refresh(&device, &second.refresh_token).await);
+    let reuse = refresh(&device, &first.refresh_token).await;
+    reuse.expect(401);
+    assert_eq!(reuse.code(), "refresh_reused");
+    refresh(&device, &third.refresh_token).await.expect(401);
+
+    // Another certificate never gets the successor.
+    let first = sign_in(&device, "alice").await;
+    pair(&refresh(&device, &first.refresh_token).await);
+    let other = refresh(&world.node.client(Some(&bob.identity)), &first.refresh_token).await;
+    other.expect(401);
+    assert_eq!(other.code(), "session_ended");
+
+    // Ending the session closes the window.
+    world
+        .admin
+        .post(
+            &format!("/api/v1/admin/users/{}/revoke-sessions", alice.user_id),
+            json!({}),
+        )
+        .await;
+    let ended = refresh(&device, &first.refresh_token).await;
+    ended.expect(401);
+    assert_eq!(ended.code(), "session_ended");
 }

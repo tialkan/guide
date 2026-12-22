@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::api::{ApiClient, Direction};
-use crate::error::{ClientError, Result};
+use crate::error::{ClientError, PendingTrust, Result};
 use crate::fsutil::{now_rfc3339, parse_rfc3339};
 use crate::journal::{Journal, JournalEntry, Stage};
 use crate::keystore::{
@@ -22,14 +22,14 @@ use crate::localstore::{
     LocalDirection, LocalRecord, LocalState, LocalStore, SenderTrust, StoredMessage, TransferMeta, later,
 };
 use crate::messaging::{self, Approvals, Me, SyncReport};
-use crate::profile::{Config, Profile, TrustDecision, TrustStore};
+use crate::profile::{Config, Profile, TrustDecision, TrustStatus, TrustStore};
 use crate::publish;
 use crate::recv::{self, ChunkSource};
 use crate::spool;
-use crate::transport::{DirectOutcome, DirectTransport};
 use crate::{backoff, tls, ws};
 
 mod direct;
+use direct::DirectOutcome;
 
 /// Rows in an unpaged `GET /transfers` reply.
 const LIST_CAP: usize = 200;
@@ -131,6 +131,16 @@ pub struct ReceiveOutcome {
     pub path: PathBuf,
     pub receipt_sent: bool,
     pub status: &'static str,
+    /// How the sender's key compared with the trust store. `None`: saved by an earlier run.
+    pub sender_trust: Option<SenderTrust>,
+}
+
+/// Result of [`Guide::share_file_in_conversation`].
+#[derive(Debug, Clone)]
+pub struct SharedFile {
+    pub message: StoredMessage,
+    /// Devices the file did not reach; their transfers were cancelled.
+    pub missed: Vec<DirectoryEntry>,
 }
 
 pub struct Guide {
@@ -139,8 +149,7 @@ pub struct Guide {
     store: Arc<dyn KeyStore>,
     pub api: Arc<ApiClient>,
     tls: Arc<rustls::ClientConfig>,
-    direct: Option<Arc<dyn DirectTransport>>,
-    /// Built-in WebRTC engine (`with_p2p`); used when no custom `direct` is set.
+    /// Built-in WebRTC engine (`with_p2p`).
     p2p: Option<crate::p2p::P2pConfig>,
     hub: Arc<direct::SignalHub>,
     progress: ProgressSink,
@@ -198,6 +207,67 @@ async fn alongside<T>(job: &mut Option<Job<'_>>, f: impl Future<Output = T>) -> 
 /// The edge will never accept this receipt: the transfer is closed or already has another one.
 fn receipt_is_final(e: &ClientError) -> bool {
     e.is_permanent_transfer_error() || e.is_api_code("terminal") || e.is_api_code("receipt_exists")
+}
+
+/// The transfers of a file share in progress, on disk until its message is sent. A share cut short
+/// (process ended, task aborted) leaves the marker behind; `close_cut_shares` then cancels its
+/// transfers, which no message will ever name.
+struct ShareMarker {
+    path: PathBuf,
+    ids: Vec<Uuid>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShareOnDisk {
+    pid: u32,
+    ids: Vec<Uuid>,
+}
+
+/// Shares running in this process.
+static SHARES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl ShareMarker {
+    fn new(tmp: &Path) -> Self {
+        let path = tmp.join(format!("share-{}.json", Uuid::new_v4()));
+        SHARES.lock().unwrap().push(path.clone());
+        Self { path, ids: vec![] }
+    }
+
+    fn add(&mut self, id: Uuid) -> Result<()> {
+        self.ids.push(id);
+        let on_disk = ShareOnDisk {
+            pid: std::process::id(),
+            ids: self.ids.clone(),
+        };
+        let json = serde_json::to_vec(&on_disk).map_err(|e| ClientError::Other(e.to_string()))?;
+        Ok(crate::fsutil::write_atomic(&self.path, &json)?)
+    }
+
+    fn finish(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    /// The ids of a marker nobody works on any more.
+    fn cut_short(path: &Path) -> Option<Vec<Uuid>> {
+        let m: ShareOnDisk = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let running = if m.pid == std::process::id() {
+            SHARES.lock().unwrap().iter().any(|p| p == path)
+        } else {
+            process_alive(m.pid)
+        };
+        (!running).then_some(m.ids)
+    }
+}
+
+impl Drop for ShareMarker {
+    fn drop(&mut self) {
+        SHARES.lock().unwrap().retain(|p| *p != self.path);
+    }
+}
+
+/// Whether a failed send says something about that device only, so the others are worth trying.
+fn concerns_one_device(e: &ClientError) -> bool {
+    matches!(e, ClientError::State(_)) || (matches!(e, ClientError::Api { .. }) && e.status() != Some(401))
 }
 
 /// A conversation with its locally tracked unread count.
@@ -271,6 +341,9 @@ impl Guide {
         let ca = std::fs::read(&config.ca_path).map_err(|_| ClientError::Profile("CA dosyası okunamadı".into()))?;
         let cert = std::fs::read(profile.cert_path()).ok();
         Self::promote_renewal_candidate(&ca, cert.as_deref(), store.as_ref())?;
+        // v0.1.0 kept a revoked device's keys here; nothing reads them. Failing to remove them must
+        // not keep the profile from opening.
+        let _ = store.delete(ITEM_DEVICE_KEYS_PREVIOUS);
         let key = store.get(ITEM_TLS_KEY)?;
         let tls = match (&cert, &key) {
             (Some(c), Some(k)) => tls::client_config(&ca, Some((c, k)))?,
@@ -283,7 +356,6 @@ impl Guide {
             store,
             api: Arc::new(api),
             tls,
-            direct: None,
             p2p: None,
             hub: Default::default(),
             progress: Arc::new(|_| {}),
@@ -373,11 +445,6 @@ impl Guide {
     /// Enable the built-in WebRTC direct path (sender and, under `watch --auto-accept`, recipient).
     pub fn with_p2p(mut self, cfg: crate::p2p::P2pConfig) -> Self {
         self.p2p = Some(cfg);
-        self
-    }
-
-    pub fn with_direct_transport(mut self, d: Arc<dyn DirectTransport>) -> Self {
-        self.direct = Some(d);
         self
     }
 
@@ -628,9 +695,9 @@ impl Guide {
 
     /// Enroll this profile again after the administrator revoked its device (lost or revoked
     /// certificate, renewal window missed). The old TLS key, certificate, CSR, session and
-    /// pending renewal are discarded; new device keys are generated (the revoked device's keys
-    /// are not reused) and the previous ones are kept under `device-keys-previous` so local
-    /// history stays readable. Continue with [`Guide::wait_enrollment`] as for a first
+    /// pending renewal are discarded with its device keys, and new ones are generated: what was
+    /// sealed to the revoked device is not served to the new one, and the local history has its
+    /// own key (`local-store-key`), which stays. Continue with [`Guide::wait_enrollment`] as for a first
     /// enrollment; the administrator compares the new key fingerprint.
     pub async fn reenroll(
         &mut self,
@@ -639,11 +706,9 @@ impl Guide {
         password: &str,
         device_name: &str,
     ) -> Result<EnrollResult> {
-        if let Some(previous) = self.store.get(ITEM_DEVICE_KEYS)? {
-            self.store.put(ITEM_DEVICE_KEYS_PREVIOUS, &previous)?;
-            self.store.delete(ITEM_DEVICE_KEYS)?;
-        }
         for item in [
+            ITEM_DEVICE_KEYS,
+            ITEM_DEVICE_KEYS_PREVIOUS,
             ITEM_TLS_KEY,
             ITEM_TLS_KEY_NEXT,
             ITEM_TLS_CSR_NEXT,
@@ -767,7 +832,7 @@ impl Guide {
         }
     }
 
-    pub fn trust_status(&self, e: &DirectoryEntry) -> Result<crate::profile::TrustStatus> {
+    pub fn trust_status(&self, e: &DirectoryEntry) -> Result<TrustStatus> {
         Ok(TrustStore::load(&self.profile.trust_path())?.status(e))
     }
 
@@ -815,6 +880,10 @@ impl Guide {
         {
             return Err(ClientError::State("edge yanıtı istekle uyuşmuyor".into()));
         }
+        if let Err(e) = self.start_spool(v.transfer_id) {
+            let _ = self.api.cancel(v.transfer_id, v.version).await;
+            return Err(e);
+        }
         let _ = self.record_transfer(TransferMeta {
             transfer_id: v.transfer_id,
             direction: LocalDirection::Out,
@@ -842,6 +911,98 @@ impl Guide {
         })
     }
 
+    /// Create the spool of a new transfer with its live-process marker: a spool without an envelope
+    /// whose process is gone is an abandoned send (`close_unprepared`).
+    fn start_spool(&self, id: Uuid) -> Result<()> {
+        let new = self.profile.tmp_dir().join(format!("new-{id}"));
+        crate::fsutil::private_dir(&new)?;
+        crate::fsutil::write_atomic(&new.join("sealing.pid"), std::process::id().to_string().as_bytes())?;
+        Ok(std::fs::rename(&new, self.profile.send_spool(id))?)
+    }
+
+    /// Close a transfer this device will not finish. What cannot be cancelled now is left as an
+    /// empty spool, which `close_unprepared` cancels once the edge can be reached.
+    async fn abandon(&self, id: Uuid, online: bool) {
+        let closed = online
+            && match self.cancel(id).await {
+                Ok(_) => true,
+                Err(_) => self.api.get_transfer(id).await.is_ok_and(|v| v.state.is_terminal()),
+            };
+        let dir = self.profile.send_spool(id);
+        spool::remove_spool(&dir);
+        if !closed {
+            let _ = crate::fsutil::private_dir(&dir);
+        }
+    }
+
+    /// Cancel the transfers of file shares that were cut short before their message was sent.
+    async fn close_cut_shares(&self) -> Vec<(Uuid, Result<String>)> {
+        let mut out = vec![];
+        let files = std::fs::read_dir(self.profile.tmp_dir())
+            .into_iter()
+            .flatten()
+            .flatten();
+        for path in files.map(|f| f.path()) {
+            let is_marker = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("share-") && n.ends_with(".json"));
+            let Some(ids) = is_marker.then(|| ShareMarker::cut_short(&path)).flatten() else {
+                continue;
+            };
+            let Ok(state) = self.local_state() else { continue };
+            // Cut short only after the message went out: nothing to undo.
+            let told = |id: &Uuid| state.messages.values().any(|m| m.transfer_ids.contains(id));
+            if !ids.iter().any(told) {
+                for id in ids {
+                    self.abandon(id, true).await;
+                    out.push((id, Ok("yarım kalan paylaşım iptal edildi; yeniden paylaşın".into())));
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        out
+    }
+
+    /// Cancel sends that were created on the edge but never sealed (crash, or given up offline);
+    /// they are never encrypted again under the same transfer.
+    async fn close_unprepared(&self) -> Vec<(Uuid, Result<String>)> {
+        let mut out = vec![];
+        for (id, dir) in self.send_spools() {
+            if sealing_alive(&dir) || spool::envelope_path(&dir).exists() {
+                continue;
+            }
+            let r = match self.api.get_transfer(id).await {
+                Ok(v) if !v.state.is_terminal() => self
+                    .api
+                    .cancel(id, v.version)
+                    .await
+                    .map(|_| "eksik hazırlık iptal edildi; yeniden gönderin".into()),
+                Ok(v) => Ok(format!("gönderim {}", v.state.as_str())),
+                Err(e) => Err(e),
+            };
+            if r.as_ref()
+                .map_or_else(ClientError::is_permanent_transfer_error, |_| true)
+            {
+                spool::remove_spool(&dir);
+            }
+            out.push((id, r));
+        }
+        out
+    }
+
+    fn send_spools(&self) -> Vec<(Uuid, PathBuf)> {
+        std::fs::read_dir(self.profile.tmp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|d| {
+                let id = d.file_name().to_str()?.strip_prefix("send-")?.parse().ok()?;
+                Some((id, d.path()))
+            })
+            .collect()
+    }
+
     /// Phase 2: seal to the spool, pin the envelope, route/upload, commit.
     pub async fn finish_send(&self, h: SendHandle) -> Result<TransferView> {
         let SendHandle {
@@ -867,9 +1028,6 @@ impl Guide {
             nonce_prefix: guide_crypto::random_nonce_prefix(),
         };
         let dir = self.profile.send_spool(v.transfer_id);
-        crate::fsutil::private_dir(&dir)?;
-        // Live-process marker: `resume` must not cancel a spool that is still being sealed.
-        crate::fsutil::write_atomic(&dir.join("sealing.pid"), std::process::id().to_string().as_bytes())?;
         let (src, wrap, id) = (path, to.wrap_public_key.clone(), v.transfer_id);
         let prog = self.progress.clone();
         let dir2 = dir.clone();
@@ -941,9 +1099,6 @@ impl Guide {
                     }
                     let outcome = if direct_tried {
                         None
-                    } else if let Some(d) = &self.direct {
-                        direct_tried = true;
-                        Some(d.attempt(&v, &env, &dir).await)
                     } else if self.p2p.is_some() && v.state == TransferState::Negotiating {
                         direct_tried = true;
                         Some(self.attempt_direct(&v, &env, &dir).await)
@@ -1101,8 +1256,15 @@ impl Guide {
     }
 
     /// Accept (download lease), verify, publish without overwrite, sign and send receipt.
+    /// Stops with [`ClientError::SenderKeyChanged`] before anything is downloaded when the sender's
+    /// key is not the confirmed one.
     pub async fn receive(&self, id: Uuid, dest_dir: &Path) -> Result<ReceiveOutcome> {
-        self.receive_via(id, dest_dir, None).await
+        self.receive_approved(id, dest_dir, &[]).await
+    }
+
+    /// [`Guide::receive`] with sender fingerprints the user has just confirmed.
+    pub async fn receive_approved(&self, id: Uuid, dest_dir: &Path, approvals: &Approvals) -> Result<ReceiveOutcome> {
+        self.receive_via(id, dest_dir, None, approvals).await
     }
 
     /// `link`: chunks come over an open direct channel (post DIRECT_READY, direct permit)
@@ -1112,15 +1274,65 @@ impl Guide {
         id: Uuid,
         dest_dir: &Path,
         link: Option<&mut crate::p2p::Link>,
+        approvals: &Approvals,
     ) -> Result<ReceiveOutcome> {
         let _g = self.journal_lock.lock().await;
         let mut journal = self.journal()?;
         if let Some(e) = journal.get(id).filter(|e| e.stage != Stage::Downloading).cloned()
-            && let Some(done) = self.resume_saved(&mut journal, e).await?
+            && let Some(done) = self.resume_saved(&mut journal, e, approvals).await?
         {
             return Ok(done);
         }
-        self.download(&mut journal, id, dest_dir, link).await
+        self.download(&mut journal, id, dest_dir, link, approvals).await
+    }
+
+    /// The sender's signing key, compared with the trust store like the key of a message: a
+    /// first-seen device passes marked `New`, a changed one needs the user's approval for exactly
+    /// this fingerprint. `trust.json` is only written on an approval.
+    async fn check_sender(&self, h: &Header, approvals: &Approvals) -> Result<(String, SenderTrust)> {
+        let (device, version) = (h.sender_device_id, h.sender_key_version);
+        let keys = self.api.device_keys(device, version).await?;
+        let fingerprint = guide_crypto::key_fingerprint(&keys.sign_public_key, &keys.wrap_public_key)?;
+        if keys.fingerprint.as_deref().is_some_and(|f| f != fingerprint) {
+            return Err(ClientError::Crypto(guide_crypto::CryptoError::Key));
+        }
+        let path = self.profile.trust_path();
+        let mut store = TrustStore::load(&path)?;
+        let trust = messaging::sender_trust(&store, self.my_device()?, device, &fingerprint);
+        if trust == SenderTrust::Known {
+            return Ok((keys.sign_public_key, trust));
+        }
+        if approvals.iter().any(|(d, f)| *d == device && *f == fingerprint) {
+            // A file sealed under an older key must not take the place of a newer confirmed one.
+            if store.devices.get(&device).is_none_or(|t| t.key_version <= version) {
+                store.confirm(device, h.sender_user_id, version, fingerprint);
+                store.save(&path)?;
+            }
+            return Ok((keys.sign_public_key, SenderTrust::Known));
+        }
+        if trust == SenderTrust::New {
+            return Ok((keys.sign_public_key, trust));
+        }
+        let listed = self.api.directory().await.unwrap_or_default();
+        let listed = listed.into_iter().find(|e| e.device_id == device);
+        let (display_name, device_name) = listed.map_or_else(
+            || ("Gönderen".into(), "dizinde olmayan cihaz".into()),
+            |e| (e.display_name, e.device_name),
+        );
+        Err(ClientError::SenderKeyChanged(Box::new(PendingTrust {
+            entry: DirectoryEntry {
+                user_id: h.sender_user_id,
+                display_name,
+                device_id: device,
+                device_name,
+                key_version: version,
+                sign_public_key: keys.sign_public_key,
+                wrap_public_key: keys.wrap_public_key,
+                fingerprint,
+            },
+            status: TrustStatus::Changed,
+            stored: store.devices.get(&device).map(|t| t.fingerprint.clone()),
+        })))
     }
 
     /// Forget a receive that can no longer complete: entry, unpublished plaintext, sealed prefix.
@@ -1148,6 +1360,7 @@ impl Guide {
         id: Uuid,
         dest_dir: &Path,
         link: Option<&mut crate::p2p::Link>,
+        approvals: &Approvals,
     ) -> Result<ReceiveOutcome> {
         let dest = publish::check_dest_dir(dest_dir)?;
         let me = self.my_device()?;
@@ -1169,7 +1382,10 @@ impl Guide {
         if h.transfer_id != id
             || h.size_bytes != v.size_bytes
             || h.chunk_count != v.chunk_count
+            || h.sender_user_id != v.sender_user_id
             || h.sender_device_id != v.sender_device_id
+            || h.sender_key_version != v.sender_key_version
+            || h.recipient_user_id != v.recipient_user_id
             || h.recipient_key_version != v.recipient_key_version
             || h.recipient_key_version != self.config.key_version
             || h.expires_at != v.expires_at
@@ -1178,6 +1394,14 @@ impl Guide {
             self.report_integrity(id, &e).await;
             return Err(e);
         }
+        let (sender_key, trust) = match self.check_sender(h, approvals).await {
+            // The user decides on the transfer itself, not on a half-finished receive.
+            Err(e @ ClientError::SenderKeyChanged(_)) => {
+                self.forget_receive(journal, id)?;
+                return Err(e);
+            }
+            r => r?,
+        };
         crate::fsutil::ensure_space(&dest, v.size_bytes)?;
         let sidecar = self.recv_sidecar(id);
         let have = std::fs::metadata(sidecar.join(recv::SIDECAR_SEALED))
@@ -1186,7 +1410,6 @@ impl Guide {
         let cipher_total = guide_crypto::cipher_len(v.size_bytes) + v.chunk_count.saturating_sub(1) * TAG_LEN;
         crate::fsutil::private_dir(&self.profile.tmp_dir())?;
         crate::fsutil::ensure_space(&self.profile.tmp_dir(), cipher_total.saturating_sub(have))?;
-        let sender = self.api.device_keys(h.sender_device_id, h.sender_key_version).await?;
         let mut entry = JournalEntry {
             transfer_id: id,
             dest_dir: dest.clone(),
@@ -1247,17 +1470,8 @@ impl Guide {
                     lease: lease.clone(),
                     lost: lost.clone(),
                 };
-                recv::open_verify_resumable(
-                    &env,
-                    &sender.sign_public_key,
-                    &keys,
-                    me,
-                    &mut src,
-                    &dest,
-                    Some(&sidecar),
-                    progress,
-                )
-                .await
+                recv::open_verify_resumable(&env, &sender_key, &keys, me, &mut src, &dest, Some(&sidecar), progress)
+                    .await
             }
             Some(link) => {
                 let stall = self
@@ -1268,7 +1482,7 @@ impl Guide {
                 let mut src = crate::p2p::DirectChunks::new(link, stall, id, v.size_bytes, v.chunk_count, lost.clone());
                 let r = recv::open_verify_resumable(
                     &env,
-                    &sender.sign_public_key,
+                    &sender_key,
                     &keys,
                     me,
                     &mut src,
@@ -1321,7 +1535,7 @@ impl Guide {
         journal.put(entry.clone())?;
         let _ = std::fs::remove_dir_all(&sidecar);
 
-        let out = self.publish_and_receipt(journal, entry, &keys, &env).await;
+        let out = self.publish_and_receipt(journal, entry, &keys, &env, trust).await;
         drop(renew);
         out
     }
@@ -1332,6 +1546,7 @@ impl Guide {
         mut entry: JournalEntry,
         keys: &DeviceKeys,
         env: &Envelope,
+        trust: SenderTrust,
     ) -> Result<ReceiveOutcome> {
         let id = entry.transfer_id;
         let me = self.my_device()?;
@@ -1374,10 +1589,15 @@ impl Guide {
             transfer_id: id,
             path: final_path.clone(),
         });
-        self.send_receipt(journal, entry).await
+        self.send_receipt(journal, entry, Some(trust)).await
     }
 
-    async fn send_receipt(&self, journal: &mut Journal, mut entry: JournalEntry) -> Result<ReceiveOutcome> {
+    async fn send_receipt(
+        &self,
+        journal: &mut Journal,
+        mut entry: JournalEntry,
+        sender_trust: Option<SenderTrust>,
+    ) -> Result<ReceiveOutcome> {
         let id = entry.transfer_id;
         let path = entry.final_path.clone().unwrap_or_default();
         let r = entry
@@ -1394,6 +1614,7 @@ impl Guide {
                     path,
                     receipt_sent: true,
                     status: entry.status_text(),
+                    sender_trust,
                 })
             }
             Err(e) => {
@@ -1411,45 +1632,41 @@ impl Guide {
                     path,
                     receipt_sent: false,
                     status: entry.status_text(),
+                    sender_trust,
                 })
             }
         }
     }
 
-    /// Continue an entry whose file was already verified: check the existing file and resend the
-    /// stored receipt; never create a second copy. `None`: no verified copy is left (the entry is
-    /// dropped) and the file has to be downloaded again. The caller holds `journal_lock`.
-    async fn resume_saved(&self, journal: &mut Journal, entry: JournalEntry) -> Result<Option<ReceiveOutcome>> {
+    /// Continue an entry whose file was already verified; never create a second copy. `None`: no
+    /// verified copy is left (the entry is dropped) and the file has to be downloaded again. The
+    /// caller holds `journal_lock`.
+    async fn resume_saved(
+        &self,
+        journal: &mut Journal,
+        entry: JournalEntry,
+        approvals: &Approvals,
+    ) -> Result<Option<ReceiveOutcome>> {
         let id = entry.transfer_id;
         let hash = entry.file_hash.clone().unwrap_or_default();
         match entry.stage {
             Stage::Downloading => Ok(None),
-            Stage::ReceiptSent | Stage::Published => {
-                let p = entry
+            // The signed receipt states that the verified file was saved at that time. That stays
+            // true when the user has since moved, edited or deleted it.
+            Stage::Published => self.send_receipt(journal, entry, None).await.map(Some),
+            Stage::ReceiptSent => {
+                let path = entry
                     .final_path
                     .clone()
                     .ok_or_else(|| ClientError::State("yayın yolu yok".into()))?;
-                if let Err(e) = recv::verify_file(&p, entry.size_bytes, &hash) {
-                    // Moved or edited by the user. Nothing is left to confirm once the edge closed it.
-                    let closed = match self.api.get_transfer(id).await {
-                        Ok(v) => v.state.is_terminal(),
-                        Err(e) => e.is_permanent_transfer_error(),
-                    };
-                    if entry.stage == Stage::Published && closed {
-                        journal.entries.remove(&id);
-                        journal.save()?;
-                    }
-                    return Err(e);
-                }
-                if entry.stage == Stage::ReceiptSent {
-                    return Ok(Some(ReceiveOutcome {
-                        transfer_id: id,
-                        path: p,
-                        receipt_sent: true,
-                        status: entry.status_text(),
-                    }));
-                }
-                self.send_receipt(journal, entry).await.map(Some)
+                recv::verify_file(&path, entry.size_bytes, &hash)?;
+                Ok(Some(ReceiveOutcome {
+                    transfer_id: id,
+                    path,
+                    receipt_sent: true,
+                    status: entry.status_text(),
+                    sender_trust: None,
+                }))
             }
             Stage::Verified => {
                 let tmp = entry.temp_path.clone().unwrap_or_default();
@@ -1481,8 +1698,17 @@ impl Guide {
                 if env.envelope_hash != entry.envelope_hash {
                     return Err(ClientError::Crypto(guide_crypto::CryptoError::EnvelopeHash));
                 }
+                let trust = match self.check_sender(&env.body.header, approvals).await {
+                    Err(e @ ClientError::SenderKeyChanged(_)) => {
+                        self.forget_receive(journal, id)?;
+                        return Err(e);
+                    }
+                    r => r?.1,
+                };
                 let keys = self.keys()?;
-                self.publish_and_receipt(journal, entry, &keys, &env).await.map(Some)
+                self.publish_and_receipt(journal, entry, &keys, &env, trust)
+                    .await
+                    .map(Some)
             }
         }
     }
@@ -1497,9 +1723,9 @@ impl Guide {
         };
         let entry = journal.get(id).filter(|e| e.stage != Stage::ReceiptSent).cloned()?;
         let dir = entry.dest_dir.clone();
-        Some(match self.resume_saved(&mut journal, entry).await {
+        Some(match self.resume_saved(&mut journal, entry, &[]).await {
             Ok(Some(done)) => Ok(done),
-            Ok(None) => self.download(&mut journal, id, &dir, None).await,
+            Ok(None) => self.download(&mut journal, id, &dir, None, &[]).await,
             Err(e) => Err(e),
         })
     }
@@ -1515,32 +1741,12 @@ impl Guide {
                 }
             }
         }
-        if let Ok(rd) = std::fs::read_dir(self.profile.tmp_dir()) {
-            for d in rd.flatten() {
-                let name = d.file_name().to_string_lossy().to_string();
-                if let Some(id) = name.strip_prefix("send-").and_then(|s| s.parse::<Uuid>().ok()) {
-                    if sealing_alive(&d.path()) {
-                        continue;
-                    }
-                    let r = if spool::read_envelope(&d.path()).is_ok() {
-                        self.drive_upload(id)
-                            .await
-                            .map(|v| format!("gönderim {}", v.state.as_str()))
-                    } else {
-                        // Incomplete preparation: close the old transfer, never re-encrypt it.
-                        spool::remove_spool(&d.path());
-                        match self.api.get_transfer(id).await {
-                            Ok(v) if !v.state.is_terminal() => self
-                                .api
-                                .cancel(id, v.version)
-                                .await
-                                .map(|_| "eksik hazırlık iptal edildi; yeniden gönderin".into()),
-                            Ok(v) => Ok(format!("gönderim {}", v.state.as_str())),
-                            Err(e) => Err(e),
-                        }
-                    };
-                    out.push((id, r));
-                }
+        out.extend(self.close_cut_shares().await);
+        out.extend(self.close_unprepared().await);
+        for (id, dir) in self.send_spools() {
+            if !sealing_alive(&dir) && spool::envelope_path(&dir).exists() {
+                let r = self.drive_upload(id).await;
+                out.push((id, r.map(|v| format!("gönderim {}", v.state.as_str()))));
             }
         }
         out
@@ -1740,9 +1946,11 @@ impl Guide {
     }
 
     /// After (re)connect: pull messages, then list journaled receives to finish and queued items.
-    /// Sender spools are left to the explicit `resume` command.
+    /// Uploads are left to the explicit `resume` command; sends given up offline are cancelled.
     async fn backlog(&self, auto_accept: Option<&Path>) -> std::collections::VecDeque<Work> {
         let _ = self.sync_messages().await;
+        let _ = self.close_cut_shares().await;
+        let _ = self.close_unprepared().await;
         let mut work: std::collections::VecDeque<Work> = self
             .journal()
             .map(|j| j.pending().iter().map(|e| Work::Resume(e.transfer_id)).collect())
@@ -2080,7 +2288,7 @@ impl Guide {
     }
 
     /// Check a conversation's device set for fingerprints that need confirmation, without sending.
-    pub async fn conversation_trust(&self, conv: Uuid) -> Result<Vec<crate::error::PendingTrust>> {
+    pub async fn conversation_trust(&self, conv: Uuid) -> Result<Vec<PendingTrust>> {
         let keys = self.keys()?;
         let me = Me {
             user_id: self.my_user()?,
@@ -2104,14 +2312,18 @@ impl Guide {
     }
 
     /// Share a file in a conversation: one normal transfer per recipient device (own other
-    /// devices included, this device excluded), then one message carrying all transfer ids.
+    /// devices included, this device excluded), then one message carrying their ids.
+    ///
+    /// A device that cannot be served does not stop the others: its transfer is cancelled and it is
+    /// listed in [`SharedFile::missed`]. When no other member gets the file, or the message cannot
+    /// be sent, every copy is cancelled and the error returned, so trying again sends no duplicate.
     pub async fn share_file_in_conversation(
         &self,
         conv: Uuid,
         path: &Path,
         text: &str,
         approvals: &Approvals,
-    ) -> Result<StoredMessage> {
+    ) -> Result<SharedFile> {
         let keys = self.keys()?;
         let my_device = self.my_device()?;
         let me = Me {
@@ -2122,17 +2334,60 @@ impl Guide {
         };
         let devs = self.api.conversation_devices(conv).await?;
         messaging::check_devices(&self.profile.trust_path(), &devs.devices, &me, approvals)?;
-        let mut ids = vec![];
-        let mut handles = vec![];
-        for d in devs.devices.iter().filter(|d| d.device_id != my_device) {
+        let targets: Vec<&DirectoryEntry> = devs.devices.iter().filter(|d| d.device_id != my_device).collect();
+        let (mut created, mut missed) = (vec![], vec![]);
+        let mut failure: Option<ClientError> = None;
+        let mut marker = ShareMarker::new(&self.profile.tmp_dir());
+        for d in &targets {
+            if failure.as_ref().is_some_and(|e| !concerns_one_device(e)) {
+                missed.push((*d).clone());
+                continue;
+            }
             // Already confirmed by the conversation TOFU above.
-            let h = self.begin_send(d, TrustDecision::default(), path, Some(conv)).await?;
-            ids.push(h.transfer.transfer_id);
-            handles.push(h);
+            match self.begin_send(d, TrustDecision::default(), path, Some(conv)).await {
+                Ok(h) => {
+                    if let Err(e) = marker.add(h.transfer.transfer_id) {
+                        failure = Some(e);
+                    }
+                    created.push((*d, h));
+                }
+                Err(e) => {
+                    missed.push((*d).clone());
+                    failure = Some(e);
+                }
+            }
         }
-        for h in handles {
-            self.finish_send(h).await?;
+        let (mut sent, mut open) = (vec![], vec![]);
+        for (d, h) in created {
+            let id = h.transfer.transfer_id;
+            if failure.as_ref().is_none_or(concerns_one_device) {
+                match self.finish_send(h).await {
+                    Ok(_) => {
+                        sent.push((d, id));
+                        continue;
+                    }
+                    Err(e) => failure = Some(e),
+                }
+            }
+            open.push(id);
+            missed.push(d.clone());
         }
+        let online = |e: Option<&ClientError>| !matches!(e, Some(ClientError::Network(_)));
+        let others = |d: &DirectoryEntry| d.user_id != me.user_id;
+        let nobody = sent.is_empty() || (targets.iter().any(|d| others(d)) && !sent.iter().any(|(d, _)| others(d)));
+        if let Some(e) = failure {
+            if nobody {
+                open.extend(sent.iter().map(|(_, id)| *id));
+            }
+            for id in open {
+                self.abandon(id, online(Some(&e))).await;
+            }
+            if nobody {
+                marker.finish();
+                return Err(e);
+            }
+        }
+        let ids: Vec<Uuid> = sent.iter().map(|(_, id)| *id).collect();
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -2142,7 +2397,17 @@ impl Guide {
         } else {
             text.to_owned()
         };
-        self.send_message(conv, &text, None, ids, approvals).await
+        let shared = match self.send_message(conv, &text, None, ids.clone(), approvals).await {
+            Ok(message) => Ok(SharedFile { message, missed }),
+            Err(e) => {
+                for id in ids {
+                    self.abandon(id, online(Some(&e))).await;
+                }
+                Err(e)
+            }
+        };
+        marker.finish();
+        shared
     }
 
     /// Pull pending messages for this device, verify, store, ack.

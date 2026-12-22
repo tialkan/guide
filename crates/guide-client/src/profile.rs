@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ClientError, Result};
-use crate::fsutil::{now_rfc3339, private_dir, write_atomic};
+use crate::fsutil::{now_rfc3339, open_private_rw, private_dir, write_atomic};
 
 /// Environment override for the profiles root (tests, portable installs).
 pub const PROFILE_DIR_ENV: &str = "GUIDE_PROFILE_DIR";
@@ -133,6 +133,41 @@ impl Profile {
     }
 }
 
+/// One process at a time works with a profile (journal, refresh token, trust store). Held by the
+/// CLI and the desktop app for as long as they run; the operating system releases it when the
+/// process ends, however it ends. A phone app is a single process and does not need it.
+#[derive(Debug)]
+pub struct ProfileLock(#[allow(dead_code)] Option<std::fs::File>);
+
+impl Profile {
+    /// `ProfileInUse` when another holder exists. The file itself means nothing and stays behind.
+    pub fn lock(&self) -> Result<ProfileLock> {
+        let f = open_private_rw(&self.dir.join("profile.lock"))?;
+        match f.try_lock() {
+            Ok(()) => Ok(ProfileLock(Some(f))),
+            Err(std::fs::TryLockError::WouldBlock) => Err(ClientError::ProfileInUse),
+            // File systems without locks keep working as they did.
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Ok(ProfileLock(None))
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Like [`Profile::lock`], but gives a holder that is about to finish up to `patience`.
+    pub async fn lock_within(&self, patience: std::time::Duration) -> Result<ProfileLock> {
+        let deadline = tokio::time::Instant::now() + patience;
+        loop {
+            match self.lock() {
+                Err(ClientError::ProfileInUse) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------ trust store
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -187,6 +222,19 @@ impl TrustStore {
         }
     }
 
+    /// Record a fingerprint the user confirmed (not saved yet).
+    pub(crate) fn confirm(&mut self, device_id: Uuid, user_id: Uuid, key_version: u32, fingerprint: String) {
+        self.devices.insert(
+            device_id,
+            TrustedDevice {
+                user_id,
+                key_version,
+                fingerprint,
+                confirmed_at: now_rfc3339(),
+            },
+        );
+    }
+
     /// TOFU: verify the directory fingerprint matches the keys, then require explicit
     /// confirmation for first use and for any change. Persists on acceptance.
     pub fn check(&mut self, path: &Path, e: &DirectoryEntry, d: TrustDecision) -> Result<()> {
@@ -206,15 +254,7 @@ impl TrustStore {
                 current: e.fingerprint.clone(),
             }),
             _ => {
-                self.devices.insert(
-                    e.device_id,
-                    TrustedDevice {
-                        user_id: e.user_id,
-                        key_version: e.key_version,
-                        fingerprint: e.fingerprint.clone(),
-                        confirmed_at: now_rfc3339(),
-                    },
-                );
+                self.confirm(e.device_id, e.user_id, e.key_version, e.fingerprint.clone());
                 self.save(path)
             }
         }

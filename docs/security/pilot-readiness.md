@@ -5,6 +5,8 @@
 > İzin gelene kadar tek seçenek sentetik verilerle yürütülecek bir laboratuvar senaryosudur (AYBÜ TBMYO laboratuvarı ya da eşdeğer izole ortam). Bu senaryo bir pilot gösterimi olarak **henüz yürütülmemiştir**; adımların teknik karşılıkları kabul testlerinde ve Pi 5 sahasında ayrı ayrı sınandı (aşağıdaki tablo).
 >
 > Durum sütunları 22.12.2026'da güncellendi.
+>
+> Kaynak ağaç özeti (`treeDigest`) 23.12.2026'dan beri panel dosyalarını (`resources/`, `public/`) da kapsar; daha eski kanıtlardaki özetler önceki yöntemle üretilmiştir ve yenileriyle karşılaştırılamaz.
 
 ## Karar
 

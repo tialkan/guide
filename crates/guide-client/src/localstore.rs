@@ -6,10 +6,15 @@
 //! The 32-byte key lives only in the OS-protected KeyStore (item `local-store-key`).
 //! One fsynced write per batch; a torn last line (crash mid-write) is ignored on load and cut off
 //! before the next append.
+//!
+//! State changes (read marks, delivery counts, conversation views) add lines, so opening the store
+//! rewrites it once enough lines are superseded: the folded state is sealed again under fresh
+//! random nonces, read back, compared and moved over the old file. No message is ever dropped.
+//! Appends and the rewrite exclude each other through `local.enc.lock`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
-use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ClientError, Result};
-use crate::fsutil::parse_rfc3339;
+use crate::fsutil::{open_private_rw, parse_rfc3339, write_atomic};
 use crate::keystore::{ITEM_LOCAL_STORE, KeyStore};
 
 const AAD: &[u8] = b"guide.local.v1";
@@ -152,7 +157,7 @@ pub enum LocalRecord {
     Conversation(guide_contracts::ConversationView),
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct LocalState {
     pub messages: BTreeMap<Uuid, StoredMessage>,
     pub failed: HashMap<Uuid, String>,
@@ -217,6 +222,35 @@ impl LocalState {
         }
     }
 
+    /// The fewest records that fold to this state.
+    fn records(&self) -> Vec<LocalRecord> {
+        // Exhaustive, so that a new field cannot be left out of the rewrite.
+        let Self {
+            messages,
+            failed,
+            read,
+            reported,
+            transfers,
+            conversations,
+        } = self;
+        let mut v: Vec<LocalRecord> = messages.values().cloned().map(LocalRecord::Message).collect();
+        v.extend(failed.iter().map(|(id, code)| LocalRecord::Failed {
+            message_id: *id,
+            code: code.clone(),
+        }));
+        v.extend(read.iter().map(|(id, up_to)| LocalRecord::Read {
+            conversation_id: *id,
+            up_to: up_to.clone(),
+        }));
+        v.extend(reported.iter().map(|(id, up_to)| LocalRecord::ReadReported {
+            conversation_id: *id,
+            up_to: up_to.clone(),
+        }));
+        v.extend(transfers.values().cloned().map(LocalRecord::Transfer));
+        v.extend(conversations.values().cloned().map(LocalRecord::Conversation));
+        v
+    }
+
     /// Messages of one conversation, oldest first (edge receive time, then id).
     pub fn conversation(&self, id: Uuid) -> Vec<&StoredMessage> {
         let mut v: Vec<_> = self.messages.values().filter(|m| m.conversation_id == id).collect();
@@ -238,7 +272,20 @@ impl LocalState {
 pub struct LocalStore {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
-    lock: Mutex<()>,
+}
+
+/// Two `Guide`s in one process may share a store (a session being replaced), and not every
+/// platform has file locks, so access within the process is serialized for all stores.
+static IO: Mutex<()> = Mutex::new(());
+
+/// Superseded lines worth a rewrite: at least this many and a quarter of the file.
+const COMPACT_MIN_LINES: usize = 64;
+
+struct Folded {
+    state: LocalState,
+    lines: usize,
+    /// The last line is complete but unreadable: `load` tolerates it, a rewrite would erase it.
+    bad_last_line: bool,
 }
 
 impl std::fmt::Debug for LocalStore {
@@ -292,15 +339,14 @@ impl LocalStore {
                 a
             }
         };
-        Ok(Self::with_key(path, key))
+        let store = Self::with_key(path, key);
+        // Best effort: on any failure the old file stays as it is, and `load` reports damage.
+        let _ = store.compact();
+        Ok(store)
     }
 
     pub fn with_key(path: PathBuf, key: Zeroizing<[u8; 32]>) -> Self {
-        Self {
-            path,
-            key,
-            lock: Mutex::new(()),
-        }
+        Self { path, key }
     }
 
     pub fn path(&self) -> &Path {
@@ -352,7 +398,8 @@ impl LocalStore {
             buf.push_str(&self.seal(r)?);
             buf.push('\n');
         }
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _io = IO.lock().unwrap_or_else(|p| p.into_inner());
+        let _file = self.lock_file()?;
         let mut o = OpenOptions::new();
         o.read(true).append(true).create(true);
         #[cfg(unix)]
@@ -361,8 +408,6 @@ impl LocalStore {
             o.mode(0o600);
         }
         let mut f = o.open(&self.path)?;
-        // Another process (CLI next to `watch`) may append too; not supported on every platform.
-        let _ = f.lock();
         let len = f.metadata()?.len();
         let keep = complete_len(&mut f, len)?;
         if keep < len {
@@ -375,25 +420,43 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Exclude other processes. `None` where the platform has no file locks. A separate file,
+    /// because a rewrite replaces the store itself.
+    fn lock_file(&self) -> Result<Option<std::fs::File>> {
+        let mut name = self.path.clone().into_os_string();
+        name.push(".lock");
+        let f = open_private_rw(Path::new(&name))?;
+        match f.lock() {
+            Ok(()) => Ok(Some(f)),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Load and fold every record. A damaged last line (torn write) is skipped; damage
     /// anywhere else is reported, never ignored.
     pub fn load(&self) -> Result<LocalState> {
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut st = LocalState::default();
-        let f = match std::fs::File::open(&self.path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(st),
-            Err(e) => return Err(e.into()),
+        let _io = IO.lock().unwrap_or_else(|p| p.into_inner());
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => Ok(self.fold(&text)?.state),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LocalState::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn fold(&self, text: &str) -> Result<Folded> {
+        let mut out = Folded {
+            state: LocalState::default(),
+            lines: text.lines().count(),
+            bad_last_line: false,
         };
-        let lines: Vec<String> = std::io::BufReader::new(f).lines().collect::<std::io::Result<_>>()?;
-        let last = lines.len().saturating_sub(1);
-        for (i, l) in lines.iter().enumerate() {
+        for (i, l) in text.lines().enumerate() {
             if l.trim().is_empty() {
                 continue;
             }
             match self.open_line(l) {
-                Ok(r) => st.apply(r),
-                Err(_) if i == last => {}
+                Ok(r) => out.state.apply(r),
+                Err(_) if i + 1 == out.lines => out.bad_last_line = text.ends_with('\n'),
                 Err(e) => {
                     return Err(ClientError::Other(format!(
                         "yerel mesaj deposu bozuk (satır {}): {e}",
@@ -402,7 +465,58 @@ impl LocalStore {
                 }
             }
         }
-        Ok(st)
+        Ok(out)
+    }
+
+    /// Rewrite the store without superseded lines when there are enough of them. Returns whether
+    /// it did. The old file is replaced by one atomic rename, after the new content has been
+    /// decrypted again and folds to the same state.
+    fn compact(&self) -> Result<bool> {
+        let _io = IO.lock().unwrap_or_else(|p| p.into_inner());
+        let file = self.lock_file()?;
+        // An Android app is one process, so `IO` is enough there; elsewhere another process may
+        // be appending to the file this would replace.
+        if file.is_none() && !cfg!(target_os = "android") {
+            return Ok(false);
+        }
+        self.remove_interrupted_rewrites();
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let old = self.fold(&text)?;
+        let records = old.state.records();
+        let superseded = old.lines.saturating_sub(records.len());
+        if old.bad_last_line || superseded < COMPACT_MIN_LINES || superseded * 4 < old.lines {
+            return Ok(false);
+        }
+        let mut new = String::with_capacity(text.len());
+        for r in &records {
+            new.push_str(&self.seal(r)?);
+            new.push('\n');
+        }
+        if self.fold(&new)?.state != old.state {
+            return Err(ClientError::Other("yerel mesaj deposu sıkıştırılamadı".into()));
+        }
+        write_atomic(&self.path, new.as_bytes())?;
+        Ok(true)
+    }
+
+    /// Temporary files of a rewrite that a crash cut short (`fsutil::write_atomic` names).
+    fn remove_interrupted_rewrites(&self) {
+        let (Some(dir), Some(name)) = (self.path.parent(), self.path.file_name().and_then(|n| n.to_str())) else {
+            return;
+        };
+        let prefix = format!(".{name}.");
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp"))
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 }
 
@@ -486,6 +600,153 @@ mod tests {
         let st = s.load().unwrap();
         let texts: Vec<_> = st.conversation(conv).iter().map(|m| m.text.clone()).collect();
         assert_eq!(texts, ["0", "1", "2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store whose file has many superseded lines, and the state it folds to.
+    fn grown(dir: &Path, ks: &MemKeyStore) -> (PathBuf, LocalState) {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("local.enc");
+        let s = LocalStore::open(path.clone(), ks).unwrap();
+        let conv = Uuid::new_v4();
+        let m: Vec<_> = (0..5)
+            .map(|i| msg(conv, &format!("{i}"), &format!("2026-12-16T10:00:0{i}Z"), i % 2 == 0))
+            .collect();
+        s.append(&m.iter().cloned().map(LocalRecord::Message).collect::<Vec<_>>())
+            .unwrap();
+        s.append(&[LocalRecord::Failed {
+            message_id: Uuid::new_v4(),
+            code: "VERIFY_FAILED".into(),
+        }])
+        .unwrap();
+        let mut recs = vec![];
+        for i in 0..60 {
+            let at = format!("2026-12-16T10:01:{i:02}Z");
+            recs.push(LocalRecord::Read {
+                conversation_id: conv,
+                up_to: at.clone(),
+            });
+            recs.push(LocalRecord::ReadReported {
+                conversation_id: conv,
+                up_to: at.clone(),
+            });
+            recs.push(LocalRecord::Receipt {
+                message_id: m[0].message_id,
+                // The highest count is not in the last record.
+                delivered: 3 - u64::from(i == 59),
+                total: 3,
+                read_users: i % 3,
+                recipient_users: 2,
+            });
+            recs.push(LocalRecord::Transfer(TransferMeta {
+                transfer_id: conv,
+                direction: LocalDirection::In,
+                file_name: format!("{i}.txt"),
+                peer_name: None,
+                peer_device_id: None,
+                conversation_id: None,
+                recorded_at: at,
+            }));
+        }
+        s.append(&recs).unwrap();
+        let st = s.load().unwrap();
+        (path, st)
+    }
+
+    fn lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn opening_a_grown_store_shrinks_it_without_losing_anything() {
+        let dir = std::env::temp_dir().join(format!("guide-compact-{}", Uuid::new_v4()));
+        let ks = MemKeyStore::default();
+        let (path, before) = grown(&dir, &ks);
+        let old = lines(&path);
+        // Left by a rewrite that was cut short.
+        let stale = dir.join(".local.enc.yarim.tmp");
+        std::fs::write(&stale, b"yarim").unwrap();
+
+        let s = LocalStore::open(path.clone(), &ks).unwrap();
+        assert_eq!(s.load().unwrap(), before);
+        let new = lines(&path);
+        assert_eq!(new.len(), before.records().len());
+        assert!(new.len() < old.len());
+        assert!(!stale.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Every sealed line, old and new, has its own nonce.
+        let nonces: std::collections::HashSet<_> = old
+            .iter()
+            .chain(&new)
+            .map(|l| guide_crypto::unb64(l).unwrap()[..12].to_vec())
+            .collect();
+        assert_eq!(nonces.len(), old.len() + new.len());
+
+        // Nothing left to gain: the next open keeps the file as it is.
+        LocalStore::open(path.clone(), &ks).unwrap();
+        assert_eq!(lines(&path), new);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_opened_before_the_rewrite_still_appends_to_the_new_file() {
+        let dir = std::env::temp_dir().join(format!("guide-compact-two-{}", Uuid::new_v4()));
+        let ks = MemKeyStore::default();
+        let (path, before) = grown(&dir, &ks);
+        let key = Zeroizing::new(ks.get(ITEM_LOCAL_STORE).unwrap().unwrap()[..].try_into().unwrap());
+        let earlier = LocalStore::with_key(path.clone(), key);
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let key = earlier.key.clone();
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let s = LocalStore::with_key(path, key);
+                    for i in 0..20 {
+                        let m = msg(Uuid::nil(), &format!("{t}-{i}"), "2026-12-16T11:00:00Z", false);
+                        s.append(&[LocalRecord::Message(m)]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        LocalStore::open(path.clone(), &ks).unwrap();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(earlier.load().unwrap().messages.len(), before.messages.len() + 80);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn damage_is_never_rewritten_away() {
+        let dir = std::env::temp_dir().join(format!("guide-compact-bad-{}", Uuid::new_v4()));
+        let ks = MemKeyStore::default();
+        let (path, before) = grown(&dir, &ks);
+        let good = std::fs::read_to_string(&path).unwrap();
+        // Torn tail: a write that never finished. It goes, everything before it stays.
+        std::fs::write(&path, format!("{good}yarim")).unwrap();
+        let s = LocalStore::open(path.clone(), &ks).unwrap();
+        assert_eq!(s.load().unwrap(), before);
+        assert!(lines(&path).len() < good.lines().count());
+        // A complete but unreadable last line, damage in the middle, or another key: untouched.
+        for bad in [format!("{good}AAAA\n"), format!("AAAA\n{good}")] {
+            std::fs::write(&path, &bad).unwrap();
+            LocalStore::open(path.clone(), &ks).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        std::fs::write(&path, &good).unwrap();
+        let other = MemKeyStore::default();
+        other.put(ITEM_LOCAL_STORE, &[9u8; 32]).unwrap();
+        let s = LocalStore::open(path.clone(), &other).unwrap();
+        assert!(s.load().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

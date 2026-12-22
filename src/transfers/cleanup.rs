@@ -94,12 +94,8 @@ pub async fn sweep() -> ApiResult<CleanupReport> {
             }
         }
     }
-    let purged = crate::services::messaging::purge_due().await?;
-    if !purged.is_empty() {
-        let physical = checkpoint_wal().await.is_ok();
-        crate::services::messaging::record_purged(&purged, physical).await?;
-        report.messages_purged = purged.len();
-    }
+    report.messages_purged = crate::services::messaging::purge_due().await?;
+    record_physical().await?;
     report.reads_purged = crate::services::messaging::purge_expired_reads().await?;
     prune_ephemeral().await?;
     crate::services::retention::enforce(now_ms()).await?;
@@ -210,8 +206,10 @@ async fn dispose(job: i64, transfer: &str) -> ApiResult<()> {
         return Err(laravel::Error::from(std::io::Error::other("objects still present")).into());
     }
     let objects = keys.len() as i64;
-    // Logical deletion first: ciphertext rows, the envelope body (wrapped DEK) and every
-    // content-bearing replay record (idempotency responses, delivered notifications).
+    // One transaction: ciphertext rows, the envelope body (wrapped DEK), every content-bearing
+    // replay record (idempotency responses, delivered notifications) and the evidence for them.
+    // The files went first: a crash before this commit repeats the job with the chunk rows, and
+    // so the counts, still there. `record_physical` completes the record.
     tx(async |_| {
         db::query!("DELETE FROM chunks WHERE transfer_id = {transfer}")
             .delete()
@@ -233,24 +231,44 @@ async fn dispose(job: i64, transfer: &str) -> ApiResult<()> {
         db::query!("UPDATE leases SET active = 0 WHERE transfer_id = {transfer}")
             .update()
             .await?;
-        Ok(())
-    })
-    .await?;
-    // Physical evidence is separate (section 6.2.5): secure_delete zeroed the freed cells, the
-    // checkpoint removes the old page images from the WAL. Media-level erasure is A7's plan.
-    let physical = checkpoint_wal().await.is_ok();
-    let physical_method = PHYSICAL_METHOD;
-    tx(async |_| {
         db::query!(
-            "INSERT INTO disposal_records (subject_kind, transfer_id, method, objects, bytes, verified, result, physical_method, physical_verified, created_at)
+            "INSERT INTO disposal_records (subject_kind, transfer_id, method, objects, bytes, verified, result, created_at)
              VALUES ('transfer', {transfer}, 'chunk files unlink+fsync, verified absent; envelope body and wrapped key nulled; replay records deleted',
-                     {objects}, {bytes}, 1, 'DONE', {physical_method}, {physical}, {now})"
+                     {objects}, {bytes}, 1, 'DONE', {now})"
         )
         .insert()
         .await?;
         db::query!("UPDATE transfers SET cleanup_state = 'DONE' WHERE id = {transfer}").update().await?;
         db::query!("UPDATE outbox SET state = 'DONE', done_at = {now}, updated_at = {now} WHERE id = {job}").update().await?;
-        audit::append(Event::new("transfer.disposed").transfer(transfer).reason(if physical { "PHYSICAL_OK" } else { "PHYSICAL_PENDING" })).await?;
+        audit::append(Event::new("transfer.disposed").transfer(transfer).reason("PHYSICAL_PENDING")).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Physical evidence is separate (section 6.2.5): secure_delete zeroed the freed cells, the
+/// checkpoint removes the old page images from the WAL. Completes every record committed before
+/// the checkpoint, including those an interrupted pass left open; a busy checkpoint leaves them
+/// for the next pass.
+async fn record_physical() -> ApiResult<()> {
+    let last = db::query!("SELECT MAX(id) FROM disposal_records WHERE physical_method IS NULL")
+        .scalar::<Option<i64>>()
+        .await?
+        .flatten();
+    let Some(last) = last else { return Ok(()) };
+    if let Err(error) = checkpoint_wal().await {
+        tracing::warn!(error = %error, "physical disposal evidence postponed to the next pass");
+        return Ok(());
+    }
+    let method = PHYSICAL_METHOD;
+    tx(async |_| {
+        db::query!(
+            "UPDATE disposal_records SET physical_method = {method}, physical_verified = 1
+             WHERE physical_method IS NULL AND id <= {last}"
+        )
+        .update()
+        .await?;
+        audit::append(Event::new("disposal.physical").reason("PHYSICAL_OK")).await?;
         Ok(())
     })
     .await
@@ -324,9 +342,14 @@ pub async fn reconcile() -> ApiResult<ReconcileReport> {
             report.orphan_objects_removed += 1;
         }
     }
-    let rows = db::query!("SELECT transfer_id, idx, object_key FROM chunks")
-        .select()
-        .await?;
+    // A closed transfer's chunk rows belong to its cleanup job, which counts them for the disposal
+    // record: its files may already be unlinked.
+    let rows = db::query!(
+        "SELECT c.transfer_id, c.idx, c.object_key FROM chunks c JOIN transfers t ON t.id = c.transfer_id
+         WHERE t.state NOT IN ('DELIVERED','EXPIRED','CANCELLED','REJECTED','FAILED')"
+    )
+    .select()
+    .await?;
     let mut broken = std::collections::BTreeSet::new();
     for row in rows {
         let key: String = row.try_get("object_key")?;

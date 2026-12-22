@@ -14,6 +14,8 @@ final class Listener: EventListener, @unchecked Sendable {
 struct TrustPrompt: Identifiable {
     let id = UUID()
     let pending: [PendingDevice]
+    /// The answer decides whether a file is received, not whether something is sent.
+    let receiving: Bool
     let cancel: @MainActor () -> Void
     let resume: @MainActor ([Approval]) async -> Void
 }
@@ -255,13 +257,16 @@ final class AppModel: ObservableObject {
     }
 
     func accept(_ t: TransferInfo) async {
-        if let r = await run({ [inboxDir] in try await $0.acceptTransfer(transferId: t.transferId, destDir: inboxDir.path) }) {
+        await attempt(receiving: true, done: { [weak self] in
+            self?.progress[t.transferId] = nil
+            Task { await self?.refreshTransfers() }
+        }) { [weak self, inboxDir] core, approvals in
+            let r = try await core.acceptTransfer(transferId: t.transferId, destDir: inboxDir.path, approvals: approvals)
+            guard let self else { return }
             remember(t.transferId, r.path)
             haptic(.success)
             showToast("Kaydedildi: \((r.path as NSString).lastPathComponent)")
         }
-        progress[t.transferId] = nil
-        await refreshTransfers()
     }
     func reject(_ t: TransferInfo) async { await run { try await $0.rejectTransfer(transferId: t.transferId) }; await refreshTransfers() }
     func cancel(_ t: TransferInfo) async { await run { try await $0.cancelTransfer(transferId: t.transferId) }; progress[t.transferId] = nil; await refreshTransfers() }
@@ -286,9 +291,9 @@ final class AppModel: ObservableObject {
         try? FileManager.default.removeItem(at: copy.deletingLastPathComponent())
     }
 
-    /// Runs a send. When fingerprints must be confirmed it asks, then repeats with the approvals.
-    /// `done` runs once it is over (sent, failed or given up), not while the question is open.
-    private func attempt(approvals: [Approval] = [], done: @escaping @MainActor () -> Void = {},
+    /// Runs a send, or a receive (`receiving`). When fingerprints must be confirmed it asks, then repeats with the approvals.
+    /// `done` runs once it is over (finished, failed or given up), not while the question is open.
+    private func attempt(receiving: Bool = false, approvals: [Approval] = [], done: @escaping @MainActor () -> Void = {},
                          _ block: @escaping @MainActor (GuideCore, [Approval]) async throws -> Void) async {
         guard let core else { return done() }
         busy = true; defer { busy = false }
@@ -296,10 +301,14 @@ final class AppModel: ObservableObject {
         do { try await block(core, approvals) }
         catch let CoreError.TrustRequired(pending) {
             cancelTrust()
-            trustPrompt = TrustPrompt(pending: pending, cancel: done) { [weak self] more in
-                await self?.attempt(approvals: approvals + more, done: done, block)
+            trustPrompt = TrustPrompt(pending: pending, receiving: receiving, cancel: done) { [weak self] more in
+                await self?.attempt(receiving: receiving, approvals: approvals + more, done: done, block)
             }
             return
+        } catch CoreError.NotLoggedIn {
+            me = nil
+            await refreshStatus()
+            error = "Oturum kapandı; yeniden giriş yapın."
         } catch { self.error = describe(error); haptic(.error) }
         done()
     }
@@ -381,11 +390,14 @@ final class AppModel: ObservableObject {
     /// Message or file share (our plaintext copy, deleted afterwards). `sent` runs only on success.
     func post(_ id: String, text: String, file: URL? = nil, replyTo: String? = nil, sent: @escaping @MainActor () -> Void) async {
         await attempt(done: { [weak self] in if let file { self?.discard(file) } }) { [weak self] core, approvals in
-            if let file { _ = try await core.shareFile(conversationId: id, path: file.path, text: text, approvals: approvals) }
+            var missed: String?
+            if let file { missed = try await core.shareFile(conversationId: id, path: file.path, text: text, approvals: approvals).missedNote }
             else { _ = try await core.sendMessage(conversationId: id, text: text, replyTo: replyTo, approvals: approvals) }
             sent()
             self?.haptic(.success)
             await self?.open(id)
+            // After `open`, which clears the banner.
+            if let missed { self?.error = missed }
         }
     }
 

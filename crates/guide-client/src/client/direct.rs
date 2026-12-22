@@ -16,6 +16,14 @@ use tokio_tungstenite::tungstenite::Message;
 use super::*;
 use crate::p2p::{self, DirectEvidence, Link, SignalMsg, SignalPort};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectOutcome {
+    /// Recipient acknowledged all chunks; the edge closes the transfer with the receipt.
+    Completed,
+    /// Direct path unusable: report this reason on the route API, then TCP.
+    Fallback(RouteReason),
+}
+
 struct Route {
     negotiation: Uuid,
     peer: Uuid,
@@ -352,7 +360,7 @@ impl Guide {
             }
             Ok(mut link) => {
                 self.record_evidence(link.evidence.clone(), "CHANNEL_OPEN");
-                let res = self.receive_via(id, dest, Some(&mut link)).await;
+                let res = self.receive_via(id, dest, Some(&mut link), &[]).await;
                 link.collect_counters().await;
                 link.close().await;
                 let ev = link.evidence.clone();

@@ -1,4 +1,4 @@
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Read};
 use std::path::PathBuf;
 
 use laravel::console::{Console, command};
@@ -462,28 +462,86 @@ pub async fn backup_create(
 }
 
 /// Guide 9: restore a `backup:create` file. Needs the writer lock (no `serve` running). Every
-/// session ends; open transfers and unpurged messages become `RESTORED_WITHOUT_DATA`; deleted
-/// content is not brought back.
+/// session ends, every device waits for approval again and service keys are revoked; open
+/// transfers and unpurged messages become `RESTORED_WITHOUT_DATA`; deleted content is not brought
+/// back.
 #[command("backup:restore")]
 pub async fn backup_restore(
     /// Backup file.
     #[arg(long = "in")]
     input: PathBuf,
     #[arg(long)] key_file: PathBuf,
+    database: laravel::container::Inject<laravel::db::DatabaseManager>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
     let secret = guide_crypto::zeroize::Zeroizing::new(std::fs::read(&key_file)?);
-    match crate::services::backup::restore(&secret, &input).await {
+    match crate::services::backup::restore(&database, &secret, &input).await {
         Ok(report) => {
             console.success(format!(
                 "Geri yüklendi: {}",
                 serde_json::to_string(&report).unwrap_or_default()
+            ));
+            console.warn("Bütün cihazlar onay bekliyor: panelde Cihazlar sayfasında parmak izini karşılaştırıp yeniden onaylayın, yedekten sonra iptal ettiğiniz cihazları onaylamayın. Yeni kayıt kodu gerekmez. Servis anahtarları iptal edildi; yenilerini üretin.");
+            console.warn(format!(
+                "Panele girebilen yöneticiler: {}. Yedekten sonra kilitlediğiniz bir hesap varsa şimdi yeniden kilitleyin; değiştirdiğiniz yönetici sertifikasını (admin:set-cert) ve parolaları yeniden değiştirin.",
+                if report.active_admins.is_empty() { "yok (admin:set-cert ile sertifika tanımlayın)".to_string() } else { report.active_admins.join(", ") }
             ));
             console.warn("Dış denetim kontrol noktası yedekten ileride ise `audit:verify` başarısız olur (beklenen: kayıp aralık görünür kalır).");
             Ok(0)
         }
         Err(error) => {
             console.error(format!("Geri yükleme başarısız: {error}"));
+            Ok(1)
+        }
+    }
+}
+
+/// Encrypt an archive read from standard input with the backup key (`ops/backup.sh`: closed audit
+/// periods and checkpoints).
+#[command("backup:seal-archive")]
+pub async fn backup_seal_archive(
+    /// Output file (written 0600).
+    #[arg(long)]
+    out: PathBuf,
+    /// The backup key file (see backup:create).
+    #[arg(long)]
+    key_file: PathBuf,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let mut plain = Vec::new();
+    std::io::stdin().lock().read_to_end(&mut plain)?;
+    if plain.is_empty() {
+        console.error("Standart girdi boş; arşiv yazılmadı.");
+        return Ok(1);
+    }
+    let secret = guide_crypto::zeroize::Zeroizing::new(std::fs::read(&key_file)?);
+    let sealed = crate::services::backup::seal_archive(&secret, &plain)?;
+    guide_pki::write_file(&out, &sealed, 0o600)?;
+    console.success(format!("Şifreli arşiv yazıldı: {}", out.display()));
+    Ok(0)
+}
+
+/// Decrypt a `backup:seal-archive` file.
+#[command("backup:open-archive")]
+pub async fn backup_open_archive(
+    /// Encrypted archive.
+    #[arg(long = "in")]
+    input: PathBuf,
+    /// Output file (written 0600).
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)] key_file: PathBuf,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let secret = guide_crypto::zeroize::Zeroizing::new(std::fs::read(&key_file)?);
+    match crate::services::backup::open_archive(&secret, &std::fs::read(&input)?) {
+        Ok(plain) => {
+            guide_pki::write_file(&out, &plain, 0o600)?;
+            console.success(format!("Arşiv açıldı: {}", out.display()));
+            Ok(0)
+        }
+        Err(error) => {
+            console.error(format!("Arşiv açılamadı: {error}"));
             Ok(1)
         }
     }

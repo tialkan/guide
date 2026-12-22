@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use guide_client::localstore::SenderTrust;
 use guide_client::profile::TrustStatus;
-use guide_client::{ClientError, Guide, Profile, Progress, TrustDecision, os_keystore};
+use guide_client::{ClientError, Guide, PendingTrust, Profile, Progress, SharedFile, TrustDecision, os_keystore};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -103,6 +104,9 @@ enum Cmd {
         id: Uuid,
         #[arg(long)]
         dir: PathBuf,
+        /// Gönderenin değişmiş parmak izini onayla (ayrı kanaldan doğruladığınız izin kendisi).
+        #[arg(long = "trust-new-key", value_name = "PARMAK_IZI")]
+        trust_new_key: Option<String>,
     },
     Reject {
         id: Uuid,
@@ -336,6 +340,9 @@ fn progress_sink(json: bool) -> guide_client::ProgressSink {
     })
 }
 
+/// How long a command waits for another one on the same profile to finish.
+const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
 fn transfer_line(t: &guide_contracts::TransferView) -> String {
     format!(
         "{}  {:<11}  {:>12} bayt  rota {:?}  bitiş {}",
@@ -350,6 +357,11 @@ fn transfer_line(t: &guide_contracts::TransferView) -> String {
 async fn run(cli: Cli) -> Result<(), ClientError> {
     let out = Out { json: cli.json };
     let profile = Profile::open(&cli.profile)?;
+    // Held until the process ends. `health` neither signs in nor changes the profile.
+    let _lock = match cli.cmd {
+        Cmd::Health => None,
+        _ => Some(profile.lock_within(LOCK_PATIENCE).await?),
+    };
     match cli.cmd {
         Cmd::Init { edge, ca } => {
             let c = Guide::init(&profile, &edge, &ca)?;
@@ -562,12 +574,42 @@ async fn run(cli: Cli) -> Result<(), ClientError> {
                 }
             });
         }
-        Cmd::Receive { id, dir } => {
+        Cmd::Receive { id, dir, trust_new_key } => {
             g.whoami().await?;
-            let o = g.receive(id, &dir).await?;
+            let approve = |p: &PendingTrust| vec![(p.entry.device_id, p.entry.fingerprint.clone())];
+            let o = match g.receive(id, &dir).await {
+                Err(ClientError::SenderKeyChanged(p)) => {
+                    let fp = p.entry.fingerprint.as_str();
+                    let confirmed = match &trust_new_key {
+                        Some(given) => given.split_whitespace().collect::<String>() == fp,
+                        None => {
+                            eprintln!(
+                                "UYARI: Gönderenin anahtarı DEĞİŞTİ: {} / {}\n  önceki: {}\n  yeni:   {fp}",
+                                p.entry.display_name,
+                                p.entry.device_name,
+                                p.stored.as_deref().unwrap_or("-"),
+                            );
+                            confirm("Yeni parmak izini gönderenle ayrı kanaldan doğruladınız mı?")
+                        }
+                    };
+                    if !confirmed {
+                        return Err(ClientError::SenderKeyChanged(p));
+                    }
+                    g.receive_approved(id, &dir, &approve(&p)).await?
+                }
+                r => r?,
+            };
+            let unconfirmed = o.sender_trust == Some(SenderTrust::New);
             out.emit(
-                json!({"transferId": o.transfer_id, "path": o.path, "receiptSent": o.receipt_sent, "status": o.status}),
-                || format!("{}: {}", o.status, o.path.display()),
+                json!({"transferId": o.transfer_id, "path": o.path, "receiptSent": o.receipt_sent, "status": o.status, "senderTrust": o.sender_trust}),
+                || {
+                    let note = if unconfirmed {
+                        "\nBu gönderenin parmak izi henüz onaylanmadı."
+                    } else {
+                        ""
+                    };
+                    format!("{}: {}{note}", o.status, o.path.display())
+                },
             );
         }
         Cmd::Reject { id } => {
@@ -737,15 +779,25 @@ async fn chat(g: &Guide, out: &Out, cmd: ChatCmd) -> Result<(), ClientError> {
             for round in 0..2 {
                 let r = match &file {
                     Some(f) => g.share_file_in_conversation(conv, f, &text, &approvals).await,
-                    None => g.send_message(conv, &text, reply_to, vec![], &approvals).await,
+                    None => g
+                        .send_message(conv, &text, reply_to, vec![], &approvals)
+                        .await
+                        .map(|message| SharedFile {
+                            message,
+                            missed: vec![],
+                        }),
                 };
                 match r {
-                    Ok(m) => {
-                        out.emit(json!({"message": m}), || {
-                            format!(
+                    Ok(SharedFile { message: m, missed }) => {
+                        out.emit(json!({"message": m, "missedDevices": missed.iter().map(|d| d.device_id).collect::<Vec<_>>()}), || {
+                            let mut s = format!(
                                 "Gönderildi: {} ({}/{} cihaza teslim)",
                                 m.message_id, m.delivered_devices, m.recipient_devices
-                            )
+                            );
+                            if let Some(note) = guide_client::missed_note(&missed) {
+                                s = format!("{s}\nUYARI: {note}");
+                            }
+                            s
                         });
                         return Ok(());
                     }

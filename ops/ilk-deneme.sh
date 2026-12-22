@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # GUIDE ilk deneme kurulumu: root gerektirmez, her şey tek klasörde durur.
 # Kullanım: ADRES=<sunucunun IP'si> AG=<deneme ağı CIDR> bash ilk-deneme.sh
-# x86_64 sunucuda: PAKET=guide-edge_0.1.0_amd64 ekleyin. Kaldırmak: pkill -u "$USER" -x guide-edge; rm -rf ~/guide-deneme
+# x86_64 sunucuda: PAKET=guide-edge_0.1.1_amd64 ekleyin. Kaldırmak: pkill -u "$USER" -x guide-edge; rm -rf ~/guide-deneme
 # Üretim kurulumu için bu betiği değil docs/ops/install.md yolunu kullanın (ayrı CA makinesi, systemd).
 set -euo pipefail
 : "${ADRES:?ADRES gerekli}" "${AG:?AG gerekli}"
 PORT="${PORT:-9443}"
 AD="${AD:-$ADRES}"   # DNS kaydı yoksa IP adresi yeterli
-PAKET="${PAKET:-guide-edge_0.1.0_arm64}"
+PAKET="${PAKET:-guide-edge_0.1.1_arm64}"
 K="${K:-$HOME/guide-deneme}"
 
 if [ -e "$K/ayar/guide.env" ]; then

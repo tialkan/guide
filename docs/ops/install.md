@@ -2,7 +2,7 @@
 
 Bu rehber paketi doğrulamaktan panelin açılmasına kadar her adımı **gerçek komutlarla** verir.
 Kurulum internet gerektirmez. Örnek değerler: hizmet adı `guide.kurum.local`, kurum içi adres
-`10.20.0.5`, kurum ağı `10.20.0.0/16`, sürüm `0.1.0`.
+`10.20.0.5`, kurum ağı `10.20.0.0/16`, sürüm `0.1.1`.
 
 **Kanıt durumu (17.12.2026, macOS arm64, release ikilisi):**
 - §3–§6 bu belgedeki biçimiyle çalıştırıldı (yollar geçici bir kök altına taşındı, `sudo`/`runuser` yok).
@@ -22,7 +22,7 @@ Kurulum internet gerektirmez. Örnek değerler: hizmet adı `guide.kurum.local`,
 
 - Raspberry Pi 5 8 GB, Raspberry Pi OS 64 bit (bookworm, glibc 2.36). Donanım: [hardware.md](hardware.md).
 - NVMe disk, `/var/lib/guide` olarak bağlı. Edge SD karta yazmaz.
-- Paket: `guide-edge_0.1.0_arm64.tar.gz`. Laboratuvar x86_64 sunucusu için `_amd64` paketi.
+- Paket: `guide-edge_0.1.1_arm64.tar.gz`. Laboratuvar x86_64 sunucusu için `_amd64` paketi.
 - Ayrı ve çevrimdışı bir **CA makinesi**. Bu bir dizüstü bilgisayar olabilir; aynı paketin ikilisi
   ya da `cargo build --release` ile çalışır. Kök CA anahtarı edge'e hiç kopyalanmaz.
 - Araçlar: `sha256sum`, `findmnt`, `curl`, `systemctl`. Raspberry Pi OS'ta hazır gelir.
@@ -33,8 +33,8 @@ USB veya kurum içi ağ ile gelen dosyalar:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing  # sürüm sayfasındaki özetler; kendi derlemenizde dist/SHA256SUMS
-tar xzf guide-edge_0.1.0_arm64.tar.gz
-cd guide-edge_0.1.0_arm64
+tar xzf guide-edge_0.1.1_arm64.tar.gz
+cd guide-edge_0.1.1_arm64
 sha256sum -c --quiet SHA256SUMS                # paket içindeki her dosya
 cat VERSION.json                               # sürüm, hedef, en düşük glibc, ağaç özeti
 ```
@@ -111,7 +111,7 @@ sudoedit /etc/guide/guide.env
 
 `install.sh` şunları yapar:
 - `guide` servis kullanıcısını oluşturur.
-- Uygulamayı salt okunur olarak `/opt/guide/releases/0.1.0` altına kurar (`/opt/guide/current` bağlantısı).
+- Uygulamayı salt okunur olarak `/opt/guide/releases/0.1.1` altına kurar (`/opt/guide/current` bağlantısı).
 - `/etc/guide/guide.env` dosyasını örnekten üretir (root:guide 0640). `APP_KEY` ve denetim anahtarı
   `/etc/guide/audit.key` bu adımda üretilir; var olanlar değiştirilmez.
 - systemd ve journald dosyalarını kurar.

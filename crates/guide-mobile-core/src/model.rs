@@ -32,6 +32,10 @@ impl From<ClientError> for CoreError {
             ClientError::TrustRequired(p) => Self::TrustRequired {
                 pending: p.into_iter().map(PendingDevice::from).collect(),
             },
+            // Receiving: the sender's confirmed key changed. Same prompt, then `accept_transfer`.
+            ClientError::SenderKeyChanged(p) => Self::TrustRequired {
+                pending: vec![PendingDevice::from(*p)],
+            },
             ClientError::NotLoggedIn => Self::NotLoggedIn,
             e => Self::Failed {
                 code: e.code(),
@@ -252,6 +256,13 @@ pub struct ReceivedFile {
     pub path: String,
     pub receipt_sent: bool,
     pub status: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SharedFile {
+    pub message: Message,
+    /// Text for the user when the file did not reach some devices.
+    pub missed_note: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -571,4 +582,34 @@ pub(crate) fn event(p: &Progress) -> Option<CoreEvent> {
 #[uniffi::export(with_foreign)]
 pub trait EventListener: Send + Sync {
     fn on_event(&self, event: CoreEvent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_sender_key_opens_the_fingerprint_prompt() {
+        let pending = PendingTrust {
+            entry: DirectoryEntry {
+                user_id: Uuid::nil(),
+                display_name: "Ayşe".into(),
+                device_id: Uuid::nil(),
+                device_name: "Mac".into(),
+                key_version: 1,
+                sign_public_key: String::new(),
+                wrap_public_key: String::new(),
+                fingerprint: "yeni".into(),
+            },
+            status: TrustStatus::Changed,
+            stored: Some("eski".into()),
+        };
+        let e = CoreError::from(ClientError::SenderKeyChanged(Box::new(pending)));
+        let CoreError::TrustRequired { pending } = e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(pending[0].contact.trust, Trust::Changed);
+        assert_eq!(pending[0].contact.fingerprint, "yeni");
+        assert_eq!(pending[0].stored_fingerprint.as_deref(), Some("eski"));
+    }
 }

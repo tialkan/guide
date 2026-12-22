@@ -506,6 +506,22 @@ mod tests {
             },
             ClientError::State("x".into()),
             ClientError::TrustRequired(vec![]),
+            ClientError::ProfileInUse,
+            ClientError::EnrollmentUnconfirmed("x".into()),
+            ClientError::SenderKeyChanged(Box::new(guide_client::PendingTrust {
+                entry: guide_contracts::DirectoryEntry {
+                    user_id: uuid::Uuid::nil(),
+                    display_name: String::new(),
+                    device_id: uuid::Uuid::nil(),
+                    device_name: String::new(),
+                    key_version: 1,
+                    sign_public_key: String::new(),
+                    wrap_public_key: String::new(),
+                    fingerprint: "b".into(),
+                },
+                status: guide_client::TrustStatus::Changed,
+                stored: Some("a".into()),
+            })),
             ClientError::DevicePending {
                 request_id: String::new(),
             },

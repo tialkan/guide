@@ -6,7 +6,7 @@ use laravel::testing::prelude::*;
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::support::{Member, PASSWORD, World};
+use crate::support::{Member, PASSWORD, World, migrate};
 use crate::transfers::{create, next_of, plain, seal, show, upload, ws_connect};
 
 fn node() -> Application {
@@ -706,13 +706,17 @@ async fn assets_are_served_from_the_binary(app: Application) {
         ("image/webp".into(), year.into(), "nosniff".into())
     );
     assert_eq!(
-        headers("assets/textures/kapak.png"),
-        ("image/png".into(), year.into(), "nosniff".into())
+        headers("assets/logo.svg"),
+        ("image/svg+xml".into(), "public, max-age=3600".into(), "nosniff".into())
     );
-    assert_eq!(
-        headers("assets/icons/accept.svg"),
-        ("image/svg+xml".into(), year.into(), "nosniff".into())
-    );
+    // Design sources the panel does not use stay out of the binary (`docs/design/kaynak`).
+    for unused in [
+        "assets/icons/accept.svg",
+        "assets/textures/kapak.png",
+        "assets/textures/yan-panel.webp",
+    ] {
+        assert!(app::http::handlers::assets::find(unused).is_none(), "{unused}");
+    }
     assert_eq!(
         headers("assets/fonts/lato-400.ttf"),
         ("font/ttf".into(), year.into(), "nosniff".into())
@@ -991,6 +995,160 @@ async fn backup_excludes_content_and_restore_fails_open_work_explicitly(app: App
             assert!(report.ok(), "{:?}", report.problems);
         })
         .await;
+}
+
+/// A device revoked or a service key withdrawn after the backup must not come back to life with
+/// the restore: every active device waits for the administrator again. The administrator signs in
+/// with the browser certificate, and an approved device returns without a new enrollment code.
+#[laravel::test(app = node)]
+async fn restore_puts_every_device_back_to_administrator_approval(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    let bob = world.member("bob").await;
+    let key = world
+        .admin
+        .post(
+            "/api/v1/admin/service-keys",
+            json!({"name": "izleme", "certFingerprint": bob.identity.fingerprint, "ttlDays": 30}),
+        )
+        .await;
+    key.expect(201);
+    let code = world
+        .admin
+        .post("/api/v1/admin/enrollments", json!({"userId": alice.user_id}))
+        .await;
+    code.expect(201);
+    let outside = app::testing::fresh_dir();
+    std::fs::create_dir_all(&outside).unwrap();
+    let key_file = outside.join("backup.pass");
+    std::fs::write(&key_file, "dogru-parola-uzun-1").unwrap();
+    let out = outside.join("node.gbk");
+    let files = format!("{} --key-file {}", out.display(), key_file.display());
+    app.command(&format!("backup:create --out {files}"))
+        .await
+        .assert_successful();
+    // After the backup: bob's laptop is stolen and revoked.
+    world
+        .admin
+        .patch(
+            &format!("/api/v1/admin/devices/{}", bob.device_id),
+            json!({"action": "revoke"}),
+        )
+        .await
+        .expect(200);
+
+    let restored = app::testing::node_in(&app::testing::fresh_dir());
+    restored
+        .command(&format!("backup:restore --in {files}"))
+        .await
+        .assert_successful();
+    restored
+        .scope(async || {
+            let node = crate::support::Node::start(&restored, &world.pki).await;
+            let login = json!({"username": "bob", "password": PASSWORD});
+            let stolen = node.client(Some(&bob.identity)).post("/api/v1/auth/login", login).await;
+            stolen.expect(403);
+            assert_eq!(stolen.code(), "device_pending");
+            for (sql, what) in [
+                ("SELECT COUNT(*) FROM devices WHERE status = 'ACTIVE'", "active device"),
+                (
+                    "SELECT COUNT(*) FROM service_keys WHERE revoked_at IS NULL",
+                    "service key",
+                ),
+                (
+                    "SELECT COUNT(*) FROM enrollments WHERE used_at IS NULL AND expires_at > unixepoch('subsec') * 1000",
+                    "enrollment code",
+                ),
+            ] {
+                let left = laravel::db::default_connection()
+                    .unwrap()
+                    .query(laravel::db::AssertSqlSafe(sql))
+                    .scalar::<i64>()
+                    .await
+                    .unwrap();
+                assert_eq!(left, Some(0), "{what} came back");
+            }
+
+            // The administrator is not locked out, and approval needs no new code.
+            let admin = node.client(Some(&world.admin_identity)).login("admin").await;
+            let fingerprint =
+                guide_crypto::key_fingerprint(&alice.keys.sign_public_b64(), &alice.keys.wrap_public_b64()).unwrap();
+            admin
+                .patch(
+                    &format!("/api/v1/admin/devices/{}", alice.device_id),
+                    json!({"action": "approve", "keyFingerprint": fingerprint}),
+                )
+                .await
+                .expect(200);
+            let back = node.client(Some(&alice.identity)).login("alice").await;
+            back.get("/api/v1/me").await.expect(200);
+            node.stop().await;
+        })
+        .await;
+}
+
+/// `ops/backup.sh` pipes the audit archives through `backup:seal-archive`: the file is encrypted,
+/// opens only with the backup key, and is never accepted as a database backup.
+#[laravel::test(app = node)]
+async fn audit_archives_are_sealed_with_the_backup_key(app: Application) {
+    use std::io::Write;
+    migrate(&app).await;
+    let dir = app::testing::fresh_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    std::fs::write(path("key"), [7u8; 32]).unwrap();
+    std::fs::write(path("other"), [8u8; 32]).unwrap();
+    let edge = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_guide-edge"));
+        command
+            .args(args)
+            .env("DATABASE_URL", format!("sqlite://{}?mode=rwc", path("own.sqlite")))
+            .env("GUIDE_DATA_DIR", &dir)
+            .env("APP_ENV", "local")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    };
+    let plain = b"period-1-20.jsonl transfer.disposed".repeat(9000);
+    let sealed_path = path("audit.tar.gz.gbk");
+    let mut child = edge(&["backup:seal-archive", "--out", &sealed_path, "--key-file", &path("key")])
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&plain).unwrap();
+    assert!(child.wait().unwrap().success());
+    let sealed = std::fs::read(&sealed_path).unwrap();
+    assert!(!sealed.windows(9).any(|w| w == b"transfer."), "encrypted");
+
+    let open = |key: &str, out: &str| {
+        edge(&[
+            "backup:open-archive",
+            "--in",
+            &sealed_path,
+            "--out",
+            &path(out),
+            "--key-file",
+            &path(key),
+        ])
+        .status()
+        .unwrap()
+        .success()
+    };
+    assert!(open("key", "plain"));
+    assert_eq!(std::fs::read(path("plain")).unwrap(), plain);
+    assert!(!open("other", "wrong"));
+    assert!(!dir.join("wrong").exists());
+
+    // Neither an archive nor any other sealed file replaces the database.
+    let sealed_text = app::services::backup::seal(&[7u8; 32], b"not a database").unwrap();
+    std::fs::write(path("text.gbk"), sealed_text).unwrap();
+    for input in [&sealed_path, &path("text.gbk")] {
+        app.command(&format!("backup:restore --in {input} --key-file {}", path("key")))
+            .await
+            .assert_failed();
+    }
+    let users = laravel::db::query!("SELECT COUNT(*) FROM users").scalar::<i64>().await;
+    assert_eq!(users.unwrap(), Some(0), "the database is untouched");
 }
 
 /// T13 (code level, partial): the edge and the client resolve names only for hosts the operator

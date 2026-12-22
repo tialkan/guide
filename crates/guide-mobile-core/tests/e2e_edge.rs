@@ -213,7 +213,7 @@ async fn scenario(root: &Path) {
     std::fs::create_dir_all(&dest).unwrap();
     let got = alice
         .core
-        .accept_transfer(sent.transfer_id.clone(), dest.display().to_string())
+        .accept_transfer(sent.transfer_id.clone(), dest.display().to_string(), vec![])
         .await
         .unwrap();
     assert_eq!(std::fs::read(&got.path).unwrap(), body);
@@ -350,6 +350,8 @@ async fn scenario(root: &Path) {
         )
         .await
         .unwrap();
+    assert!(shared.missed_note.is_none());
+    let shared = shared.message;
     assert_eq!(shared.transfer_ids.len(), 1, "one transfer for alice's single device");
     let gid = group.conversation_id.clone();
     let seen = until("grup mesajı", async || {

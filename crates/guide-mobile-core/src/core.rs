@@ -498,11 +498,20 @@ impl GuideCore {
     }
 
     /// Accept an incoming transfer: download, verify, save under `dest_dir`, send the receipt.
-    pub async fn accept_transfer(&self, transfer_id: String, dest_dir: String) -> Result<ReceivedFile, CoreError> {
+    /// A sender whose confirmed fingerprint changed fails with `TrustRequired` before anything is
+    /// downloaded; repeat with the approval.
+    pub async fn accept_transfer(
+        &self,
+        transfer_id: String,
+        dest_dir: String,
+        approvals: Vec<Approval>,
+    ) -> Result<ReceivedFile, CoreError> {
         self.run(|i| async move {
             let g = i.live().await?;
             let id = uuid(&transfer_id)?;
-            let r = g.receive(id, &PathBuf::from(dest_dir)).await?;
+            let r = g
+                .receive_approved(id, &PathBuf::from(dest_dir), &crate::model::approvals(&approvals)?)
+                .await?;
             Ok(ReceivedFile {
                 transfer_id: r.transfer_id.to_string(),
                 path: r.path.display().to_string(),
@@ -629,17 +638,18 @@ impl GuideCore {
         .await
     }
 
-    /// Share a file in a conversation (one transfer per recipient device + one message).
+    /// Share a file in a conversation (one transfer per recipient device + one message). Devices it did not
+    /// reach are named in `missed_note`; their transfers are cancelled.
     pub async fn share_file(
         &self,
         conversation_id: String,
         path: String,
         text: String,
         approvals: Vec<Approval>,
-    ) -> Result<Message, CoreError> {
+    ) -> Result<SharedFile, CoreError> {
         self.run(|i| async move {
             let g = i.live().await?;
-            let m = g
+            let r = g
                 .share_file_in_conversation(
                     uuid(&conversation_id)?,
                     Path::new(&path),
@@ -647,7 +657,10 @@ impl GuideCore {
                     &crate::model::approvals(&approvals)?,
                 )
                 .await?;
-            Ok(m.into())
+            Ok(SharedFile {
+                message: r.message.into(),
+                missed_note: guide_client::missed_note(&r.missed),
+            })
         })
         .await
     }

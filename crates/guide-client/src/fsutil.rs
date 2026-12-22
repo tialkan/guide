@@ -58,12 +58,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         path.file_name().and_then(|s| s.to_str()).unwrap_or("f"),
         uuid::Uuid::new_v4()
     ));
-    {
-        let mut f = create_private(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+    let written = create_private(&tmp)
+        .and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
     fsync_dir(dir)
 }
 

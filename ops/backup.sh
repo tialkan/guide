@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# GUIDE yönetim yedeği (çevrimiçi, tutarlı, şifreli; kuyruk ve içerik HARİÇ) — `backup:create`.
+# GUIDE yönetim yedeği (çevrimiçi, tutarlı, şifreli; kuyruk ve içerik HARİÇ): `backup:create`.
 # Kullanım: sudo /opt/guide/current/ops/backup.sh [--out-dir /var/lib/guide/backups] [--key-file /etc/guide/backup.key] [--keep 14]
-# Yedekle birlikte denetim arşivi ve kontrol noktaları da paketlenir (.tar.gz; bu ikisi ŞİFRESİZDİR,
-# yalnız dosya izniyle korunur). Hepsini düğüm DIŞINA taşıyın. --keep her üç tür için de geçerlidir.
+# Yedekle birlikte denetim arşivi ve kontrol noktaları da aynı anahtarla şifreli paketlenir (.tar.gz.gbk;
+# açmak için `backup:open-archive`). Hepsini düğüm DIŞINA taşıyın. --keep her üç tür için de geçerlidir.
 # Çıkış: 0 tamam, 2 kullanım, 30 anahtar yok, 31 yedek başarısız.
 set -euo pipefail
 DATA=/var/lib/guide; ETC=/etc/guide; OUT_DIR="$DATA/backups"; KEY="$ETC/backup.key"; KEEP=14
@@ -18,19 +18,21 @@ done
 install -d -o guide -g guide -m 0700 "$OUT_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$OUT_DIR/guide-$STAMP.gbk"
-( set -a; . "$ETC/guide.env"; set +a; cd "$DATA"; runuser -u guide -- /opt/guide/current/bin/guide-edge backup:create --out "$OUT" --key-file "$KEY" ) || exit 31
-# F-06/ADR 0010: archived audit periods are the only copy of closed chain segments.
-if [ -d "$DATA/audit-archive" ]; then
-  tar -C "$DATA" -czf "$OUT_DIR/audit-archive-$STAMP.tar.gz" audit-archive
-  chown guide:guide "$OUT_DIR/audit-archive-$STAMP.tar.gz"; chmod 0600 "$OUT_DIR/audit-archive-$STAMP.tar.gz"
-fi
-if [ -d "$DATA/checkpoints" ]; then
-  tar -C "$DATA" -czf "$OUT_DIR/checkpoints-$STAMP.tar.gz" checkpoints
-  chown guide:guide "$OUT_DIR/checkpoints-$STAMP.tar.gz"; chmod 0600 "$OUT_DIR/checkpoints-$STAMP.tar.gz"
-fi
+edge() ( set -a; . "$ETC/guide.env"; set +a; cd "$DATA"; runuser -u guide -- /opt/guide/current/bin/guide-edge "$@" --key-file "$KEY" )
+edge backup:create --out "$OUT" || exit 31
 ( cd "$OUT_DIR" && sha256sum "guide-$STAMP.gbk" > "guide-$STAMP.gbk.sha256" )
+arsivle() { # $1: $DATA altındaki dizin; açık hali diske hiç yazılmaz
+  [ -d "$DATA/$1" ] || return 0
+  local out="$OUT_DIR/$1-$STAMP.tar.gz.gbk"
+  if ! tar -C "$DATA" -czf - "$1" | edge backup:seal-archive --out "$out" >&2; then
+    rm -f "$out"; echo "arşiv şifrelenemedi: $1" >&2; exit 31
+  fi
+}
+# F-06/ADR 0010: archived audit periods are the only copy of closed chain segments.
+arsivle audit-archive
+arsivle checkpoints
 prune() { # adlar UTC damgalı: ters ad sırası en yeniden eskiye gider
   find "$OUT_DIR" -maxdepth 1 -type f -name "$1" | sort -r | tail -n +$((KEEP + 1)) | while read -r old; do rm -f "$old" "$old.sha256"; done
 }
-prune 'guide-*.gbk'; prune 'audit-archive-*.tar.gz'; prune 'checkpoints-*.tar.gz'
+prune 'guide-*.gbk'; prune 'audit-archive-*.tar.gz*'; prune 'checkpoints-*.tar.gz*' # eski sürümün şifresiz .tar.gz dosyaları da
 echo "$OUT"

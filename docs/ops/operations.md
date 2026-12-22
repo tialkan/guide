@@ -136,4 +136,5 @@ kapanışıyla** arşivler: önce `audit.period.close` olayı ve bir kontrol nok
 (son seq, son özet, arşiv SHA-256) denetim anahtarıyla imzalanır ve ancak ondan sonra satırlar
 silinir. Kalan zincir dönemin son özetine bağlanır; `audit:verify` bunu `archivedTo` alanıyla
 gösterir. Arşiv dosyaları da düğüm dışına (ör. `/mnt/guide-audit/archive/`) kopyalanmalıdır.
+`ops/backup.sh` onları yedek anahtarıyla şifreli paketler (`backup-restore.md`).
 Süreler ve gerekçe: `docs/security/retention.md`.

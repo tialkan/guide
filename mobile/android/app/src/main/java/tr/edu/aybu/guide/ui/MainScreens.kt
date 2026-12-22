@@ -810,7 +810,7 @@ fun shareFile(ctx: Context, path: String, s: AppState) {
 
 // ------------------------------------------------------------------------------ Parmak izi
 
-/** TrustRequired: kişinin adı, 4'erli parmak izi, "Doğruladım, gönder" / "Vazgeç". */
+/** TrustRequired: kişinin adı, 4'erli parmak izi, "Doğruladım, gönder" (alımda "al") / "Vazgeç". */
 @Composable
 private fun TrustSheet(p: TrustPrompt, onApprove: () -> Unit, onCancel: () -> Unit) {
     val changed = p.pending.any { it.contact.trust == Trust.CHANGED }
@@ -820,7 +820,7 @@ private fun TrustSheet(p: TrustPrompt, onApprove: () -> Unit, onCancel: () -> Un
             Icon(painterResource(R.drawable.ic_fingerprint), null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.secondary)
             Text(if (changed) "Parmak izi değişti" else "Kişiyi doğrulayın", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
             Text(
-                if (changed) "Bu kişinin cihazının parmak izi daha önce doğruladığınızdan farklı. Yüz yüze ya da telefonda karşılaştırmadan göndermeyin."
+                if (changed) "Bu kişinin cihazının parmak izi daha önce doğruladığınızdan farklı. Yüz yüze ya da telefonda karşılaştırmadan ${if (p.receiving) "dosyayı almayın. Dosya henüz indirilmedi." else "göndermeyin."}"
                 else "Aşağıdaki parmak izini kişinin kendi Ayarlar ekranındakiyle yüz yüze ya da telefonda karşılaştırın. Aynıysa gönderebilirsiniz.",
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -842,7 +842,7 @@ private fun TrustSheet(p: TrustPrompt, onApprove: () -> Unit, onCancel: () -> Un
             Button(
                 onClick = onApprove,
                 modifier = Modifier.fillMaxWidth().height(52.dp).testTag("trustApprove"), shape = RoundedCornerShape(12.dp),
-            ) { Text("Doğruladım, gönder") }
+            ) { Text(if (p.receiving) "Doğruladım, al" else "Doğruladım, gönder") }
             TextButton(onCancel, Modifier.fillMaxWidth().height(48.dp)) { Text("Vazgeç") }
         }
     }

@@ -183,7 +183,7 @@ impl Run {
             "command": self.command,
             "startedAt": self.started_at,
             "endedAt": now_rfc3339(),
-            "treeDigest": {"algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, Cargo.*", "value": self.tree.0, "files": self.tree.1},
+            "treeDigest": {"algorithm": "sha256 over sorted path+sha256 of src, crates, tests, database, resources, public, Cargo.*, build.rs", "value": self.tree.0, "files": self.tree.1},
             "environment": env,
             "exitCode": self.exit_code,
             "summary": {
