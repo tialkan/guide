@@ -874,3 +874,39 @@ async fn read_receipts_policy_is_toggled_from_the_settings_page(app: Application
     assert_eq!(saved.status, 303, "{}", saved.body);
     assert!(!app::services::settings::current().await.unwrap().read_receipts_enabled);
 }
+
+fn node_with_plaintext_ldap() -> Application {
+    app::testing::node_with(
+        &app::testing::fresh_dir(),
+        &[("GUIDE_LDAP_URL", "ldap://dizin.example")],
+    )
+}
+
+/// An invalid LDAP configuration is not shown as "not configured", and permanent errors do not
+/// advise trying again.
+#[laravel::test(app = node_with_plaintext_ldap)]
+async fn permanent_errors_are_named_in_the_panel(app: Application) {
+    use app::http::handlers::panel::message;
+    let world = World::new(&app).await;
+    let mut browser = logged_in(&world).await;
+    let page = browser.get("/admin/settings").await;
+    assert!(page.body.contains("Hatalı yapılandırma"), "{}", page.body);
+    assert!(!page.body.contains("Yapılandırılmadı"));
+    for code in ["last_local_admin", "issuing_ca_unavailable", "issuing_ca_unreadable"] {
+        assert_ne!(message(code), message("unknown"), "{code}");
+    }
+}
+
+/// Without a configuration the card stays "not configured", even if an old sync error remains.
+#[laravel::test(app = node)]
+async fn an_old_sync_error_is_not_a_configuration_error(app: Application) {
+    let world = World::new(&app).await;
+    laravel::db::query!("UPDATE ldap_state SET last_error_code = 'ldap_search_failed' WHERE id = 1")
+        .update()
+        .await
+        .unwrap();
+    let mut browser = logged_in(&world).await;
+    let page = browser.get("/admin/settings").await;
+    assert!(page.body.contains("Yapılandırılmadı"));
+    assert!(!page.body.contains("Hatalı yapılandırma"));
+}

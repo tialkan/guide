@@ -72,6 +72,7 @@ fn main() {
                 "ldap::",
                 "panel::",
                 "findings::",
+                "review::",
             ]),
         ),
         "test:e2e" => acceptance(&["--suite".into(), "local".into(), "--report".into()]),

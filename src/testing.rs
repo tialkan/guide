@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
@@ -37,6 +40,11 @@ pub fn node() -> Application {
 }
 
 pub fn node_in(dir: &Path) -> Application {
+    node_with(dir, &[])
+}
+
+/// As [`node_in`], with extra environment values (e.g. `GUIDE_LDAP_URL`).
+pub fn node_with(dir: &Path, envs: &[(&str, &str)]) -> Application {
     std::fs::create_dir_all(dir).expect("test data dir");
     let url = format!(
         "sqlite://{}/guide.sqlite?mode=rwc&journal_mode=wal&synchronous=full&busy_timeout=5000",
@@ -50,6 +58,7 @@ pub fn node_in(dir: &Path) -> Application {
             // The development host disk may be nearly full; quota-based 507 is tested separately...
             ("GUIDE_MIN_FREE_PERCENT", "0"),
         ])
+        .with_envs(envs.iter().copied())
         .create()
 }
 
@@ -57,4 +66,30 @@ pub fn fresh_dir() -> PathBuf {
     std::env::temp_dir()
         .join("guide-tests")
         .join(uuid::Uuid::new_v4().to_string())
+}
+
+/// Shorter time limits for one node, so timeout tests do not wait for the production values.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Limits {
+    pub ldap: Option<Duration>,
+    pub ws_ping: Option<Duration>,
+}
+
+/// Keyed by data directory: nodes of other tests in this process keep the production limits.
+static LIMITS: LazyLock<Mutex<HashMap<PathBuf, Limits>>> = LazyLock::new(Default::default);
+
+pub fn set_limits(limits: Limits) {
+    LIMITS
+        .lock()
+        .unwrap()
+        .insert(crate::services::support::data_dir(), limits);
+}
+
+pub fn limits() -> Limits {
+    LIMITS
+        .lock()
+        .unwrap()
+        .get(&crate::services::support::data_dir())
+        .copied()
+        .unwrap_or_default()
 }

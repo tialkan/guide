@@ -118,16 +118,12 @@ async fn build_crl(ca: &IssuingCa) -> ApiResult<String> {
 }
 
 /// The current CRL (PEM), signed by the issuing CA. `GET /pki/crl`.
-pub async fn crl_pem<A: ?Sized>(_app: &A) -> ApiResult<String> {
-    current_crl().await
-}
-
 pub async fn current_crl() -> ApiResult<String> {
     build_crl(&require()?).await
 }
 
 /// Panel and API summary. Never exposes key material.
-pub async fn issuing_status<A: ?Sized>(_app: &A) -> IssuingCaStatus {
+pub async fn issuing_status() -> IssuingCaStatus {
     let issued = db::query!("SELECT COUNT(*) FROM device_certificates")
         .scalar::<i64>()
         .await

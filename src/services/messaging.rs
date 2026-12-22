@@ -2,7 +2,7 @@
 //! device list and delivery state; it checks the sender's signature and that every message is
 //! wrapped to exactly the conversation's current active device set.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use guide_contracts::{
     AckMessagesRequest, ConversationDevices, ConversationKind, ConversationReceipts, ConversationView,
@@ -51,6 +51,8 @@ struct MessageRow {
     body: Option<String>,
     received_at: i64,
     expires_at: i64,
+    delivered: i64,
+    devices: i64,
 }
 
 #[derive(db::FromRow)]
@@ -157,8 +159,11 @@ async fn view(row: &ConversationRow, device: &str) -> laravel::Result<Conversati
     .scalar::<i64>()
     .await?
     .unwrap_or(0);
-    let members = members(&row.id)
-        .await?
+    Ok(conversation_view(row, unread, members(&row.id).await?))
+}
+
+fn conversation_view(row: &ConversationRow, unread: i64, members: Vec<MemberRow>) -> ConversationView {
+    let members = members
         .into_iter()
         .filter_map(|m| {
             Some(MemberView {
@@ -172,7 +177,7 @@ async fn view(row: &ConversationRow, device: &str) -> laravel::Result<Conversati
             })
         })
         .collect();
-    Ok(ConversationView {
+    ConversationView {
         conversation_id: row.id.parse().unwrap_or_default(),
         kind: kind_of(&row.kind),
         title: row.title.clone(),
@@ -181,7 +186,7 @@ async fn view(row: &ConversationRow, device: &str) -> laravel::Result<Conversati
         created_at: iso(row.created_at),
         last_message_at: row.last_message_at.map(iso),
         unread: unread as u64,
-    })
+    }
 }
 
 /// Push a content-free hint to the given devices (clients re-read through the API).
@@ -332,11 +337,44 @@ pub async fn list(p: &Principal) -> ApiResult<Vec<ConversationView>> {
     )
     .select_as::<ConversationRow>()
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(view(&row, &device).await?);
+    // As `view`, but one statement each for all conversations of the caller.
+    let now = now_ms();
+    let mut unread = HashMap::new();
+    for row in db::query!(
+        "SELECT m.conversation_id, COUNT(*) AS unread FROM message_deliveries d JOIN messages m ON m.id = d.message_id
+         WHERE d.device_id = {device} AND d.acked_at IS NULL AND m.body IS NOT NULL AND m.expires_at > {now}
+         GROUP BY m.conversation_id"
+    )
+    .select()
+    .await?
+    {
+        unread.insert(row.try_get::<String>("conversation_id")?, row.try_get::<i64>("unread")?);
     }
-    Ok(out)
+    let mut members: HashMap<String, Vec<MemberRow>> = HashMap::new();
+    for row in db::query!(
+        "SELECT m.conversation_id, m.user_id, u.display_name, m.role FROM conversation_members m JOIN users u ON u.id = m.user_id
+         WHERE m.conversation_id IN (SELECT conversation_id FROM conversation_members WHERE user_id = {me})
+         ORDER BY m.joined_at, m.user_id"
+    )
+    .select()
+    .await?
+    {
+        members.entry(row.try_get("conversation_id")?).or_default().push(MemberRow {
+            user_id: row.try_get("user_id")?,
+            display_name: row.try_get("display_name")?,
+            role: row.try_get("role")?,
+        });
+    }
+    Ok(rows
+        .iter()
+        .map(|row| {
+            conversation_view(
+                row,
+                unread.get(&row.id).copied().unwrap_or(0),
+                members.remove(&row.id).unwrap_or_default(),
+            )
+        })
+        .collect())
 }
 
 pub async fn show(p: &Principal, id: &str) -> ApiResult<ConversationView> {
@@ -484,22 +522,10 @@ pub async fn leave(p: &Principal, id: &str) -> ApiResult<()> {
 
 // ---------------------------------------------------------------- messages
 
-async fn message_view(row: MessageRow) -> laravel::Result<Option<MessageView>> {
-    let Some(body) = row.body else { return Ok(None) };
-    let Ok(sealed) = serde_json::from_str::<SealedMessage>(&body) else {
-        return Ok(None);
-    };
-    let id = row.id.clone();
-    let delivered =
-        db::query!("SELECT COUNT(*) FROM message_deliveries WHERE message_id = {id} AND acked_at IS NOT NULL")
-            .scalar::<i64>()
-            .await?
-            .unwrap_or(0);
-    let total = db::query!("SELECT COUNT(*) FROM message_deliveries WHERE message_id = {id}")
-        .scalar::<i64>()
-        .await?
-        .unwrap_or(0);
-    Ok(Some(MessageView {
+/// `None` when the ciphertext is gone or unreadable.
+fn message_view(row: MessageRow) -> Option<MessageView> {
+    let sealed = serde_json::from_str::<SealedMessage>(&row.body?).ok()?;
+    Some(MessageView {
         message_id: row.id.parse().unwrap_or_default(),
         conversation_id: row.conversation_id.parse().unwrap_or_default(),
         sender_user_id: row.sender_user_id.parse().unwrap_or_default(),
@@ -507,14 +533,17 @@ async fn message_view(row: MessageRow) -> laravel::Result<Option<MessageView>> {
         received_at: iso(row.received_at),
         expires_at: iso(row.expires_at),
         sealed,
-        delivered_devices: delivered as u64,
-        recipient_devices: total as u64,
-    }))
+        delivered_devices: row.delivered as u64,
+        recipient_devices: row.devices as u64,
+    })
 }
 
 async fn load_message(id: &str) -> laravel::Result<Option<MessageRow>> {
     db::query!(
-        "SELECT id, conversation_id, sender_user_id, sender_device_id, body, received_at, expires_at FROM messages WHERE id = {id}"
+        "SELECT m.id, m.conversation_id, m.sender_user_id, m.sender_device_id, m.body, m.received_at, m.expires_at,
+                (SELECT COUNT(*) FROM message_deliveries x WHERE x.message_id = m.id AND x.acked_at IS NOT NULL) AS delivered,
+                (SELECT COUNT(*) FROM message_deliveries x WHERE x.message_id = m.id) AS devices
+         FROM messages m WHERE m.id = {id}"
     )
     .select_one_as::<MessageRow>()
     .await
@@ -542,7 +571,7 @@ pub async fn store(p: &Principal, id: &str, raw: &[u8]) -> ApiResult<(bool, Mess
             .await?;
         if existing.conversation_id == row.id
             && same.as_deref() == Some(sealed.message_hash.as_str())
-            && let Some(view) = message_view(existing).await?
+            && let Some(view) = message_view(existing)
         {
             return Ok((false, view));
         }
@@ -614,9 +643,7 @@ pub async fn store(p: &Principal, id: &str, raw: &[u8]) -> ApiResult<(bool, Mess
         Some(conversation_version as u64),
         json!({"conversationId": row.id, "messageId": message_id}),
     );
-    let view = message_view(load_message(&message_id).await?.ok_or(ApiErr::internal())?)
-        .await?
-        .ok_or(ApiErr::internal())?;
+    let view = message_view(load_message(&message_id).await?.ok_or(ApiErr::internal())?).ok_or(ApiErr::internal())?;
     Ok((true, view))
 }
 
@@ -648,7 +675,9 @@ pub async fn page(p: &Principal, id: &str, query: PageQuery) -> ApiResult<Messag
     let now = now_ms();
     let fetch = limit + 1;
     let rows = db::query!(
-        "SELECT m.id, m.conversation_id, m.sender_user_id, m.sender_device_id, m.body, m.received_at, m.expires_at
+        "SELECT m.id, m.conversation_id, m.sender_user_id, m.sender_device_id, m.body, m.received_at, m.expires_at,
+                (SELECT COUNT(*) FROM message_deliveries x WHERE x.message_id = m.id AND x.acked_at IS NOT NULL) AS delivered,
+                (SELECT COUNT(*) FROM message_deliveries x WHERE x.message_id = m.id) AS devices
          FROM messages m JOIN message_deliveries d ON d.message_id = m.id AND d.device_id = {device}
          WHERE m.conversation_id = {row.id} AND m.body IS NOT NULL AND m.expires_at > {now}
            AND (m.received_at > {after_at} OR (m.received_at = {after_at} AND m.id > {after_id}))
@@ -661,9 +690,7 @@ pub async fn page(p: &Principal, id: &str, query: PageQuery) -> ApiResult<Messag
     let mut cursor = None;
     for row in rows.into_iter().take(limit as usize) {
         cursor = Some(format!("{}_{}", row.received_at, row.id));
-        if let Some(view) = message_view(row).await? {
-            messages.push(view);
-        }
+        messages.extend(message_view(row));
     }
     Ok(MessagePage {
         messages,
@@ -677,7 +704,9 @@ pub async fn pending(p: &Principal) -> ApiResult<Vec<MessageView>> {
     let (me, device) = caller(p)?;
     let now = now_ms();
     let rows = db::query!(
-        "SELECT m.id, m.conversation_id, m.sender_user_id, m.sender_device_id, m.body, m.received_at, m.expires_at
+        "SELECT m.id, m.conversation_id, m.sender_user_id, m.sender_device_id, m.body, m.received_at, m.expires_at,
+                (SELECT COUNT(*) FROM message_deliveries x WHERE x.message_id = m.id AND x.acked_at IS NOT NULL) AS delivered,
+                (SELECT COUNT(*) FROM message_deliveries x WHERE x.message_id = m.id) AS devices
          FROM messages m JOIN message_deliveries d ON d.message_id = m.id AND d.device_id = {device}
          JOIN conversation_members c ON c.conversation_id = m.conversation_id AND c.user_id = {me}
          WHERE d.acked_at IS NULL AND m.body IS NOT NULL AND m.expires_at > {now}
@@ -685,13 +714,7 @@ pub async fn pending(p: &Principal) -> ApiResult<Vec<MessageView>> {
     )
     .select_as::<MessageRow>()
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        if let Some(view) = message_view(row).await? {
-            out.push(view);
-        }
-    }
-    Ok(out)
+    Ok(rows.into_iter().filter_map(message_view).collect())
 }
 
 /// POST /messages/ack: idempotent delivery marks for the caller's device; senders get a hint.
@@ -720,16 +743,11 @@ pub async fn ack(p: &Principal, raw: &[u8]) -> ApiResult<()> {
     .await?;
     for id in newly {
         if let Some(row) = load_message(&id).await? {
-            let delivered =
-                db::query!("SELECT COUNT(*) FROM message_deliveries WHERE message_id = {id} AND acked_at IS NOT NULL")
-                    .scalar::<i64>()
-                    .await?
-                    .unwrap_or(0);
             hint(
                 [row.sender_device_id],
                 message_events::MESSAGE_DELIVERED,
                 None,
-                json!({"conversationId": row.conversation_id, "messageId": id, "deliveredDevices": delivered}),
+                json!({"conversationId": row.conversation_id, "messageId": id, "deliveredDevices": row.delivered}),
             );
         }
     }
@@ -863,9 +881,11 @@ pub async fn receipts(p: &Principal, id: &str) -> ApiResult<ConversationReceipts
 pub async fn purge_expired_reads() -> ApiResult<u64> {
     let now = now_ms();
     tx(async |_| {
-        db::query!("DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE expires_at <= {now})")
-            .delete()
-            .await
+        db::query!(
+            "DELETE FROM message_reads WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id = message_reads.message_id AND m.expires_at <= {now})"
+        )
+        .delete()
+        .await
     })
     .await
 }
@@ -878,7 +898,7 @@ pub async fn purge_due() -> ApiResult<Vec<(String, i64, &'static str)>> {
     let now = now_ms();
     let rows = db::query!(
         "SELECT m.id, m.size_bytes, CASE WHEN m.expires_at <= {now} THEN 'TTL_EXPIRED' ELSE 'ALL_ACKED' END AS reason
-         FROM messages m WHERE m.body IS NOT NULL AND (m.expires_at <= {now} OR NOT EXISTS (
+         FROM messages m WHERE m.purged_at IS NULL AND m.body IS NOT NULL AND (m.expires_at <= {now} OR NOT EXISTS (
             SELECT 1 FROM message_deliveries d
             JOIN devices dv ON dv.id = d.device_id AND dv.status = 'ACTIVE'
             JOIN users u ON u.id = d.user_id AND u.status = 'ACTIVE'

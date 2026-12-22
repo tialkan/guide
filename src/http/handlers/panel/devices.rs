@@ -4,6 +4,7 @@ use laravel::prelude::*;
 use serde_json::{Value, json};
 
 use super::{actor, back_err, back_msg, back_ok, local, local_iso, mask};
+use crate::services::auth;
 use crate::services::identity::{self, DevicePatch, EnrollmentCode, NewEnrollment};
 
 fn device_status(status: &str) -> (&'static str, &'static str) {
@@ -112,10 +113,10 @@ pub async fn store_enrollment(request: Request) -> laravel::Result<Response> {
     let Some(user_id) = form.user_id.and_then(|u| u.parse::<uuid::Uuid>().ok()) else {
         return back_msg(&request, "/admin/devices", "Kayıt kodu için bir kullanıcı seçin.");
     };
-    let label = identity::list_users()
+    let label = auth::find_user(&user_id.to_string())
         .await
         .ok()
-        .and_then(|users| users.into_iter().find(|u| u.id == user_id.to_string()))
+        .flatten()
         .map(|u| u.username)
         .unwrap_or_default();
     match identity::create_enrollment(

@@ -312,9 +312,10 @@ pub async fn update(request: Request) -> laravel::Result<Response> {
 
 /// LDAP card (services::ldap): state, host, last sync; the bind password is never shown.
 pub async fn ldap_view() -> Option<Value> {
-    let status = ldap::status(&()).await;
+    let status = ldap::status().await;
     let configured = status.enabled;
     let (state, tone) = match (configured, status.last_error_code.as_deref()) {
+        (false, _) if ldap::config().is_err() => ("Hatalı yapılandırma", "err"),
         (false, _) => ("Yapılandırılmadı", "mute"),
         (true, Some(_)) => ("Hata", "err"),
         (true, None) => ("Etkin", "ok"),
@@ -342,6 +343,9 @@ fn ldap_message(code: &str) -> String {
         "ldap_unavailable" => "dizin şu an kullanılamıyor".into(),
         "ldap_service_bind_failed" => "servis hesabı bağlanamadı".into(),
         "ldap_bind_password_unreadable" => "bağlama parolası dosyası okunamadı".into(),
+        "ldap_bind_password_permissions" => {
+            "bağlama parolası dosyasını başka hesaplar okuyabiliyor; izni 0600 olmalı".into()
+        }
         "ldap_ca_invalid" | "ldap_ca_unreadable" => "dizin CA dosyası okunamadı veya geçersiz".into(),
         "ldap_plaintext_refused" => "şifresiz LDAP reddedildi (ldaps veya StartTLS gerekli)".into(),
         "ldap_invalid_url" | "ldap_incomplete" | "ldap_invalid_filter" => {
@@ -354,7 +358,7 @@ fn ldap_message(code: &str) -> String {
 }
 
 pub async fn test_ldap(request: Request) -> laravel::Result<Response> {
-    match ldap::test_connection(&()).await {
+    match ldap::test_connection().await {
         Ok(result) if result.ok => back_ok(
             &request,
             "/admin/settings",
@@ -377,7 +381,7 @@ pub async fn test_ldap(request: Request) -> laravel::Result<Response> {
 }
 
 pub async fn sync_ldap(request: Request) -> laravel::Result<Response> {
-    match ldap::sync_now(&()).await {
+    match ldap::sync().await {
         Ok(report) => back_ok(
             &request,
             "/admin/settings",

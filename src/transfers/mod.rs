@@ -5,6 +5,8 @@
 pub mod cleanup;
 pub mod store;
 
+use std::collections::HashMap;
+
 use axum::http::StatusCode;
 use guide_contracts::{
     CHUNK_SIZE, CreateTransferRequest, DIRECT_SETUP_SECS, DIRECT_STALL_SECS, Envelope, LEASE_SECS, LeaseKind,
@@ -296,8 +298,12 @@ pub async fn view(t: &Transfer) -> laravel::Result<TransferView> {
     let stored = db::query!("SELECT idx FROM chunks WHERE transfer_id = {t.id} AND verified = 1 ORDER BY idx")
         .select_as::<i64>()
         .await?;
+    Ok(view_with(t, stored))
+}
+
+fn view_with(t: &Transfer, stored: Vec<i64>) -> TransferView {
     let uuid = |s: &str| s.parse().unwrap_or_default();
-    Ok(TransferView {
+    TransferView {
         transfer_id: uuid(&t.id),
         state: t.state(),
         route: t.route(),
@@ -314,7 +320,7 @@ pub async fn view(t: &Transfer) -> laravel::Result<TransferView> {
         expires_at: iso(t.expires_at),
         reason: t.reason.clone(),
         stored_chunks: stored.into_iter().map(|i| i as u64).collect(),
-    })
+    }
 }
 
 pub async fn show(p: &Principal, id: &str) -> ApiResult<TransferView> {
@@ -366,10 +372,24 @@ pub async fn list(
         rows.truncate(limit as usize);
         None
     };
-    let mut out = Vec::with_capacity(rows.len());
-    for t in &rows {
-        out.push(view(t).await?);
+    let ids = serde_json::to_string(&rows.iter().map(|t| &t.id).collect::<Vec<_>>()).unwrap();
+    let mut stored: HashMap<String, Vec<i64>> = HashMap::new();
+    for row in db::query!(
+        "SELECT transfer_id, idx FROM chunks WHERE transfer_id IN (SELECT value FROM json_each({ids})) AND verified = 1
+         ORDER BY transfer_id, idx"
+    )
+    .select()
+    .await?
+    {
+        stored
+            .entry(row.try_get("transfer_id")?)
+            .or_default()
+            .push(row.try_get("idx")?);
     }
+    let out = rows
+        .iter()
+        .map(|t| view_with(t, stored.remove(&t.id).unwrap_or_default()))
+        .collect();
     Ok((out, next))
 }
 
@@ -806,8 +826,8 @@ pub async fn put_chunk(
         .await?;
         Ok(Ok(inserted.rows_affected() == 1))
     })
-    .await?;
-    match outcome {
+    .await;
+    match outcome.and_then(|recorded| recorded) {
         Ok(true) => Ok(StatusCode::CREATED),
         Ok(false) => {
             let _ = store::remove(&key);
@@ -928,7 +948,9 @@ pub async fn post_receipt(p: &Principal, id: &str, receipt: Receipt) -> ApiResul
         };
     }
     let t = fresh(id).await?;
-    open_or_gone(&t)?;
+    if let Err(error) = open_or_gone(&t) {
+        return closed_by_same(id, &receipt, error).await;
+    }
     let envelope_hash = db::query!("SELECT envelope_hash FROM envelopes WHERE transfer_id = {id}")
         .scalar::<String>()
         .await?
@@ -943,7 +965,7 @@ pub async fn post_receipt(p: &Principal, id: &str, receipt: Receipt) -> ApiResul
     let text = serde_json::to_string(&receipt).map_err(|_| ApiErr::internal())?;
     let device = t.recipient_device_id.clone();
     let now = now_ms();
-    tx(async |_| {
+    let closed = tx(async |_| {
         let t = settle(load(id).await?.expect("exists")).await?;
         if let Err(e) = open_or_gone(&t) {
             return fail(e);
@@ -972,9 +994,21 @@ pub async fn post_receipt(p: &Principal, id: &str, receipt: Receipt) -> ApiResul
         transition(&t, S::Delivered, t.route(), Some("RECEIPT"), Some(p.actor())).await?;
         Ok(())
     })
-    .await?;
+    .await;
+    if let Err(error) = closed {
+        return closed_by_same(id, &receipt, error).await;
+    }
     flush_notifications().await;
     stored_receipt(id).await?.ok_or(ApiErr::internal())
+}
+
+/// The transfer closed after the first look at the stored receipt: when a concurrent repeat of
+/// this very receipt closed it, both get the same answer. Anything else keeps its error.
+async fn closed_by_same(id: &str, receipt: &Receipt, error: ApiErr) -> ApiResult<ReceiptView> {
+    match stored_receipt(id).await? {
+        Some(existing) if existing.receipt == *receipt => Ok(existing),
+        _ => Err(error),
+    }
 }
 
 pub async fn get_receipt(p: &Principal, id: &str) -> ApiResult<ReceiptView> {

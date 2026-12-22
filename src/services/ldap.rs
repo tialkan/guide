@@ -153,7 +153,7 @@ pub async fn save_settings(actor: &str, settings: LdapSettings) -> ApiResult<Lda
         Ok(())
     })
     .await?;
-    Ok(current_status().await)
+    Ok(status().await)
 }
 
 /// RFC 4515 assertion-value escaping: `\`, `*`, `(`, `)` and NUL become `\XX`; so do all other
@@ -188,6 +188,16 @@ fn normalize_dn(dn: &str) -> String {
 
 // ---------------------------------------------------------------- connection
 
+/// Per-operation limit. ldap3 consumes `with_timeout` with the next operation, so every bind and
+/// search sets it again; an operation without one waits forever for a silent directory.
+fn timeout() -> Duration {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(limit) = crate::testing::limits().ldap {
+        return limit;
+    }
+    TIMEOUT
+}
+
 async fn connect(config: &LdapConfig) -> Result<Ldap, &'static str> {
     let ca = std::fs::read_to_string(&config.settings.ca_file).map_err(|_| "ldap_ca_unreadable")?;
     let tls = guide_pki::client_config_versions(&ca, None, &[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -198,14 +208,13 @@ async fn connect(config: &LdapConfig) -> Result<Ldap, &'static str> {
         .set_config(Arc::new(tls))
         .set_starttls(config.settings.starttls)
         .set_conn_timeout(TIMEOUT);
-    let (conn, mut ldap) = LdapConnAsync::with_settings(settings, config.settings.url.trim())
+    let (conn, ldap) = LdapConnAsync::with_settings(settings, config.settings.url.trim())
         .await
         .map_err(|error| {
             tracing::warn!(error = %error, "LDAP connection failed");
             "ldap_unreachable"
         })?;
     ldap3::drive!(conn);
-    ldap.with_timeout(TIMEOUT);
     Ok(ldap)
 }
 
@@ -229,6 +238,7 @@ async fn service_bind(config: &LdapConfig) -> Result<Ldap, &'static str> {
     }
     let mut ldap = connect(config).await?;
     let result = ldap
+        .with_timeout(timeout())
         .simple_bind(&config.settings.bind_dn, password)
         .await
         .map_err(|_| "ldap_unreachable")?;
@@ -322,6 +332,7 @@ pub async fn check_credentials(config: &LdapConfig, username: &str, password: &s
     };
     let filter = user_filter(config, username);
     let found = match ldap
+        .with_timeout(timeout())
         .search(&config.settings.user_base, Scope::Subtree, &filter, ATTRS.to_vec())
         .await
         .and_then(|r| r.success())
@@ -340,7 +351,7 @@ pub async fn check_credentials(config: &LdapConfig, username: &str, password: &s
         let _ = ldap.unbind().await;
         return Check::Denied("ldap_entry_incomplete");
     };
-    let bound = ldap.simple_bind(&user.dn, password).await;
+    let bound = ldap.with_timeout(timeout()).simple_bind(&user.dn, password).await;
     let _ = ldap.unbind().await;
     match bound {
         Ok(result) if result.rc == 0 => {}
@@ -363,6 +374,7 @@ pub async fn still_allowed(username: &str, guid: Option<&str>) -> Option<bool> {
     let mut ldap = service_bind(&config).await.ok()?;
     let filter = user_filter(&config, username);
     let found = ldap
+        .with_timeout(timeout())
         .search(&config.settings.user_base, Scope::Subtree, &filter, ATTRS.to_vec())
         .await
         .and_then(|r| r.success());
@@ -405,7 +417,8 @@ pub async fn upsert(user: &DirUser) -> laravel::Result<Option<String>> {
             .await?
             .unwrap_or_default();
         db::query!(
-            "UPDATE users SET ldap_dn = {user.dn}, display_name = {user.display_name}, roles = {roles}, updated_at = {now} WHERE id = {id}"
+            "UPDATE users SET ldap_dn = {user.dn}, display_name = {user.display_name}, roles = {roles}, updated_at = {now}
+             WHERE id = {id} AND (ldap_dn IS NOT {user.dn} OR display_name IS NOT {user.display_name} OR roles IS NOT {roles})"
         )
         .update()
         .await?;
@@ -560,10 +573,6 @@ struct LdapUserRow {
 /// One synchronisation pass: provision GUIDE-group members, disable local records of accounts
 /// that left the group, were disabled or vanished, and close their sessions and sockets. An
 /// unreachable directory or an empty member list changes nothing.
-pub async fn sync_now<A: ?Sized>(_app: &A) -> ApiResult<LdapSyncReport> {
-    sync().await
-}
-
 pub async fn sync() -> ApiResult<LdapSyncReport> {
     let config = match config() {
         Ok(Some(config)) => config,
@@ -579,6 +588,7 @@ pub async fn sync() -> ApiResult<LdapSyncReport> {
     };
     let filter = format!("(memberOf={})", escape_filter_value(&config.settings.user_group_dn));
     let result = ldap
+        .with_timeout(timeout())
         .search(&config.settings.user_base, Scope::Subtree, &filter, ATTRS.to_vec())
         .await
         .and_then(|r| r.success());
@@ -684,7 +694,8 @@ struct StateRow {
     last_error_code: Option<String>,
 }
 
-async fn current_status() -> LdapStatus {
+/// `GET /admin/ldap` and the panel's LDAP card.
+pub async fn status() -> LdapStatus {
     let state = db::query!("SELECT last_sync_at, last_error_code FROM ldap_state WHERE id = 1")
         .select_one_as::<StateRow>()
         .await
@@ -716,13 +727,8 @@ async fn current_status() -> LdapStatus {
     }
 }
 
-/// `GET /admin/ldap` and the panel's LDAP card.
-pub async fn status<A: ?Sized>(_app: &A) -> LdapStatus {
-    current_status().await
-}
-
 /// "Bağlantıyı sına": a service-account bind.
-pub async fn test_connection<A: ?Sized>(_app: &A) -> ApiResult<LdapTestResult> {
+pub async fn test_connection() -> ApiResult<LdapTestResult> {
     let config = match config() {
         Ok(Some(config)) => config,
         Ok(None) => return Err(ApiErr::bad_request("ldap_disabled")),

@@ -49,6 +49,9 @@ pub fn message(code: &str) -> &'static str {
         "user_inactive" => "Hesap kilitli veya devre dışı.",
         "address_not_allowed" => "Bu ağdan erişim izni yok.",
         "last_admin" => "Son etkin yönetici kilitlenemez veya yetkisi alınamaz.",
+        "last_local_admin" => {
+            "Son etkin yerel yönetici kilitlenemez, yetkisi alınamaz veya dizin hesabına dönüştürülemez."
+        }
         "username_taken" => "Bu kullanıcı adı kullanılıyor.",
         "invalid_request" => {
             "Kullanıcı adı 3-64 karakter olmalı (harf, rakam, nokta, tire, alt çizgi); görünen ad zorunludur."
@@ -71,6 +74,14 @@ pub fn message(code: &str) -> &'static str {
         "p2p_cidr_outside_allowed" => "P2P ağları izinli ağların içinde olmalı (yalnız daraltabilir).",
         "ldap_managed" => {
             "Bu hesap kurum dizininden (LDAP) yönetilir: rolü, adı ve parolası dizinden eşitlenir, burada değiştirilemez."
+        }
+        "issuing_ca_unavailable" => "Sertifika veren CA yapılandırılmamış; cihaz sertifikası üretilemez.",
+        "issuing_ca_incomplete" => {
+            "Sertifika veren CA yapılandırması eksik; sertifika ve anahtar birlikte verilmelidir."
+        }
+        "issuing_ca_unreadable" => "Sertifika veren CA dosyaları okunamadı veya geçersiz.",
+        "issuing_ca_key_permissions" => {
+            "Sertifika veren CA anahtarını başka hesaplar okuyabiliyor; dosya izni 0600 olmalıdır."
         }
         "not_found" => "Kayıt bulunamadı.",
         _ => "İşlem kaydedilemedi. Lütfen tekrar deneyin.",

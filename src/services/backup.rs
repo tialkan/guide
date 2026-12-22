@@ -21,7 +21,7 @@ use laravel::db::{self, DatabaseManager};
 use serde::Serialize;
 
 use super::audit::{self, Event};
-use super::support::{data_dir, now_ms, random_bytes};
+use super::support::{data_dir, now_ms, random_bytes, tx};
 
 const MAGIC: &[u8; 8] = b"GUIDEBK1";
 const KIND_RAW: u8 = 0;
@@ -182,18 +182,71 @@ pub async fn create(manager: &DatabaseManager, secret: &[u8], out: &Path) -> lar
     .await;
     remove_sqlite(&copy);
     let written = result?;
-    audit::append(Event::new("backup.created")).await?;
+    // In a transaction: the serving process appends to the same chain at the same time.
+    tx(async |_| {
+        audit::append(Event::new("backup.created")).await?;
+        Ok(())
+    })
+    .await
+    .map_err(laravel::Error::from)?;
     Ok(written)
+}
+
+/// Put `staged` in place of the database. The old file stays until the rename replaces it, and a
+/// failed rename gives it back its WAL: an old database never loses its last transactions, a new
+/// one never meets an old log.
+fn replace_database(staged: &Path, db_path: &Path) -> std::io::Result<()> {
+    let beside = |suffix: &str| PathBuf::from(format!("{}{suffix}", db_path.display()));
+    let mut aside = Vec::new();
+    let mut swap = || {
+        for suffix in ["-wal", "-journal"] {
+            let (from, to) = (beside(suffix), beside(&format!("{suffix}.old")));
+            match std::fs::rename(&from, &to) {
+                Ok(()) => aside.push((from, to)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        std::fs::rename(staged, db_path)
+    };
+    if let Err(error) = swap() {
+        for (from, to) in aside {
+            std::fs::rename(to, from)?;
+        }
+        return Err(error);
+    }
+    // The new database is in place: from here on the restore rules (sessions revoked, open
+    // transfers failed) must run, so leftovers are reported, not returned as an error.
+    for (_, old) in aside {
+        if let Err(error) = std::fs::remove_file(&old) {
+            tracing::warn!(error = %error, file = %old.display(), "old database log not removed");
+        }
+    }
+    let _ = std::fs::remove_file(beside("-shm"));
+    #[cfg(unix)]
+    if let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty())
+        && let Err(error) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+    {
+        tracing::warn!(error = %error, "database directory not synced");
+    }
+    Ok(())
 }
 
 /// `backup:restore`: replace the database with the backup and apply the restore rules.
 pub async fn restore(secret: &[u8], input: &Path) -> laravel::Result<RestoreReport> {
     let plain = open(secret, &std::fs::read(input)?)?;
     let db_path = database_path()?;
-    let staged = temp_path("restore")?;
-    guide_pki::write_file(&staged, &plain, 0o600)?;
-    remove_sqlite(&db_path);
-    std::fs::rename(&staged, &db_path)?;
+    // Beside the database, not in the data directory: a rename is atomic only within one filesystem.
+    let staged = PathBuf::from(format!("{}.restore-{}", db_path.display(), uuid::Uuid::new_v4()));
+    let swapped = guide_pki::write_file(&staged, &plain, 0o600)
+        .map_err(laravel::Error::from)
+        .and_then(|()| Ok(replace_database(&staged, &db_path)?));
+    if let Err(error) = swapped {
+        // Never leave the decrypted copy behind (`write_file` stages into `.tmp`).
+        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(staged.with_extension("tmp"));
+        return Err(error);
+    }
 
     let now = now_ms();
     let mut report = RestoreReport {
@@ -222,4 +275,56 @@ pub async fn restore(secret: &[u8], input: &Path) -> laravel::Result<RestoreRepo
         .await
         .map_err(laravel::Error::from)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("guide-tests")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_failed_swap_keeps_the_old_database_and_its_wal() {
+        let dir = dir();
+        let db = dir.join("guide.sqlite");
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(dir.join("guide.sqlite-wal"), "old wal").unwrap();
+        assert!(replace_database(&dir.join("missing"), &db).is_err());
+        assert_eq!(std::fs::read_to_string(&db).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("guide.sqlite-wal")).unwrap(),
+            "old wal"
+        );
+        assert_eq!(names(&dir), ["guide.sqlite", "guide.sqlite-wal"]);
+    }
+
+    #[test]
+    fn a_swap_leaves_only_the_new_database() {
+        let dir = dir();
+        let db = dir.join("guide.sqlite");
+        std::fs::write(&db, "old").unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            std::fs::write(dir.join(format!("guide.sqlite{suffix}")), "old").unwrap();
+        }
+        let staged = dir.join("staged");
+        std::fs::write(&staged, "new").unwrap();
+        replace_database(&staged, &db).unwrap();
+        assert_eq!(std::fs::read_to_string(&db).unwrap(), "new");
+        assert_eq!(names(&dir), ["guide.sqlite"]);
+    }
 }

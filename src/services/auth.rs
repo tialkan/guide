@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::audit::{self, Event};
 use super::settings;
-use super::support::{ApiErr, ApiResult, b64, fail, iso, new_id, now_ms, random_bytes, secret_key, sha256_b64, tx};
+use super::support::{ApiErr, ApiResult, b64, iso, new_id, now_ms, random_bytes, secret_key, sha256_b64, tx};
 use crate::config::guide::Guide;
 
 /// Connection facts the TLS listener attaches to every request. Never derived from headers.
@@ -422,6 +422,8 @@ struct RefreshRow {
 pub async fn refresh(peer: &Peer, token: &str) -> ApiResult<TokenPair> {
     let fingerprint = peer.fingerprint()?.to_string();
     let hash = sha256_b64(token.as_bytes());
+    // Before the rotation: an abandoned or timed-out directory check must not burn the token.
+    ldap_refresh_check(&hash, &fingerprint).await?;
     let now = now_ms();
     let outcome = tx(async |_| {
         let row = db::query!(
@@ -469,15 +471,14 @@ pub async fn refresh(peer: &Peer, token: &str) -> ApiResult<TokenPair> {
     {
         crate::signaling::hub().close_session(session, "REFRESH_REUSE");
     }
-    let tokens = outcome?;
-    ldap_refresh_check(&hash).await?;
-    Ok(tokens)
+    outcome
 }
 
 /// ADR 0005: a directory account that was disabled or left the GUIDE group is refused at
 /// refresh; its sessions end and the local record is disabled. An unreachable directory lets
-/// the refresh through.
-async fn ldap_refresh_check(old_hash: &str) -> ApiResult<()> {
+/// the refresh through. Only a token the rotation would accept is worth asking about: any other
+/// is left to `refresh`, which reports it.
+async fn ldap_refresh_check(token_hash: &str, fingerprint: &str) -> ApiResult<()> {
     #[derive(db::FromRow)]
     struct Row {
         session_id: String,
@@ -486,9 +487,12 @@ async fn ldap_refresh_check(old_hash: &str) -> ApiResult<()> {
         auth_source: String,
         ldap_guid: Option<String>,
     }
+    let now = now_ms();
     let row = db::query!(
         "SELECT s.id AS session_id, u.id AS user_id, u.username, u.auth_source, u.ldap_guid
-         FROM refresh_tokens r JOIN auth_sessions s ON s.id = r.session_id JOIN users u ON u.id = s.user_id WHERE r.token_hash = {old_hash}"
+         FROM refresh_tokens r JOIN auth_sessions s ON s.id = r.session_id JOIN users u ON u.id = s.user_id
+         WHERE r.token_hash = {token_hash} AND r.used_at IS NULL AND s.revoked_at IS NULL AND s.expires_at > {now}
+           AND s.cert_fingerprint = {fingerprint} AND u.status = 'ACTIVE'"
     )
     .select_one_as::<Row>()
     .await?;
@@ -504,10 +508,15 @@ async fn ldap_refresh_check(old_hash: &str) -> ApiResult<()> {
         db::query!("UPDATE auth_sessions SET revoked_at = {now}, revoke_reason = 'LDAP_DISABLED' WHERE user_id = {row.user_id} AND revoked_at IS NULL")
             .update()
             .await?;
+        let devices = db::query!("SELECT id FROM devices WHERE user_id = {row.user_id}").select_as::<String>().await?;
+        for device in devices {
+            crate::transfers::fail_open_for_device(&device, "USER_LOCKED").await?;
+        }
         audit::append(Event::new("auth.ldap.denied").result("denied").actor(row.user_id.as_str()).reason("refresh_directory_denied")).await?;
         Ok(())
     })
     .await?;
+    crate::transfers::flush_notifications().await;
     crate::signaling::hub().close_session(&row.session_id, "LDAP_DISABLED");
     crate::signaling::hub().close_user(&row.user_id, "LDAP_DISABLED");
     Err(ApiErr::unauthorized("session_ended"))
@@ -683,9 +692,4 @@ async fn active_identity(
         None => {}
     }
     Ok(Ok(user.roles()))
-}
-
-/// Abort helper used by other services.
-pub fn deny<T>(code: &'static str) -> laravel::Result<T> {
-    fail(ApiErr::forbidden(code))
 }

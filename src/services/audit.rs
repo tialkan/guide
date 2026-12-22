@@ -188,50 +188,83 @@ pub async fn verify(external: Option<Value>) -> laravel::Result<VerifyReport> {
     verify_all(external.into_iter().collect()).await
 }
 
-type VerifiedHead = (i64, std::time::Instant, VerifyReport);
+/// The last full verification: when it finished (monotonic for its age, wall clock for display).
+#[derive(Clone)]
+pub struct Verified {
+    finished: std::time::Instant,
+    pub at: i64,
+    pub report: VerifyReport,
+}
 
-static VERIFIED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, VerifiedHead>>> =
+const VERIFY_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+static VERIFIED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Verified>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// F-16: the audit list API shows the chain state without re-hashing the whole log on every
-/// page: a full `verify` is reused while the head is unchanged and at most 60 s old.
-pub async fn verify_cached() -> laravel::Result<VerifyReport> {
-    let head = db::query!("SELECT COALESCE(MAX(seq), 0) FROM audit_events")
-        .scalar::<i64>()
-        .await?
-        .unwrap_or(0);
-    let key = super::support::data_dir();
-    if let Some((seq, at, report)) = VERIFIED.lock().unwrap().get(&key)
-        && *seq == head
-        && at.elapsed() < std::time::Duration::from_secs(60)
-    {
-        return Ok(report.clone());
-    }
-    let report = verify(None).await?;
+/// The result of a verification at most 60 s old, without running one.
+pub fn verified_recently() -> Option<Verified> {
     VERIFIED
         .lock()
         .unwrap()
-        .insert(key, (head, std::time::Instant::now(), report.clone()));
-    Ok(report)
+        .get(&super::support::data_dir())
+        .filter(|v| v.finished.elapsed() < VERIFY_REUSE)
+        .cloned()
+}
+
+/// F-16: the audit API and the panel show the chain state without re-hashing the whole log on
+/// every page: one full `verify` serves both for 60 s, also while new events arrive.
+pub async fn verify_cached() -> laravel::Result<Verified> {
+    if let Some(verified) = verified_recently() {
+        return Ok(verified);
+    }
+    let report = verify(None).await?;
+    let verified = Verified {
+        finished: std::time::Instant::now(),
+        at: now_ms(),
+        report,
+    };
+    VERIFIED
+        .lock()
+        .unwrap()
+        .insert(super::support::data_dir(), verified.clone());
+    Ok(verified)
 }
 
 /// As `verify`, against any number of externally kept checkpoints (`--checkpoint-dir`).
 /// A chain whose oldest rows were archived (F-06) starts at a signed period record: its first
 /// row must follow the period's last sequence number and link to the period's last hash.
 pub async fn verify_all(external: Vec<Value>) -> laravel::Result<VerifyReport> {
+    // Checkpoints, then events, then periods: whatever is written between these reads, a
+    // checkpoint's event is in the log or in a period that is read after it.
+    let checkpoints = db::query!("SELECT seq, head_hash, signature, key_id FROM checkpoints ORDER BY id")
+        .select_as::<Checkpoint>()
+        .await?;
     let rows = db::query!("SELECT seq, event, prev_hash, hash FROM audit_events ORDER BY seq")
         .select_as::<Row>()
         .await?;
-    let mut report = VerifyReport {
-        events: rows.len() as i64,
-        ..Default::default()
-    };
-    let trusted = audit_public_key()?;
     let periods = db::query!(
         "SELECT first_seq, last_seq, last_hash, archive_sha256, signature, key_id FROM audit_periods ORDER BY id"
     )
     .select_as::<Period>()
     .await?;
+    let trusted = audit_public_key()?;
+    // Hashing and signature checks grow with the log: not on an async thread.
+    laravel::task::spawn_blocking(move || check_chain(rows, checkpoints, periods, external, &trusted))
+        .await
+        .map_err(|e| laravel::Error::from(std::io::Error::other(e.to_string())))?
+}
+
+fn check_chain(
+    rows: Vec<Row>,
+    mut checkpoints: Vec<Checkpoint>,
+    periods: Vec<Period>,
+    external: Vec<Value>,
+    trusted: &str,
+) -> laravel::Result<VerifyReport> {
+    let mut report = VerifyReport {
+        events: rows.len() as i64,
+        ..Default::default()
+    };
     let mut archived_to = 0;
     for period in &periods {
         if period.key_id != trusted || !period_signature_ok(period)? {
@@ -294,9 +327,6 @@ pub async fn verify_all(external: Vec<Value>) -> laravel::Result<VerifyReport> {
     report.head_hash = rows.last().map(|row| row.hash.clone());
 
     // Every stored checkpoint is checked, so deleting or rewriting older ones is noticed too.
-    let mut checkpoints = db::query!("SELECT seq, head_hash, signature, key_id FROM checkpoints ORDER BY id")
-        .select_as::<Checkpoint>()
-        .await?;
     if checkpoints.windows(2).any(|w| w[1].seq < w[0].seq) {
         report.problems.push("checkpoints out of order".into());
     }

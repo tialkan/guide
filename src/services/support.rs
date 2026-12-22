@@ -239,11 +239,20 @@ impl IntoResponse for ApiErr {
 pub type ApiResult<T> = Result<T, ApiErr>;
 
 /// Run a transaction; `ApiErr`s returned inside roll back and surface unchanged.
+///
+/// The first statement changes no row but takes SQLite's write lock. `BEGIN` is deferred: a
+/// transaction that reads first and writes later fails at once with SQLITE_BUSY when another
+/// process (a console command, a backup) wrote in between, and `busy_timeout` does not apply.
 pub async fn tx<T, F>(callback: F) -> ApiResult<T>
 where
     F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T>,
 {
-    db::transaction(callback).await.map_err(ApiErr::from)
+    db::transaction(async |t| {
+        db::query!("UPDATE audit_events SET seq = seq WHERE 0").update().await?;
+        callback(t).await
+    })
+    .await
+    .map_err(ApiErr::from)
 }
 
 /// Abort a transaction with an API error.

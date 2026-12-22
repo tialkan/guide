@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use app::services::ldap::{self, LdapSettings};
 use futures_util::{SinkExt, StreamExt};
@@ -14,7 +15,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
 use tokio_util::codec::Framed;
 
-use crate::support::{PASSWORD, World};
+use crate::support::{Member, PASSWORD, World};
 
 fn node() -> Application {
     app::testing::node()
@@ -40,6 +41,9 @@ struct Directory {
     filters: Vec<LdapFilter>,
     /// Simple binds received (DN only).
     binds: Vec<String>,
+    /// Accept searches (or user binds) but never answer them.
+    silent_search: bool,
+    silent_user_bind: bool,
 }
 
 impl Directory {
@@ -195,6 +199,9 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 };
                 let mut dir = dir.lock().unwrap();
                 dir.binds.push(bind.dn.clone());
+                if dir.silent_user_bind && bind.dn != SERVICE_DN {
+                    continue;
+                }
                 let ok = (bind.dn == SERVICE_DN && password == SERVICE_PASSWORD)
                     || dir
                         .entries
@@ -213,6 +220,9 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             LdapOp::SearchRequest(search) => {
                 let mut dir = dir.lock().unwrap();
                 dir.filters.push(search.filter.clone());
+                if dir.silent_search {
+                    continue;
+                }
                 let mut out: Vec<LdapOp> = dir
                     .entries
                     .iter()
@@ -591,4 +601,137 @@ async fn l05_refresh_consults_the_directory(app: Application) {
         app::services::auth::find_user(&alice).await.unwrap().unwrap().status,
         "DISABLED"
     );
+}
+
+/// alice of the directory with an approved device; returns her member record and refresh token.
+async fn directory_member(world: &World) -> (Member, String) {
+    world.admin.post("/api/v1/admin/ldap/sync", json!({})).await.expect(200);
+    let user_id = user_id("alice").await.unwrap();
+    let (device_id, keys, identity, fingerprint) = world.enroll_with_fingerprint(&user_id, "alice").await;
+    world.approve_with(&device_id, &fingerprint).await;
+    let client = world.node.client(Some(&identity));
+    let login = client
+        .post("/api/v1/auth/login", json!({"username": "alice", "password": PASSWORD}))
+        .await;
+    login.expect(200);
+    let tokens: guide_contracts::TokenPair = serde_json::from_slice(&login.body).unwrap();
+    let member = Member {
+        user_id,
+        username: "alice".into(),
+        device_id,
+        keys,
+        identity,
+        client: client.with_token(&tokens.access_token),
+    };
+    (member, tokens.refresh_token)
+}
+
+/// A refresh refused by the directory stops the user's open transfers, like the sync and an
+/// administrator's lock (F-17).
+#[laravel::test(app = node)]
+async fn a_refresh_refused_by_the_directory_fails_open_transfers(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let dave = world.member("dave").await;
+    let (alice, refresh) = directory_member(&world).await;
+    let t = crate::transfers::create(&alice, &dave, 10).await;
+    directory.dir.lock().unwrap().set("alice", "memberOf", &[]);
+    alice
+        .client
+        .post("/api/v1/auth/refresh", json!({"refreshToken": refresh}))
+        .await
+        .expect(401);
+    let seen = crate::transfers::show(&dave, t.transfer_id).await;
+    assert_eq!(seen.state, guide_contracts::TransferState::Failed);
+    assert_eq!(seen.reason.as_deref(), Some("USER_LOCKED"));
+}
+
+/// ldap3 applies a timeout to one operation only: a directory that answers the service bind and
+/// then goes silent must not hang sign-in, refresh or the sync worker.
+#[laravel::test(app = node)]
+async fn a_directory_that_goes_silent_after_the_bind_times_out(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let (alice, refresh) = directory_member(&world).await;
+    app::testing::set_limits(app::testing::Limits {
+        ldap: Some(Duration::from_millis(300)),
+        ..Default::default()
+    });
+    let limit = Duration::from_secs(8);
+    let login = json!({"username": "alice", "password": PASSWORD});
+
+    directory.dir.lock().unwrap().silent_search = true;
+    let sync = tokio::time::timeout(limit, ldap::sync()).await.expect("sync ends");
+    assert_eq!(sync.unwrap_err().code, "ldap_unavailable");
+    tokio::time::timeout(limit, alice.client.post("/api/v1/auth/login", login.clone()))
+        .await
+        .expect("sign-in ends")
+        .expect(401);
+    // An unreachable directory lets the refresh through (ADR 0005).
+    tokio::time::timeout(
+        limit,
+        alice
+            .client
+            .post("/api/v1/auth/refresh", json!({"refreshToken": refresh})),
+    )
+    .await
+    .expect("refresh ends")
+    .expect(200);
+
+    {
+        let mut dir = directory.dir.lock().unwrap();
+        dir.silent_search = false;
+        dir.silent_user_bind = true;
+    }
+    tokio::time::timeout(limit, alice.client.post("/api/v1/auth/login", login))
+        .await
+        .expect("sign-in ends")
+        .expect(401);
+}
+
+/// The directory is asked before the one-time token is spent: a client that gives up while the
+/// directory is slow can retry with the same token instead of losing its session.
+#[laravel::test(app = node)]
+async fn a_refresh_abandoned_during_the_directory_check_can_be_retried(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let (alice, refresh) = directory_member(&world).await;
+    directory.dir.lock().unwrap().silent_search = true;
+    let body = json!({"refreshToken": refresh});
+    let abandoned = tokio::time::timeout(
+        Duration::from_secs(2),
+        alice.client.post("/api/v1/auth/refresh", body.clone()),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the directory is silent");
+    directory.dir.lock().unwrap().silent_search = false;
+    alice.client.post("/api/v1/auth/refresh", body).await.expect(200);
+}
+
+/// A sync without changes writes no user row.
+#[laravel::test(app = node)]
+async fn an_unchanged_sync_does_not_rewrite_users(app: Application) {
+    let (world, directory) = setup(&app).await;
+    world.admin.post("/api/v1/admin/ldap/sync", json!({})).await.expect(200);
+    laravel::db::query!("UPDATE users SET updated_at = 1 WHERE auth_source = 'ldap'")
+        .update()
+        .await
+        .unwrap();
+    let stamp = async || {
+        laravel::db::query!("SELECT updated_at FROM users WHERE username = 'alice'")
+            .scalar::<i64>()
+            .await
+            .unwrap()
+    };
+    ldap::sync().await.unwrap();
+    assert_eq!(stamp().await, Some(1));
+    directory
+        .dir
+        .lock()
+        .unwrap()
+        .set("alice", "displayName", &["Alice Yeni"]);
+    ldap::sync().await.unwrap();
+    assert!(stamp().await > Some(1));
+    let name = laravel::db::query!("SELECT display_name FROM users WHERE username = 'alice'")
+        .scalar::<String>()
+        .await
+        .unwrap();
+    assert_eq!(name.as_deref(), Some("Alice Yeni"));
 }

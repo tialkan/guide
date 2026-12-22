@@ -61,8 +61,16 @@ pub struct CleanupReport {
     pub reads_purged: u64,
 }
 
-/// One worker pass: expire, release dead leases, dispose terminal transfers, checkpoint audit.
+/// One worker pass, delivering the hints it produced to this process's sockets.
 pub async fn run_once() -> ApiResult<CleanupReport> {
+    let report = sweep().await;
+    super::flush_notifications().await;
+    report
+}
+
+/// Expire, release dead leases, dispose terminal transfers, checkpoint audit. Hints stay in the
+/// outbox: a console process has no sockets, and marking them delivered there would lose them.
+pub async fn sweep() -> ApiResult<CleanupReport> {
     let mut report = CleanupReport {
         expired: expire_due().await?,
         ..Default::default()
@@ -93,7 +101,6 @@ pub async fn run_once() -> ApiResult<CleanupReport> {
         report.messages_purged = purged.len();
     }
     report.reads_purged = crate::services::messaging::purge_expired_reads().await?;
-    super::flush_notifications().await;
     prune_ephemeral().await?;
     crate::services::retention::enforce(now_ms()).await?;
     maybe_checkpoint().await?;
@@ -104,11 +111,13 @@ pub async fn run_once() -> ApiResult<CleanupReport> {
     Ok(report)
 }
 
-/// Expire every open transfer whose TTL has passed.
+/// Expire every open transfer whose TTL has passed. The open states are listed (not the terminal
+/// ones excluded) so that the (state, expires_at) index applies.
 pub async fn expire_due() -> ApiResult<usize> {
     let now = now_ms();
     let ids = db::query!(
-        "SELECT id FROM transfers WHERE expires_at <= {now} AND state NOT IN ('DELIVERED','EXPIRED','CANCELLED','REJECTED','FAILED')"
+        "SELECT id FROM transfers WHERE expires_at <= {now}
+         AND state IN ('PREPARING','NEGOTIATING','DIRECT','UPLOADING','QUEUED','DOWNLOADING')"
     )
     .select_as::<String>()
     .await?;
@@ -134,24 +143,39 @@ async fn release_dead_leases() -> ApiResult<usize> {
     )
     .select_as::<String>()
     .await?;
-    let count = ids.len();
+    let mut count = 0;
     for id in ids {
-        tx(async |_| {
-            let Some(t) = load(&id).await? else { return Ok(()) };
-            if t.state() == S::Downloading {
-                db::query!("UPDATE leases SET active = 0 WHERE transfer_id = {id} AND active = 1")
-                    .update()
-                    .await?;
-                super::transition(&t, S::Queued, t.route(), Some("LEASE_EXPIRED"), None).await?;
-            }
-            Ok(())
-        })
-        .await?;
+        count += usize::from(release_dead_lease(&id).await?);
     }
     db::query!("UPDATE leases SET active = 0 WHERE active = 1 AND expires_at <= {now} AND kind = 'direct'")
         .update()
         .await?;
     Ok(count)
+}
+
+/// Return one DOWNLOADING transfer to the queue, unless its lease was renewed after it was selected.
+pub async fn release_dead_lease(id: &str) -> ApiResult<bool> {
+    tx(async |_| {
+        let Some(t) = load(id).await? else { return Ok(false) };
+        if t.state() != S::Downloading {
+            return Ok(false);
+        }
+        let now = now_ms();
+        let live =
+            db::query!("SELECT COUNT(*) FROM leases WHERE transfer_id = {id} AND active = 1 AND expires_at > {now}")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        if live > 0 {
+            return Ok(false);
+        }
+        db::query!("UPDATE leases SET active = 0 WHERE transfer_id = {id} AND active = 1")
+            .update()
+            .await?;
+        super::transition(&t, S::Queued, t.route(), Some("LEASE_EXPIRED"), None).await?;
+        Ok(true)
+    })
+    .await
 }
 
 /// PENDING → RUNNING → DONE only after deletion is verified on disk.

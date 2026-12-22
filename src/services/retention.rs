@@ -34,6 +34,22 @@ pub async fn enforce(now_ms: i64) -> ApiResult<RetentionReport> {
 }
 
 async fn purge(kind: &'static str, cutoff: i64) -> ApiResult<u64> {
+    // Usually nothing is due: the pass runs every 30 s and must not write then.
+    let due = match kind {
+        "disposal" => {
+            db::query!("SELECT EXISTS (SELECT 1 FROM disposal_records WHERE created_at < {cutoff})")
+                .scalar::<i64>()
+                .await?
+        }
+        _ => {
+            db::query!("SELECT EXISTS (SELECT 1 FROM receipts WHERE received_at < {cutoff})")
+                .scalar::<i64>()
+                .await?
+        }
+    };
+    if due != Some(1) {
+        return Ok(0);
+    }
     tx(async |_| {
         db::query!("INSERT OR REPLACE INTO retention_permits (kind, cutoff) VALUES ({kind}, {cutoff})")
             .insert()

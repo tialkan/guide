@@ -310,10 +310,11 @@ impl World {
         let code = code.json()["code"].as_str().unwrap().to_string();
         let identity = self.pki.identity(&format!("{username}-laptop"));
         let device = self.node.client(Some(&identity));
+        // RSA generation is slow on a loaded machine: before the challenge, which expires.
+        let keys = DeviceKeys::generate();
         let challenge = device.post("/api/v1/devices/challenge", json!({})).await;
         challenge.expect(201);
         let challenge: ChallengeView = serde_json::from_slice(&challenge.body).unwrap();
-        let keys = DeviceKeys::generate();
         let proof =
             keys.sign(&guide_crypto::enroll_challenge_bytes(&challenge.challenge, &identity.fingerprint).unwrap());
         let request = EnrollRequest {

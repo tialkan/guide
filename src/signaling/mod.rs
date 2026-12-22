@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use guide_contracts::{EventEnvelope, MAX_FRAME_BYTES, TransferState as S, events};
 use serde_json::{Value, json};
@@ -21,6 +22,18 @@ pub const MAX_MESSAGES_PER_SECOND: u32 = 50;
 pub const OUTGOING_QUEUE: usize = 256;
 /// F-18: open signaling sockets per user (all of the user's devices and sessions together).
 pub const MAX_CONNECTIONS_PER_USER: usize = 8;
+
+/// The server pings every socket at this interval; one that sends nothing (not even a pong) for
+/// two intervals is closed. A peer that vanished without FIN would otherwise stay "online".
+pub const PING_EVERY: Duration = Duration::from_secs(25);
+
+fn ping_every() -> Duration {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(every) = crate::testing::limits().ws_ping {
+        return every;
+    }
+    PING_EVERY
+}
 
 enum Outgoing {
     Event(String),
@@ -189,8 +202,8 @@ impl Hub {
 
 /// Serve one authorized connection. Runs inside the application context.
 pub async fn run(socket: WebSocket, principal: Principal) {
-    let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::channel(OUTGOING_QUEUE);
+    let (mut sink, stream) = socket.split();
+    let (tx, rx) = mpsc::channel(OUTGOING_QUEUE);
     let Some(id) = hub().register(&principal, tx) else {
         let _ = sink
             .send(Message::Close(Some(CloseFrame {
@@ -200,8 +213,40 @@ pub async fn run(socket: WebSocket, principal: Principal) {
             .await;
         return;
     };
+    let every = ping_every();
+    let seen = Mutex::new(Instant::now());
+    // Raced from outside the relay: a write to a dead peer can block it with the send buffer full.
+    tokio::select! {
+        () = relay(id, &principal, sink, stream, rx, every, &seen) => {}
+        () = silence(&seen, 2 * every) => {}
+    }
+    hub().unregister(id);
+}
+
+/// Resolves once nothing arrived for `limit`.
+async fn silence(seen: &Mutex<Instant>, limit: Duration) {
+    loop {
+        let quiet = seen.lock().unwrap().elapsed();
+        if quiet >= limit {
+            return;
+        }
+        tokio::time::sleep(limit - quiet).await;
+    }
+}
+
+async fn relay(
+    id: u64,
+    principal: &Principal,
+    mut sink: SplitSink<WebSocket, Message>,
+    mut stream: SplitStream<WebSocket>,
+    mut rx: mpsc::Receiver<Outgoing>,
+    every: Duration,
+    seen: &Mutex<Instant>,
+) {
     let mut window = (Instant::now(), 0u32);
     let mut recheck = tokio::time::interval(Duration::from_secs(5));
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             outgoing = rx.recv() => match outgoing {
@@ -211,7 +256,7 @@ pub async fn run(socket: WebSocket, principal: Principal) {
                     break;
                 }
                 Some(Outgoing::Recheck) => {
-                    if !still_allowed(&principal).await {
+                    if !still_allowed(principal).await {
                         let _ = sink.send(Message::Text(event(events::SESSION_REVOKED, None, None, json!({"reason": "POLICY"})).into())).await;
                         let _ = sink.send(Message::Close(Some(CloseFrame { code: 4001, reason: "policy".into() }))).await;
                         break;
@@ -221,14 +266,16 @@ pub async fn run(socket: WebSocket, principal: Principal) {
             },
             _ = recheck.tick() => {
                 // Revalidate the session and network periodically so revocation and CIDR changes reach open sockets...
-                if !still_allowed(&principal).await {
+                if !still_allowed(principal).await {
                     let _ = sink.send(Message::Text(event(events::SESSION_REVOKED, None, None, json!({})).into())).await;
                     let _ = sink.send(Message::Close(Some(CloseFrame { code: 4001, reason: "revoked".into() }))).await;
                     break;
                 }
             }
+            _ = ping.tick() => if sink.send(Message::Ping(Default::default())).await.is_err() { break },
             incoming = stream.next() => {
                 let Some(Ok(message)) = incoming else { break };
+                *seen.lock().unwrap() = Instant::now();
                 let text = match message {
                     Message::Text(text) => text.to_string(),
                     Message::Close(_) => break,
@@ -249,13 +296,12 @@ pub async fn run(socket: WebSocket, principal: Principal) {
                     reject(&mut sink, "too_large").await;
                     continue;
                 }
-                if let Err(code) = handle(id, &principal, &text).await {
+                if let Err(code) = handle(id, principal, &text).await {
                     reject(&mut sink, code).await;
                 }
             }
         }
     }
-    hub().unregister(id);
 }
 
 async fn still_allowed(principal: &Principal) -> bool {
@@ -263,7 +309,7 @@ async fn still_allowed(principal: &Principal) -> bool {
         && crate::services::auth::session_alive(principal).await
 }
 
-async fn reject(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>, code: &str) {
+async fn reject(sink: &mut SplitSink<WebSocket, Message>, code: &str) {
     let text = event("error", None, None, json!({"code": code}));
     let _ = sink.send(Message::Text(text.into())).await;
 }

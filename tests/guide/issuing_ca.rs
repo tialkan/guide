@@ -31,12 +31,13 @@ async fn enroll_csr(world: &World, user_id: &str, username: &str) -> CsrDevice {
     code.expect(201);
     let code = code.json()["code"].as_str().unwrap().to_string();
     let anonymous = world.node.client(None);
+    // RSA generation is slow on a loaded machine: before the challenge, which expires.
+    let keys = DeviceKeys::generate();
     let challenge = anonymous.post("/api/v1/devices/challenge", json!({})).await;
     challenge.expect(201);
     let challenge: ChallengeView = serde_json::from_slice(&challenge.body).unwrap();
     // The CSR's subject is ignored: the edge assigns CN = device id.
     let (csr, tls_key) = guide_pki::device_csr("CN chosen by the client").unwrap();
-    let keys = DeviceKeys::generate();
     let binding = guide_pki::csr_fingerprint(&csr).unwrap();
     let proof = keys.sign(&guide_crypto::enroll_challenge_bytes(&challenge.challenge, &binding).unwrap());
     let request = EnrollRequest {
@@ -189,11 +190,11 @@ async fn e01_csr_enrollment_without_certificate_until_approval(app: Application)
         .as_str()
         .unwrap()
         .to_string();
+    let keys = DeviceKeys::generate();
     let challenge: ChallengeView =
         serde_json::from_slice(&anonymous.post("/api/v1/devices/challenge", json!({})).await.body).unwrap();
     let (csr_a, _) = guide_pki::device_csr("a").unwrap();
     let (csr_b, _) = guide_pki::device_csr("b").unwrap();
-    let keys = DeviceKeys::generate();
     let proof = keys.sign(
         &guide_crypto::enroll_challenge_bytes(&challenge.challenge, &guide_pki::csr_fingerprint(&csr_a).unwrap())
             .unwrap(),

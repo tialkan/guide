@@ -427,7 +427,7 @@ pub async fn convert_ldap(#[arg(long)] username: String, console: &mut Console) 
 /// Run one cleanup pass now.
 #[command("guide:cleanup")]
 pub async fn run_cleanup(console: &mut Console) -> laravel::Result<()> {
-    let report = cleanup::run_once().await.map_err(laravel::Error::from)?;
+    let report = cleanup::sweep().await.map_err(laravel::Error::from)?;
     console.line(serde_json::to_string(&report)?);
     Ok(())
 }

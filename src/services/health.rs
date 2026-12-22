@@ -183,7 +183,7 @@ pub async fn audit(filter: AuditFilter) -> ApiResult<Value> {
         items.push(event);
         last = seq;
     }
-    let report = super::audit::verify_cached().await?;
+    let report = super::audit::verify_cached().await?.report;
     Ok(
         json!({"items": items, "nextAfter": last, "chain": {"ok": report.ok(), "events": report.events, "problems": report.problems}}),
     )

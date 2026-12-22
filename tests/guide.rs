@@ -18,5 +18,7 @@ mod messaging;
 mod panel;
 #[path = "guide/read_receipts.rs"]
 mod read_receipts;
+#[path = "guide/review.rs"]
+mod review;
 #[path = "guide/transfers.rs"]
 mod transfers;

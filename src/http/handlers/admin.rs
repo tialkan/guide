@@ -114,17 +114,17 @@ pub async fn audit(p: Principal, Query(filter): Query<AuditFilter>) -> ApiResult
 
 pub async fn ldap_status(p: Principal) -> ApiResult<Json<LdapStatus>> {
     admin(&p)?;
-    Ok(Json(ldap::status(&()).await))
+    Ok(Json(ldap::status().await))
 }
 
 pub async fn ldap_test(p: Principal) -> ApiResult<Json<LdapTestResult>> {
     admin(&p)?;
-    Ok(Json(ldap::test_connection(&()).await?))
+    Ok(Json(ldap::test_connection().await?))
 }
 
 pub async fn ldap_sync(p: Principal) -> ApiResult<Json<LdapSyncReport>> {
     admin(&p)?;
-    Ok(Json(ldap::sync_now(&()).await?))
+    Ok(Json(ldap::sync().await?))
 }
 
 pub async fn pending_enrollments(p: Principal) -> ApiResult<Json<Vec<PendingEnrollmentView>>> {
@@ -134,5 +134,5 @@ pub async fn pending_enrollments(p: Principal) -> ApiResult<Json<Vec<PendingEnro
 
 pub async fn issuing_ca(p: Principal) -> ApiResult<Json<IssuingCaStatus>> {
     admin(&p)?;
-    Ok(Json(pki_issuing::issuing_status(&()).await))
+    Ok(Json(pki_issuing::issuing_status().await))
 }

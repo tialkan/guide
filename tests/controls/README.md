@@ -2,7 +2,7 @@
 
 > **Ne var:** Bu dizinde henüz ayrı bir kontrol testi yok. Aşağıdaki tablo, kontrollerin **mevcut** testlerle nasıl doğrulandığını gösterir.
 >
-> **Test sonucu:** Testlerin geçtiği bilgisi A0'ın 16.12.2026 koşusundan gelir (`cargo test --workspace`: 54 geçti, 0 başarısız, 2 bilerek atlandı). **A9 testleri çalıştırmadı.**
+> **Test sonucu:** Bu tablo yalnız eşlemeyi gösterir, koşu sonucu tutmaz. Güncel sonuç için aşağıdaki komutlar çalıştırılır; kayıtlı koşular `evidence/` altındadır.
 >
 > **Kılavuz komutu:** `cargo xtask test:controls` (kılavuzdaki `pnpm test:controls` karşılığı; bkz. README).
 >
@@ -30,7 +30,8 @@ python3 docs/crypto/verify_vectors.py crates/guide-crypto/tests/vectors
 |---|---|---|---|---|
 | Göç iki kez kayıpsız | G02, T01 | `tests/guide/identity.rs::migrations_run_twice_without_loss` | otomatik | — |
 | İlk yönetici yalnız bir kez | §4.1.2 | `tests/guide/identity.rs::first_admin_only_once` | otomatik | — |
-| Kayıt, onay, giriş, yenileme rotasyonu, yeniden kullanım | G07, T02 | `tests/guide/identity.rs::enrollment_approval_login_refresh_rotation` | otomatik | F-01 (parmak izi olmadan onay sınanmıyor) |
+| Kayıt, onay, giriş, yenileme rotasyonu, yeniden kullanım | G07, T02 | `tests/guide/identity.rs::enrollment_approval_login_refresh_rotation` | otomatik | F-01 |
+| Parmak izi olmadan veya yanlış izle cihaz onayı reddedilir | §4.1.3 | `tests/guide/panel.rs::device_approval_requires_the_key_fingerprint` | otomatik | F-01 |
 | Kayıt kodu tek kullanımlık, sınama sertifikaya bağlı | §4.1.3 | `tests/guide/identity.rs::enrollment_code_is_single_use_and_proof_is_bound_to_certificate` | otomatik | — |
 | Yetki matrisi: sertifikasız erişim, çalınmış belirteç, rol, servis anahtarı, son yönetici, kilitleme, cihaz iptali, CIDR, hata gövdesi | G07, T02, T11 | `tests/guide/identity.rs::authorization_matrix_rejections` | otomatik | F-05 (boş liste), F-14 |
 | Yalnız TLS 1.3, yabancı CA reddi | G07, T11 | `tests/guide/identity.rs::tls_12_clients_are_refused` | otomatik | — |
@@ -66,18 +67,17 @@ python3 docs/crypto/verify_vectors.py crates/guide-crypto/tests/vectors
 | İstemci: API istemcisi ve hata biçimleri | §7 | `crates/guide-client/src/api.rs::client_builds_with_preconfigured_tls`, `::list_shapes_and_errors` | otomatik | — |
 | İstemci: TOFU güven deposu | §5.1 | `crates/guide-client/src/tests.rs::tofu_trust_store` | otomatik | F-01 |
 | İstemci: anahtar deposu arayüzü, yalnız TLS 1.3 yapılandırması | §5.1 | `crates/guide-client/src/tests.rs::keystore_trait_roundtrip`, `crates/guide-client/src/tls.rs::tls13_only_config_with_generated_ca` | kısmi (gerçek depo sınanmıyor) | F-10 |
-| İstemci ile edge uçtan uca | K2, T06 | `crates/guide-client/tests/e2e_edge.rs::send_receive_one_mib_plus_one` | **atlanıyor (`#[ignore]`, taslak)** | — |
+| İstemci ile edge uçtan uca | K2, T06 | `crates/guide-mobile-core/tests/e2e_edge.rs::mobile_core_against_a_real_edge`; `tests/system` (`cargo xtask acceptance`) | otomatik | — |
+| Alıcının açık reddi ve kapanan zarfa erişim | — | `tests/guide/hardening.rs::reject_reason_and_terminal_envelope_is_gone` | otomatik | — |
+| CIDR varsayılanı ve açık sokette yeniden denetim | T11 | `tests/guide/hardening.rs::cidr_default_socket_recheck_and_console_recovery` | otomatik | F-05 |
+| İmhadan sonra diskte sarılmış anahtar kalmaması | T07 | `tests/guide/hardening.rs::disposal_leaves_no_wrapped_key_on_disk` | otomatik | F-02 |
+| Retlerin denetime yazılması | T10 | `tests/guide/hardening.rs::refusals_and_admin_probes_are_audited` | otomatik | F-08 |
+| Kilitlenen kullanıcının açık aktarımlarının durdurulması | §4.1.3 | `tests/guide/findings.rs::locking_a_user_fails_their_open_transfers` | otomatik | F-17 |
+| Mesajlaşma M01–M06 | ADR 0003 | `tests/guide/messaging.rs::m01_…`–`::m06_…`; `tests/system/src/msgcases.rs` | otomatik | — |
 
 ## Testi olmayan kontroller (eklenmeli)
 
 | Kontrol | Önerilen test | Sorumlu |
 |---|---|---|
-| Parmak izi olmadan cihaz onayı reddedilir | `identity.rs`: `approve` gövdesinde iz yoksa 400, yanlışsa 409 | A2 (F-01) |
-| Alıcının açık reddi (REJECTED) | `transfers.rs`: `POST /reject` ve ardından erişimin kapanması | A4 |
-| Boş CIDR listesiyle üretimde açılışın reddi; açık sokette CIDR değişikliği | `identity.rs` | A2 (F-05) |
-| WAL'da sarılmış anahtar kalmaması | `transfers.rs`: temizlikten sonra `-wal` dosyasında arama | A2 (F-02) |
 | Saklama süreleri (oturum, sınama, kayıt kodu, üst veri) | Zaman yolculuğu testleri | A2 (F-06) |
-| Retlerin denetime yazılması | `identity.rs` | A2 (F-08) |
-| Kilitlenen kullanıcının açık aktarımlarının durdurulması | `transfers.rs` | A2 (F-17) |
 | Dış ağa istek yok (T13) | Ağ ad alanında paket yakalama | A8 |
-| Mesajlaşma M01–M06 | Sunucu yazıldıktan sonra | A2, A6 |

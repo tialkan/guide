@@ -1,5 +1,7 @@
 //! Users, enrollment codes, device enrollment/approval/revocation and the key directory.
 
+use std::collections::HashSet;
+
 use guide_contracts::{
     CertificateRecoverRequest, CertificateRenewRequest, ChallengeView, DirectoryEntry, EnrollRequest, EnrollmentState,
     EnrollmentStatus, KeyRotationView, MeView, PendingEnrollmentView, PreferencesPatch, ReadReceiptsSetting, Role,
@@ -875,20 +877,8 @@ pub async fn list_devices_page(page: &PageQuery) -> ApiResult<(Vec<DeviceView>, 
     Ok((rows.into_iter().map(DeviceRow::view).collect(), next))
 }
 
-/// Approve a PENDING device after the out-of-band key fingerprint comparison (F-01). For a CSR
-/// enrollment (ADR 0005) the certificate is issued here, with the issuing CA, and bound to it.
-pub async fn approve_device(actor: &str, id: &str, key_fingerprint: &str) -> ApiResult<DeviceView> {
-    update_device(
-        actor,
-        id,
-        DevicePatch {
-            action: "approve".into(),
-            key_fingerprint: Some(key_fingerprint.into()),
-        },
-    )
-    .await
-}
-
+/// `approve` follows the out-of-band key fingerprint comparison (F-01). For a CSR enrollment
+/// (ADR 0005) the certificate is issued here, with the issuing CA, and bound to the device.
 pub async fn update_device(actor: &str, id: &str, patch: DevicePatch) -> ApiResult<DeviceView> {
     let now = now_ms();
     match patch.action.as_str() {
@@ -968,11 +958,16 @@ pub async fn update_device(actor: &str, id: &str, patch: DevicePatch) -> ApiResu
         }
         _ => return Err(ApiErr::bad_request("invalid_action")),
     }
-    list_devices()
-        .await?
-        .into_iter()
-        .find(|d| d.id == id)
-        .ok_or(ApiErr::not_found())
+    let device = db::query!(
+        "SELECT d.id, d.user_id, u.username, d.name, d.status, d.cert_fingerprint, k.version AS key_version,
+                k.fingerprint AS key_fingerprint, d.created_at, d.approved_at, d.revoked_at
+         FROM devices d JOIN users u ON u.id = d.user_id
+         JOIN device_keys k ON k.device_id = d.id AND k.version = d.current_key_version
+         WHERE d.id = {id}"
+    )
+    .select_one_as::<DeviceRow>()
+    .await?;
+    device.map(DeviceRow::view).ok_or(ApiErr::not_found())
 }
 
 // ---------------------------------------------------------------- directory
@@ -1019,13 +1014,16 @@ pub async fn directory(principal: &Principal) -> ApiResult<Vec<DirectoryEntry>> 
     .await?;
     let me = principal.device_id.clone();
     let scope = super::settings::current().await?.directory_scope;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows.into_iter().filter(|r| Some(&r.device_id) != me.as_ref()) {
-        if reach_in(&scope, &principal.user_id, &row.user_id).await? {
-            out.extend(row.entry());
-        }
-    }
-    Ok(out)
+    let group = match scope.as_str() {
+        "same_group" => Some(same_group(&principal.user_id, None).await?),
+        _ => None,
+    };
+    Ok(rows
+        .into_iter()
+        .filter(|r| Some(&r.device_id) != me.as_ref())
+        .filter(|r| group.as_ref().is_none_or(|g| g.contains(&r.user_id)))
+        .filter_map(DirectoryRow::entry)
+        .collect())
 }
 
 /// F-14: whether `sender` may address `recipient` under the node's `directory_scope`.
@@ -1033,22 +1031,22 @@ pub async fn directory(principal: &Principal) -> ApiResult<Vec<DirectoryEntry>> 
 /// entry of an LDAP user's DN); a user without a group reaches no one.
 pub async fn may_reach(sender: &str, recipient: &str) -> ApiResult<bool> {
     let scope = super::settings::current().await?.directory_scope;
-    reach_in(&scope, sender, recipient).await
-}
-
-async fn reach_in(scope: &str, sender: &str, recipient: &str) -> ApiResult<bool> {
     if scope != "same_group" {
         return Ok(true);
     }
-    let same = db::query!(
-        "SELECT COUNT(*) FROM users a, users b WHERE a.id = {sender} AND b.id = {recipient}
+    Ok(!same_group(sender, Some(recipient)).await?.is_empty())
+}
+
+/// Users in the same non-empty group as `sender`: all of them, or only `recipient` if it is one.
+async fn same_group(sender: &str, recipient: Option<&str>) -> ApiResult<HashSet<String>> {
+    let ids = db::query!(
+        "SELECT b.id FROM users a, users b WHERE a.id = {sender} AND ({recipient} IS NULL OR b.id = {recipient})
            AND COALESCE(NULLIF(a.directory_group, ''), CASE WHEN instr(a.ldap_dn, ',') > 0 THEN lower(substr(a.ldap_dn, instr(a.ldap_dn, ',') + 1)) END)
              = COALESCE(NULLIF(b.directory_group, ''), CASE WHEN instr(b.ldap_dn, ',') > 0 THEN lower(substr(b.ldap_dn, instr(b.ldap_dn, ',') + 1)) END)"
     )
-    .scalar::<i64>()
-    .await?
-    .unwrap_or(0);
-    Ok(same > 0)
+    .select_as::<String>()
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
 /// Key lookups stay possible for peers the user already shares a transfer or a conversation

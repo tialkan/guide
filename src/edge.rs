@@ -22,16 +22,6 @@ use crate::services::auth::{PEER_CERT_HEADER, PEER_IP_HEADER, PeerInfo};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Load the TLS 1.3 server configuration from PEM files.
-pub fn load_tls(
-    cert: &std::path::Path,
-    key: &std::path::Path,
-    ca: &std::path::Path,
-) -> Result<Arc<ServerConfig>, String> {
-    let read = |p: &std::path::Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-    guide_pki::server_config(&read(cert)?, &read(key)?, &read(ca)?).map_err(|e| e.to_string())
-}
-
 /// The node's TLS configuration (ADR 0005): client certificates may chain to the configured CA
 /// bundle (legacy/manual flow) or to the root of the issuing CA; the issuing CA's CRL is applied
 /// and refreshed in place on every revocation. Call inside the application context.

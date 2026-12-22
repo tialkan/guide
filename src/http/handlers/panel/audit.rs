@@ -1,11 +1,6 @@
 //! Read-only, masked, cursor-paged audit view (4.3, F-16). The chain is verified only on request
 //! and the result is reused for a minute, so paging cannot re-verify the whole chain each time.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
-
 use laravel::db;
 use laravel::http::{IntoResponse, Response};
 use laravel::prelude::*;
@@ -14,12 +9,8 @@ use serde_json::{Value, json};
 
 use super::{int, local, mask};
 use crate::services::audit;
-use crate::services::support::data_dir;
 
 const PAGE: i64 = 50;
-const VERIFY_REUSE: Duration = Duration::from_secs(60);
-
-static VERIFIED: LazyLock<Mutex<HashMap<PathBuf, (Instant, Value)>>> = LazyLock::new(Default::default);
 
 #[laravel::query]
 pub struct AuditQuery {
@@ -56,24 +47,19 @@ fn masked(value: Option<&Value>) -> String {
 }
 
 async fn chain(run: bool) -> laravel::Result<Option<Value>> {
-    let key = data_dir();
-    if let Some((at, value)) = VERIFIED.lock().unwrap().get(&key)
-        && at.elapsed() < VERIFY_REUSE
-    {
-        return Ok(Some(value.clone()));
-    }
-    if !run {
-        return Ok(None);
-    }
-    let report = audit::verify(None).await?;
-    let value = json!({
-        "ok": report.ok(), "events": int(report.events),
-        "checkpoint": report.checkpoint_seq.map(int),
-        "problems": report.problems.len(),
-        "at": local(crate::services::support::now_ms(), true),
-    });
-    VERIFIED.lock().unwrap().insert(key, (Instant::now(), value.clone()));
-    Ok(Some(value))
+    let verified = if run {
+        Some(audit::verify_cached().await?)
+    } else {
+        audit::verified_recently()
+    };
+    Ok(verified.map(|v| {
+        json!({
+            "ok": v.report.ok(), "events": int(v.report.events),
+            "checkpoint": v.report.checkpoint_seq.map(int),
+            "problems": v.report.problems.len(),
+            "at": local(v.at, true),
+        })
+    }))
 }
 
 pub async fn index(Query(query): Query<AuditQuery>) -> laravel::Result<Response> {
