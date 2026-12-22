@@ -27,7 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: "aarch64-linux-android,x86_64-linux-android" }
       - uses: Swatinem/rust-cache@v2
-      - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo run -q -p xtask -- mobile:android --debug
+      - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo run -q -p xtask -- mobile:android
       - run: ./gradlew --no-daemon :app:assembleDebug :app:compileDebugAndroidTestKotlin
         working-directory: mobile/android
       - uses: actions/upload-artifact@v4
