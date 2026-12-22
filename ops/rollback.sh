@@ -24,7 +24,7 @@ if [ "$RESTORE" -eq 1 ]; then
   # Servis durmadan önce denetlenir: eksik yedek çalışan sürümü kapatmamalı.
   MARK="$DATA/backups/LAST_PRE_MIGRATION"
   [ -f "$MARK" ] || { echo "göç öncesi yedek kaydı yok; servis durdurulmadı" >&2; exit 21; }
-  [ "$(sed -n 1p "$MARK")" = "$PREV" ] || { echo "göç öncesi yedek $PREV sürümüne ait değil; servis durdurulmadı" >&2; exit 21; }
+  [ "$(sed -n 1p "$MARK")" = "$PREV" ] || { echo "kayıtlı göç öncesi yedek bu sürüme ait değil: $PREV; servis durdurulmadı" >&2; exit 21; }
   BK="$(sed -n 2p "$MARK")"
   [ -f "$BK" ] || { echo "yedek dosyası yok: $BK; servis durdurulmadı" >&2; exit 21; }
   [ -f "$KEY" ] || { echo "yedek anahtarı yok: $KEY; servis durdurulmadı" >&2; exit 21; }

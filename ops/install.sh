@@ -129,6 +129,7 @@ run_edge() { # ortam dosyasıyla guide kullanıcısı olarak bir komut
   ( set -a; . "$ETC/guide.env"; set +a; cd "$DATA"; runuser -u guide -- "$bin" "$@" )
 }
 
+OUT=""
 pre_migration_backup() { # $1: yedeği alacak sürümün dizini
   if [ ! -f "$BACKUP_KEY" ]; then
     say "Yedek anahtarı üretiliyor: $BACKUP_KEY (kopyasını düğüm DIŞINDA saklayın)"
@@ -146,11 +147,6 @@ if [ -f "$DATA/guide.sqlite" ] && [ -n "$PREV" ] && [ -x "$PREV/bin/guide-edge" 
   systemctl is-active --quiet guide-edge.service && RESTART_OLD=1
   systemctl stop guide-edge.service 2>/dev/null || true
   pre_migration_backup "$PREV" || die 17 "göç öncesi yedek alınamadı; mevcut sürüm değiştirilmedi"
-  # Aynı sürüm yeniden kuruluyorsa kayıt eski kalır: rollback.sh önceki sürümün yedeğini arar.
-  if [ "$PREV" != "$REL" ]; then
-    printf '%s\n%s\n' "$PREV" "$OUT" > "$DATA/backups/LAST_PRE_MIGRATION"
-    chown guide:guide "$DATA/backups/LAST_PRE_MIGRATION"
-  fi
 fi
 
 # 7. Uygulama dizini (salt okunur, root sahipli)
@@ -168,7 +164,14 @@ rm -rf "$REL"; mv "$REL.new" "$REL"
 chmod -R a-w "$REL"
 
 # 8. Sürüm geçişi: current → yeni, previous → eski
-if [ -n "$PREV" ] && [ "$PREV" != "$REL" ]; then ln -sfn "$PREV" "$OPT/previous"; fi
+# Yedek kaydı `previous` ile birlikte yazılır: yarıda kalan ya da aynı sürümü yineleyen kurulum onu değiştirmez.
+if [ -n "$PREV" ] && [ "$PREV" != "$REL" ]; then
+  if [ -n "$OUT" ]; then
+    printf '%s\n%s\n' "$PREV" "$OUT" > "$DATA/backups/LAST_PRE_MIGRATION"
+    chown guide:guide "$DATA/backups/LAST_PRE_MIGRATION"
+  fi
+  ln -sfn "$PREV" "$OPT/previous"
+fi
 ln -sfn "$REL" "$OPT/current"
 RESTART_OLD=0
 
