@@ -36,6 +36,18 @@ done
 say() { printf '==> %s\n' "$*"; }
 die() { local code="$1"; shift; printf 'HATA: %s\n' "$*" >&2; exit "$code"; }
 
+# Yedek için durdurulan eski sürüm, `current` değişene kadar her çıkışta yeniden başlatılır.
+RESTART_OLD=0
+on_exit() {
+  local rc=$?
+  if [ "$RESTART_OLD" -eq 1 ]; then
+    say "Kurulum yarıda kaldı; önceki sürüm yeniden başlatılıyor"
+    systemctl start guide-edge.service 2>/dev/null || true
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+
 [ "$(id -u)" -eq 0 ] || die 2 "root olarak çalıştırın (sudo)."
 
 # 0. Araçlar (kurulum çevrimdışı: eksik araç indirilmez)
@@ -81,6 +93,11 @@ if ! id guide >/dev/null 2>&1; then
   say "Servis kullanıcısı: guide"
   useradd --system --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin --user-group guide
 fi
+# Kaldırıp yeniden kurulumda kullanıcının numarası değişebilir; veri yeni kullanıcıya geçer.
+if [ -f "$DATA/guide.sqlite" ] && [ "$(stat -c %u "$DATA/guide.sqlite")" != "$(id -u guide)" ]; then
+  say "Veri dizininin sahibi güncelleniyor: guide"
+  chown -R guide:guide "$DATA"
+fi
 chown guide:guide "$DATA"
 chmod 0750 "$DATA"
 install -d -o guide -g guide -m 0750 "$DATA/pki"
@@ -106,14 +123,13 @@ fi
 
 REL="$OPT/releases/$VERSION"
 PREV="$(readlink -f "$OPT/current" 2>/dev/null || true)"
+[ -d "$PREV" ] || PREV=""   # yarım kalmış ilk kurulumda bağlantı henüz yoktur
 run_edge() { # ortam dosyasıyla guide kullanıcısı olarak bir komut
   local bin="$1"; shift
   ( set -a; . "$ETC/guide.env"; set +a; cd "$DATA"; runuser -u guide -- "$bin" "$@" )
 }
 
-
-# 6. Göç öncesi yedek (DB varsa), çalışan sürümün ikilisiyle ve dosyalar değişmeden ÖNCE
-if [ -f "$DATA/guide.sqlite" ] && [ -n "$PREV" ] && [ -x "$PREV/bin/guide-edge" ]; then
+pre_migration_backup() { # $1: yedeği alacak sürümün dizini
   if [ ! -f "$BACKUP_KEY" ]; then
     say "Yedek anahtarı üretiliyor: $BACKUP_KEY (kopyasını düğüm DIŞINDA saklayın)"
     head -c 32 /dev/urandom > "$BACKUP_KEY"
@@ -122,15 +138,19 @@ if [ -f "$DATA/guide.sqlite" ] && [ -n "$PREV" ] && [ -x "$PREV/bin/guide-edge" 
   install -d -o guide -g guide -m 0700 "$DATA/backups"
   OUT="$DATA/backups/pre-migrate-$VERSION-$(date -u +%Y%m%dT%H%M%SZ).gbk"
   say "Göç öncesi yedek: $OUT"
-  WAS_ACTIVE=0; systemctl is-active --quiet guide-edge.service && WAS_ACTIVE=1
+  run_edge "$1/bin/guide-edge" backup:create --out "$OUT" --key-file "$BACKUP_KEY"
+}
+
+# 6. Göç öncesi yedek (DB varsa), çalışan sürümün ikilisiyle ve dosyalar değişmeden ÖNCE
+if [ -f "$DATA/guide.sqlite" ] && [ -n "$PREV" ] && [ -x "$PREV/bin/guide-edge" ]; then
+  systemctl is-active --quiet guide-edge.service && RESTART_OLD=1
   systemctl stop guide-edge.service 2>/dev/null || true
-  if ! run_edge "$PREV/bin/guide-edge" backup:create --out "$OUT" --key-file "$BACKUP_KEY"; then
-    # Nothing has been replaced yet: bring the running version back before giving up.
-    [ "$WAS_ACTIVE" = 1 ] && systemctl start guide-edge.service 2>/dev/null || true
-    die 17 "göç öncesi yedek alınamadı; mevcut sürüm değiştirilmedi"
+  pre_migration_backup "$PREV" || die 17 "göç öncesi yedek alınamadı; mevcut sürüm değiştirilmedi"
+  # Aynı sürüm yeniden kuruluyorsa kayıt eski kalır: rollback.sh önceki sürümün yedeğini arar.
+  if [ "$PREV" != "$REL" ]; then
+    printf '%s\n%s\n' "$PREV" "$OUT" > "$DATA/backups/LAST_PRE_MIGRATION"
+    chown guide:guide "$DATA/backups/LAST_PRE_MIGRATION"
   fi
-  printf '%s\n%s\n' "$PREV" "$OUT" > "$DATA/backups/LAST_PRE_MIGRATION"
-  chown guide:guide "$DATA/backups/LAST_PRE_MIGRATION"
 fi
 
 # 7. Uygulama dizini (salt okunur, root sahipli)
@@ -150,6 +170,12 @@ chmod -R a-w "$REL"
 # 8. Sürüm geçişi: current → yeni, previous → eski
 if [ -n "$PREV" ] && [ "$PREV" != "$REL" ]; then ln -sfn "$PREV" "$OPT/previous"; fi
 ln -sfn "$REL" "$OPT/current"
+RESTART_OLD=0
+
+# Veri var ama kurulu sürüm yok (uninstall.sh sonrası): yedeği yeni ikili alır.
+if [ -f "$DATA/guide.sqlite" ] && [ -z "$PREV" ]; then
+  pre_migration_backup "$REL" || die 17 "göç öncesi yedek alınamadı; veritabanı değiştirilmedi"
+fi
 
 # 9. Göçler (iki kez çalıştırmak güvenli)
 say "Göçler uygulanıyor"
@@ -167,10 +193,14 @@ install -m 0644 "$REL/ops/systemd/guide-audit-export.service" "$UNIT_DIR/guide-a
 install -m 0644 "$REL/ops/systemd/guide-audit-export.timer" "$UNIT_DIR/guide-audit-export.timer"
 install -d -m 0755 /etc/systemd/journald.conf.d
 install -m 0644 "$REL/ops/journald/guide.conf" /etc/systemd/journald.conf.d/guide.conf
-if [ "$ALLOW_ROOTFS" -eq 1 ] && ! mountpoint -q "$DATA"; then
-  install -d -m 0755 "$UNIT_DIR/guide-edge.service.d"
-  printf '[Unit]\nConditionPathIsMountPoint=\n' > "$UNIT_DIR/guide-edge.service.d/rootfs.conf"
-fi
+for u in guide-edge guide-disk-alarm; do
+  if [ "$ALLOW_ROOTFS" -eq 1 ] && ! mountpoint -q "$DATA"; then
+    install -d -m 0755 "$UNIT_DIR/$u.service.d"
+    printf '[Unit]\nConditionPathIsMountPoint=\n' > "$UNIT_DIR/$u.service.d/rootfs.conf"
+  else
+    rm -f "$UNIT_DIR/$u.service.d/rootfs.conf"
+  fi
+done
 systemctl daemon-reload
 systemctl restart systemd-journald || true
 systemctl enable guide-edge.service guide-disk-alarm.timer guide-checkpoint.timer >/dev/null
@@ -179,11 +209,12 @@ systemctl enable guide-edge.service guide-disk-alarm.timer guide-checkpoint.time
 CERT="$(awk -F= '/^GUIDE_TLS_CERT=/{print $2}' "$ETC/guide.env")"; CERT="${CERT:-$DATA/pki/server.crt}"
 CA="$(awk -F= '/^GUIDE_TLS_CA=/{print $2}' "$ETC/guide.env")"; CA="${CA:-$DATA/pki/ca.crt}"
 if [ ! -f "$CERT" ] || [ ! -f "$CA" ]; then
-  say "Sunucu sertifikası yok ($CERT). docs/ops/install.md §3–4'ü uygulayıp: systemctl start guide-edge"
+  say "Sunucu sertifikası yok ($CERT). docs/ops/install.md §3–4'ü uygulayıp: systemctl start guide-edge guide-disk-alarm.timer guide-checkpoint.timer"
   exit 0
 fi
-[ "$START" -eq 1 ] || { say "--no-start: servis başlatılmadı."; exit 0; }
+[ "$START" -eq 1 ] || { say "--no-start: servis başlatılmadı. Başlatmak için: systemctl start guide-edge guide-disk-alarm.timer guide-checkpoint.timer"; exit 0; }
 systemctl start guide-disk-alarm.timer guide-checkpoint.timer
+systemctl reset-failed guide-edge.service 2>/dev/null || true
 systemctl restart guide-edge.service
 
 # 12. Hazır doğrulaması (sertifika doğrulaması AÇIK)

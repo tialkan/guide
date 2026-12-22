@@ -1,6 +1,7 @@
 [Unit]
 Description=GUIDE denetim kontrol noktası (audit:checkpoint)
-Requires=guide-edge.service
+# Requires DEĞİL: durdurulmuş ya da devre dışı edge'i yeniden başlatırdı (iki düğümde ikinci yazıcı).
+Requisite=guide-edge.service
 After=guide-edge.service
 
 [Service]

@@ -1,6 +1,7 @@
 [Unit]
 Description=GUIDE denetim kontrol noktasının düğüm dışına aktarımı (audit:checkpoint --export-dir, F-07)
-Requires=guide-edge.service
+# Requires DEĞİL: durdurulmuş ya da devre dışı edge'i yeniden başlatırdı (iki düğümde ikinci yazıcı).
+Requisite=guide-edge.service
 After=guide-edge.service
 # Hedef ayrı bir bağlama olmalı (NFS/SMB/ayrı disk). Bağlı değilse birim BAŞARISIZ olur
 # (Assert…, Condition… değil: sessizce atlanmaz) ve journald'a hata düşer.

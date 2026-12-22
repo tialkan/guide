@@ -10,6 +10,11 @@ AD="${AD:-$ADRES}"   # DNS kaydı yoksa IP adresi yeterli
 PAKET="${PAKET:-guide-edge_0.1.0_arm64}"
 K="${K:-$HOME/guide-deneme}"
 
+if [ -e "$K/ayar/guide.env" ]; then
+  echo "Burada bir deneme zaten kurulu: $K. Yeniden kurmak için önce kaldırın: pkill -u \"\$USER\" -x guide-edge; rm -rf \"$K\"" >&2
+  exit 1
+fi
+
 mkdir -p "$K"/{veri,ca,ca-cikti,ayar}
 chmod 700 "$K"
 tar xzf "$PAKET.tar.gz" -C "$K"
@@ -26,15 +31,15 @@ LOG_CHANNEL=stderr
 LOG_LEVEL=info
 DB_CONNECTION=sqlite
 DATABASE_URL="sqlite://$K/veri/guide.sqlite?mode=rwc&journal_mode=wal&synchronous=full&busy_timeout=5000"
-GUIDE_DATA_DIR=$K/veri
+GUIDE_DATA_DIR="$K/veri"
 GUIDE_LISTEN=$ADRES:$PORT
 GUIDE_NODE_ID=deneme-1
 GUIDE_ISSUER=guide-edge
 GUIDE_ALLOWED_CIDRS=$AG,127.0.0.0/8
 GUIDE_MIN_FREE_PERCENT=10
-GUIDE_ISSUING_CA_CERT=$K/ca-cikti/issuing-ca.crt
-GUIDE_ISSUING_CA_KEY=$K/ca-cikti/issuing-ca.key
-GUIDE_AUDIT_KEY=$K/ayar/audit.key
+GUIDE_ISSUING_CA_CERT="$K/ca-cikti/issuing-ca.crt"
+GUIDE_ISSUING_CA_KEY="$K/ca-cikti/issuing-ca.key"
+GUIDE_AUDIT_KEY="$K/ayar/audit.key"
 EOF
 chmod 600 "$K/ayar/guide.env"
 

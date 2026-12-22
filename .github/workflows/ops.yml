@@ -1,0 +1,33 @@
+name: ops
+
+# ops/ betikleri gerçek systemd üzerinde: kurulum, yükseltme, geri alma, yedek, kaldırma.
+on:
+  push:
+    paths: ["ops/**", "tests/ops/**", ".github/workflows/ops.yml"]
+  pull_request:
+    paths: ["ops/**", "tests/ops/**", ".github/workflows/ops.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ops-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kurulum:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SURUM: v0.1.0
+      PAKET: guide-edge_0.1.0_amd64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - run: for f in $(git ls-files '*.sh'); do bash -n "$f"; done
+      - run: shellcheck --severity=error $(git ls-files 'ops/*.sh' 'tests/ops/*.sh')
+      - name: Yayımlanan edge paketini indir
+        run: |
+          curl -fsSLO "https://github.com/tialkan/guide/releases/download/$SURUM/$PAKET"
+          curl -fsSLO "https://github.com/tialkan/guide/releases/download/$SURUM/SHA256SUMS.txt"
+          sha256sum -c --ignore-missing SHA256SUMS.txt
+      - run: sudo KABUL=evet bash tests/ops/kurulum.sh "$PAKET"

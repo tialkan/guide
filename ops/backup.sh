@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # GUIDE yönetim yedeği (çevrimiçi, tutarlı, şifreli; kuyruk ve içerik HARİÇ) — `backup:create`.
 # Kullanım: sudo /opt/guide/current/ops/backup.sh [--out-dir /var/lib/guide/backups] [--key-file /etc/guide/backup.key] [--keep 14]
-# Yedekle birlikte denetim kontrol noktaları kopyalanır; ikisini de düğüm DIŞINA taşıyın.
+# Yedekle birlikte denetim arşivi ve kontrol noktaları da paketlenir (.tar.gz; bu ikisi ŞİFRESİZDİR,
+# yalnız dosya izniyle korunur). Hepsini düğüm DIŞINA taşıyın. --keep her üç tür için de geçerlidir.
 # Çıkış: 0 tamam, 2 kullanım, 30 anahtar yok, 31 yedek başarısız.
 set -euo pipefail
 DATA=/var/lib/guide; ETC=/etc/guide; OUT_DIR="$DATA/backups"; KEY="$ETC/backup.key"; KEEP=14
@@ -28,5 +29,8 @@ if [ -d "$DATA/checkpoints" ]; then
   chown guide:guide "$OUT_DIR/checkpoints-$STAMP.tar.gz"; chmod 0600 "$OUT_DIR/checkpoints-$STAMP.tar.gz"
 fi
 ( cd "$OUT_DIR" && sha256sum "guide-$STAMP.gbk" > "guide-$STAMP.gbk.sha256" )
-ls -1t "$OUT_DIR"/guide-*.gbk 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r old; do rm -f "$old" "$old.sha256"; done
+prune() { # adlar UTC damgalı: ters ad sırası en yeniden eskiye gider
+  find "$OUT_DIR" -maxdepth 1 -type f -name "$1" | sort -r | tail -n +$((KEEP + 1)) | while read -r old; do rm -f "$old" "$old.sha256"; done
+}
+prune 'guide-*.gbk'; prune 'audit-archive-*.tar.gz'; prune 'checkpoints-*.tar.gz'
 echo "$OUT"
