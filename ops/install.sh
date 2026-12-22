@@ -93,10 +93,17 @@ if ! id guide >/dev/null 2>&1; then
   say "Servis kullanıcısı: guide"
   useradd --system --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin --user-group guide
 fi
-# Kaldırıp yeniden kurulumda kullanıcının numarası değişebilir; veri yeni kullanıcıya geçer.
-if [ -f "$DATA/guide.sqlite" ] && [ "$(stat -c %u "$DATA/guide.sqlite")" != "$(id -u guide)" ]; then
-  say "Veri dizininin sahibi güncelleniyor: guide"
-  chown -R guide:guide "$DATA"
+# Kaldırıp yeniden kurulumda kullanıcının numarası değişebilir; veri ve anahtarlar yeni kullanıcıya geçer.
+if [ -f "$DATA/guide.sqlite" ]; then
+  OLD_UID="$(stat -c %u "$DATA/guide.sqlite")"; OLD_GID="$(stat -c %g "$DATA/guide.sqlite")"
+  if [ "$OLD_UID" != "$(id -u guide)" ] || [ "$OLD_GID" != "$(id -g guide)" ]; then
+    say "Veri dizininin ve anahtarların sahibi güncelleniyor: guide"
+    chown -R guide:guide "$DATA"
+    if [ -d "$ETC" ]; then
+      find "$ETC" -gid "$OLD_GID" -exec chgrp guide {} +
+      find "$ETC" -uid "$OLD_UID" -exec chown guide {} +
+    fi
+  fi
 fi
 chown guide:guide "$DATA"
 chmod 0750 "$DATA"
