@@ -1,6 +1,6 @@
 # İzlenebilirlik matrisi (kılavuz bölüm 12)
 
-Sürüm 0.1.0 · 17.12.2026 (saha sonrası), 22.12.2026'da güncellendi · kabul koşusu `artifacts/runs/20261217T170541Z-local-20282`: **17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.** Pi 5 saha kanıtı: `docs/research/field-pi5.md`.
+Sürüm 0.1.1 · 23.12.2026 · kabul koşusu `evidence/runs/20261222T233044Z-local-90717`: **17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.** Pi 5 saha kanıtı: `docs/research/field-pi5.md`.
 Durum değerleri: `geçti / kısmi / başarısız / çalıştırılamadı`. Yerel kanıt, hedef platform kanıtının yerine geçmez.
 `artifacts/` yolları ham kayıtlardır; yayımlanabilen bölümün temizlenmiş kopyaları `evidence/` altındadır.
 

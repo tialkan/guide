@@ -1,14 +1,14 @@
 # GUIDE durum tablosu
 
-## Güncel durum (22.12.2026)
+## Güncel durum (23.12.2026)
 
 | Konu | Durum |
 |---|---|
-| Sürüm | v0.1.0 ön sürümü yayımlandı: https://github.com/tialkan/guide/releases/tag/v0.1.0 (EUPL-1.2, imzasız test paketleri) |
+| Sürüm | v0.1.1 ön sürümü yayımlandı: https://github.com/tialkan/guide/releases/tag/v0.1.1 (EUPL-1.2, imzasız test paketleri) |
 | Site | https://kurumici.com yayında |
-| Yerel kabul | `evidence/runs/20261217T170541Z-local-20282`: 17 GEÇTİ, 4 KISMİ (T04, T05B, T12, T13), 0 BAŞARISIZ |
+| Yerel kabul | `evidence/runs/20261222T233044Z-local-90717`: 17 GEÇTİ, 4 KISMİ (T04, T05B, T12, T13), 0 BAŞARISIZ |
 | Sürüm doğrulama | `verify:release` yerel ve tam kapsamda sıfır dışı çıkar. Yerelde tek zorunlu eksik T13 paket yakalamasıdır; tam kapsamda imza, T14, hedef donanım ölçümü ve pilot da eksiktir |
-| Pi 5 | Tek düğüm, 16 GB, SD kart, Wi-Fi: `install.sh`, systemd ve yükseltme denendi; F-33/F-34 düzeltmeli paket ve 000700 göçü kurulu. NVMe, ikinci düğüm ve Pi'de geri yükleme denenmedi |
+| Pi 5 | Tek düğüm, 16 GB, SD kart, Wi-Fi: `install.sh`, systemd ve yükseltme denendi; F-33/F-34 düzeltmeli paket ve 000700 göçü kurulu. 23.12.2026'da yayımlanan 0.1.1 arm64 paketi root'suz ayrı kurulumda denendi: v0.1.0'dan yükseltme (000800 göçü), bekleyen dosyanın teslimi, önceki kodla derlenmiş istemcinin yeni sunucuyla çalışması, mesaj, şifreli yedek ve geri yükleme geçti. Pi'deki kalıcı kurulum v0.1.0'dadır. NVMe ve ikinci düğüm denenmedi |
 | Dayanıklılık (T19) | GEÇTİ: 24 saat, 1378/1378 aktarım, 24/24 yeniden başlatma (`docs/research/soak.md`) |
 | Güvenlik bulguları | 34 bulgu: 32'si düzeltildi, 2'si (F-06, F-10; Orta) kısmi; açık Yüksek yok (`docs/security/findings.md`) |
 | Mobil | iOS simülatöründe ve Android emülatöründe denendi; gerçek cihaz yok. Okundu bilgisi var; arka plan bağlantısı, QR kurulum, P2P ve anlık bildirim yok |

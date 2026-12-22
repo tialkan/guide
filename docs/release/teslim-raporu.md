@@ -1,10 +1,10 @@
 # GUIDE teslim raporu (kılavuz bölüm 12)
 
-> **Güncelleme 22.12.2026.** Paket tablosu yayımlanan v0.1.0 sürümüne göre düzeltildi, biten işler "Açık işler" tablosundan çıkarıldı. Tarihli bölümler (17.12.2026 sonuçları, "Son düzeltmeler", "Yayın", "Soak ve son Pi kurulumu") o günün kaydıdır.
+> **Güncelleme 23.12.2026.** Paket tablosu ve test sayıları v0.1.1 sürümüne göre yenilendi (değişiklikler: `docs/release/v0.1.1.md`), biten işler "Açık işler" tablosundan çıkarıldı. Tarihli bölümler (17.12.2026 sonuçları, "Son düzeltmeler", "Yayın", "Soak ve son Pi kurulumu") o günün kaydıdır.
 > `artifacts/` yolları geliştirme makinesindeki ham kayıtları gösterir; yayımlanabilen bölümün temizlenmiş kopyaları depodaki `evidence/` klasöründedir (kapsam: `evidence/README.md`).
 
 ```text
-GUIDE: sürüm 0.1.0, 17.12.2026 (saha sonrası), kabul koşusu 20261217T170541Z-local-20282 (koşu git deposu açılmadan önce yapıldı; ağaç özeti koşunun results.json dosyasında)
+GUIDE: sürüm 0.1.1, 23.12.2026, kabul koşusu 20261222T233044Z-local-90717 (ağaç özeti koşunun results.json dosyasında)
 Yerel prototip  BAŞARISIZ (verify:release; zorunlu eksik yerel T13)  Hedef platformlar  BAŞARISIZ
 Araştırma       ÇALIŞTIRILAMADI                                       Kurum pilotu       ÇALIŞTIRILAMADI (BLOKE)
 ```
@@ -33,25 +33,25 @@ Kanıt: `artifacts/release/verify-local.json`, `artifacts/release/verify-full.js
 - **Üretim (Pi):** `docs/ops/install.md`. Yönetici tarayıcı sertifikası: `docs/admin/browser-certificate.md`.
 - **Panel:** `https://<edge>:8443/admin`. Yönetici sertifikası ve parola gerekir.
 
-## Paketler (v0.1.0 sürümü, hepsi imzasız TEST PAKETİ)
+## Paketler (v0.1.1 sürümü, hepsi imzasız TEST PAKETİ)
 
 Sürüm sayfasındaki `SHA256SUMS.txt` ile doğrulanır. Aynı özetler geliştirme makinesinde `dist/SHA256SUMS` dosyasındadır.
 
 | Dosya | Platform | Boyut | SHA-256 |
 |---|---|---|---|
-| guide-edge_0.1.0_arm64.tar.gz | Pi 5, Raspberry Pi OS 64 bit, glibc ≥ 2.34 | 15,3 MB | c4211663c65a453a93402e7b3e72f319e138f176a47f9767987fa189e615d985 |
-| guide-edge_0.1.0_amd64.tar.gz | Linux x86_64 sunucu | 16,1 MB | 8fc3eafb889119fdff539240fe03b32d8531ca19abe6f604ba9f555c20f57c07 |
-| GUIDE_0.1.0_macos_arm64.dmg | macOS 11+, Apple silikon (ad-hoc imza) | 18,1 MB | fec6a3263b1cfef888e16a5521b66519ddd4fe4c8778e243182c8fdd0f6b4063 |
-| GUIDE_0.1.0_macos_arm64.zip | aynı, zip | 16,6 MB | 062a449d4415b2667f649b3c01badd9c9057b9204b9c3ba3c399475fbaeae169 |
-| guide-desktop_0.1.0_amd64.deb | Debian/Ubuntu x64 | 19,3 MB | 14368fcb4e537d69873faf89514ea255165639c7a8b637eb5ec2393335ca97bd |
-| GUIDE_0.1.0_linux_x86_64.tar.gz | Linux x64 | 19,5 MB | 6f606dab4037e8f6563db6f1e597c2998e293b7bef61999e24b6371e58dcfb36 |
-| GUIDE_0.1.0_windows_x86_64.zip | Windows 10/11 x64 | 18,6 MB | 060db1d6b6e22065455718bafe1746cfd4926f056c117f1a393e9e8e8fc2fa84 |
-| GUIDE_0.1.0_windows_x86_64.msi | Windows 10/11 x64 (wixl ile üretildi; Windows'ta kurulumu denenmedi) | 17,7 MB | a11194e8feb325abc11b986ad1e2e0ded496037530eba6116011168b4dee859f |
-| Android debug APK (yalnız sürüm sayfasında) | Android, deneme amaçlı debug derlemesi | sürüm sayfasında | b50446c5d283df7e699c18c5067e7c11d41d6aa73068cb731f5a32124549a61f |
+| guide-edge_0.1.1_arm64.tar.gz | Pi 5, Raspberry Pi OS 64 bit, glibc ≥ 2.34 | 15,7 MB | cee145695d304bd5e9bcab8df4d483e569632b2416390cfe00c72634ac47be4f |
+| guide-edge_0.1.1_amd64.tar.gz | Linux x86_64 sunucu | 16,5 MB | 7b2408a03091c6ba269d8c57e683b3bc7d2766effa0b2f7ae8882034dd9d66b7 |
+| GUIDE_0.1.1_macos_arm64.dmg | macOS 11+, Apple silikon (ad-hoc imza) | 18,2 MB | 07169195a4d45f5f86e251e5830b98159dabae4e9195d44117d2007e382e3c15 |
+| GUIDE_0.1.1_macos_arm64.zip | aynı, zip | 16,7 MB | ca59fe316e4a24ca6e359e736c5dec79f4a91a17fca4067b0153438d9c98caf2 |
+| guide-desktop_0.1.1_amd64.deb | Debian/Ubuntu x64 | 19,4 MB | 9bd4635780399f5fab5d80aa7f3b6149433c5b32702cde70c9d6a5de54c58d40 |
+| GUIDE_0.1.1_linux_x86_64.tar.gz | Linux x64 | 19,7 MB | 911648c3cd3668b13b6dbf59dd0e624fa255251c3b8eed9e20ed3ae18d09db36 |
+| GUIDE_0.1.1_windows_x86_64.zip | Windows 10/11 x64 | 18,7 MB | 452514ae08ce9d5ae2997000d667eccadf44b9c7ef2fb88072bf1b0a9baae36f |
+| GUIDE_0.1.1_windows_x86_64.msi | Windows 10/11 x64 (wixl ile üretildi; Windows'ta kurulumu denenmedi) | 17,8 MB | 3f2f80c1a8aaaef7b55256d8e09df315dd27cc401491299b26896f73f3162c15 |
+| GUIDE_0.1.1_android_debug.apk (yalnız sürüm sayfasında) | Android 8+, deneme amaçlı debug derlemesi | 27,3 MB | e59ccd7723741400f7561ab6b048accf714fbf400db9f3d85c69324ef31a5163 |
 
-`shasum -c` geçti, içerik denetimi geçti. Edge paketleri 18.12.2026'da F-33 ve F-34 düzeltmeleriyle, masaüstü paketleri 17.12.2026'da derlendi. Pi'de F-33/F-34 düzeltmeli paket çalışıyor ve 000700 göçü uygulandı. Paket özeti zaman damgaları yüzünden her derlemede değişir.
+`shasum -c` ve içerik denetimi geçti. Paketler 23.12.2026'da derlendi. Paket özeti zaman damgaları yüzünden her derlemede değişir. 23.12.2026'da yayımlanan 0.1.1 arm64 paketi root'suz ayrı kurulumda denendi: v0.1.0'dan yükseltme (000800 göçü), bekleyen dosyanın teslimi, önceki kodla derlenmiş istemcinin yeni sunucuyla çalışması, mesaj, şifreli yedek ve geri yükleme geçti. v0.1.0 paketlerinin özetleri kendi sürüm sayfasındadır.
 
-Saha testleri (T04, T05, T13, T16–T18) daha eski bir edge derlemesiyle (`e3779e91…`) koşuldu ve son paketle yinelenmedi.
+Saha testleri (T04, T05, T13, T16–T18) eski bir edge derlemesiyle (`e3779e91…`) koşuldu ve bu paketlerle yinelenmedi.
 
 Her pakette şunlar var:
 - Lisans listesi: `dist/LICENSES/`
@@ -62,10 +62,10 @@ Android APK dışındaki tüm paketler `dist/MANIFEST.json` dosyasında listeli.
 
 ## Testler
 
-- **Çalışma alanı (`cargo test --workspace`):** 218 geçti, 0 başarısız, 1 yok sayıldı (22.12.2026) (mobil çekirdek testleri dahil). Clippy uyarısı 0.
+- **Çalışma alanı (`cargo test --workspace`):** 239 geçti, 0 başarısız, 1 yok sayıldı (23.12.2026) (mobil çekirdek testleri dahil). Clippy uyarısı 0.
 - **xtask:** `test:unit`, `test:contracts`, `test:integration` ve `test:controls` güncel kaynakta geçti.
 - **Site (`kvkkuyumlu-site`, `cargo test`):** 19 geçti (22.12.2026).
-- **Kabul (`acceptance --suite local`):** koşu `artifacts/runs/20261217T170541Z-local-20282`. 17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.
+- **Kabul (`acceptance --suite local`):** koşu `evidence/runs/20261222T233044Z-local-90717` (23.12.2026). 17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.
   - GEÇTİ: T01, T02, T03, T05, T06, T07, T08, T09, T10, T11, M01–M06, D01
   - KISMİ: T04 (loopback), T05B, T12 (yerel iki düğüm provası), T13 (yerel; Mac'te pcap yok)
   - D01'deki önceki başarısızlık bir test sürücüsü hatasıydı: `/var` ile `/private/var` sembolik bağı yüzünden yol karşılaştırması yanlış sonuç veriyordu. Düzeltme `tests/system/src/desktop_cases.rs` içinde canonicalize ile yapıldı.
