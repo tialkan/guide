@@ -78,6 +78,8 @@ pub fn edge_binary() -> R<PathBuf> {
     let root = workspace_root();
     let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args(["build", "-q", "-p", "guide", "--bin", "guide-edge"])
+        // An inherited target directory would leave a stale binary at the path used below.
+        .env("CARGO_TARGET_DIR", root.join("target"))
         .current_dir(&root)
         .output()
         .ctx("cargo build guide-edge")?;

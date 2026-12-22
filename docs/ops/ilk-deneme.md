@@ -40,12 +40,13 @@ Denemede kök sertifika otoritesi sunucuyla aynı klasördedir. Üretimde kök o
 
 ```sh
 K=~/guide-deneme; set -a; . $K/ayar/guide.env; set +a; cd $K/veri
-$K/guide-edge_0.1.0_arm64/bin/guide-edge admin:create --username admin --cert $K/ca-cikti/yonetici.crt
-setsid nohup $K/guide-edge_0.1.0_arm64/bin/guide-edge serve > $K/sunucu.log 2>&1 < /dev/null &
-curl --cacert $K/veri/pki/ca.crt https://192.168.1.50:9443/api/v1/health/ready
+G=$(ls $K/guide-edge_*/bin/guide-edge)
+$G admin:create --username admin --cert $K/ca-cikti/yonetici.crt
+setsid nohup $G serve > $K/sunucu.log 2>&1 < /dev/null &
+curl --retry 10 --retry-connrefused --cacert $K/veri/pki/ca.crt https://192.168.1.50:9443/api/v1/health/ready
 ```
 
-Parola iki kez sorulur (en az 12 karakter). Beklenen yanıt: `{"status":"ready", ...}` ve beş denetimin hepsi `true`.
+Parola iki kez sorulur (en az 10 karakter). Beklenen yanıt: `{"status":"ready", ...}` ve beş denetimin hepsi `true`.
 
 ## 4. Yönetim panelini açın
 

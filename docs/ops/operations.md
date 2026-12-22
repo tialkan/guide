@@ -40,7 +40,7 @@ journalctl -u guide-edge --since "1 hour ago" -p warning
 journalctl -u guide-edge --since today -o json > /media/usb/guide-log-$(date +%F).json   # inceleme için dışa aktarma
 ```
 
-Loglar dosya içeriği, parola, belirteç veya anahtar içermez ([../security/data-inventory.md](../security/data-inventory.md)).
+Loglar dosya içeriği, parola, belirteç veya anahtar içermez ([data-inventory.md](https://github.com/tialkan/guide/blob/main/docs/security/data-inventory.md)).
 
 ## Sertifikalar ve ara CA
 

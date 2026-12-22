@@ -12,7 +12,7 @@
 | Yönetici içerik görebilir mi | Hayır (E2E); ama cihaz onayı ve dizin üzerinden MITM riski var (tehdit modeli §4 a, b) | E2E odalarda hayır; sunucu yöneticisi üst veriyi görür | Evet, E2E kullanılmıyorsa | Sunucu yok | Belleği eline alan görür |
 | Mobil | iOS ve Android çekirdeği var; anlık bildirim yok, arka planda bağlantı yok, mobilde P2P yok | Olgun mobil uygulamalar; push için genelde dış sağlayıcı | Olgun mobil uygulamalar | Var | Kısıtlı (adaptör) |
 | Denetim izi | Özet zincirli, imzalı kontrol noktalı denetim; kontrol noktası dışa aktarımı operatörde | Sunucu günlükleri; zincirli denetim belirsiz | Denetim eklentisi var; zincirli imza belirsiz | Yok | Yok |
-| Lisans | MIT (kök paket); bağımlılıklarda MPL-2.0 (UniFFI) | Açık kaynak (sunucu ve istemci lisansları sürüme göre değişti; güncel lisans belirsiz, kontrol edilmeli) | AGPL-3.0 (sunucu) | Açık kaynak (MIT olduğu bilinir; sürüme göre kontrol edilmeli) | Uygulanamaz |
+| Lisans | EUPL-1.2; bağımlılıklarda MPL-2.0 (UniFFI) | Açık kaynak (sunucu ve istemci lisansları sürüme göre değişti; güncel lisans belirsiz, kontrol edilmeli) | AGPL-3.0 (sunucu) | Açık kaynak (MIT olduğu bilinir; sürüme göre kontrol edilmeli) | Uygulanamaz |
 
 ## GUIDE'ın zayıf yanları (kısaca)
 

@@ -13,7 +13,7 @@ use crate::util::*;
 
 /// KISMİ results accepted for the *local prototype* layer only, because the missing part is by
 /// definition the target-platform layer (section 12: "T12'nin yerel bölümü"). Shown explicitly.
-const LOCAL_ACCEPTED_PARTIAL: [(&str, &str); 2] = [("T04", "loopback"), ("T12", "YEREL PROVA")];
+const LOCAL_ACCEPTED_PARTIAL: [(&str, &str); 3] = [("T04", "loopback"), ("T05B", "loopback"), ("T12", "YEREL PROVA")];
 
 struct Layer {
     name: &'static str,
@@ -126,7 +126,8 @@ pub fn run(args: &[String]) -> R<()> {
                 ));
             }
             for case in [
-                "T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10", "T11", "T12", "T13",
+                "T01", "T02", "T03", "T04", "T05", "T05B", "T06", "T07", "T08", "T09", "T10", "T11", "T12", "T13",
+                "M01", "M02", "M03", "M04", "M05", "M06", "D01",
             ] {
                 match case_status(v, case) {
                     Some((s, _)) if s == "GEÇTİ" => {}

@@ -203,9 +203,12 @@ fn licences_and_sbom(triple: &str, roots: &[&str], component: &str, lic_dir: &Pa
     let crates = closure(triple, roots)?;
     let sums = lock_checksums();
     fresh(lic_dir)?;
+    for f in ["LICENSE", "LICENSE.tr.md", "NOTICE.md"] {
+        std::fs::copy(root().join(f), lic_dir.join(f)).ctx(f)?;
+    }
     let mut md = format!(
         "# Üçüncü taraf bileşenler — {component} ({triple})\n\nKaynak: `cargo metadata --filter-platform {triple}`, yalnız normal bağımlılıklar (geliştirme/derleme bağımlılıkları dağıtıma girmez).\n\
-         GUIDE çalışma alanı crate'leri: EUPL-1.2 (Cargo.toml `license`; metin: kök LICENSE).\n\n| Crate | Sürüm | Lisans | Lisans metni |\n|---|---|---|---|\n"
+         GUIDE çalışma alanı crate'leri: EUPL-1.2 (Cargo.toml `license`; metin: bu dizindeki LICENSE; bildirimler: NOTICE.md).\n\n| Crate | Sürüm | Lisans | Lisans metni |\n|---|---|---|---|\n"
     );
     let mut missing = 0;
     let mut components = vec![];
@@ -609,7 +612,10 @@ fn build_deb(tree: &Path, control: &str, out: &Path) -> R<()> {
             ));
             c
         })?;
-        if listing.lines().any(|l| !l.contains("root") || !l.contains("root")) {
+        if listing
+            .lines()
+            .any(|l| !l.contains("root/root") && !l.split_whitespace().skip(2).take(2).eq(["root", "root"]))
+        {
             return fail(1, format!("{t}: root:root olmayan girdi var"));
         }
         let _ = std::fs::remove_file(stage().join(format!("chk-{t}")));

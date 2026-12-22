@@ -80,7 +80,6 @@ Doğrulandı (bu tur): WS `session.revoked` (rol değişikliği, cihaz iptali). 
 2. **Terminal aktarımda zarf GET:** 409 `terminal` dönüyor; kılavuz 7'ye göre 410 daha uygun olabilir. Erişim kapalı.
 3. **Dış ağ:** yalnız lsof örneklemesi (T13 KISMİ); paket düzeyi gözlem root/pcap ister.
 4. **İstemci tarafı doğrulama hatası edge'e bildirilmiyor:** T08-B'de (kötü niyetli edge) istemci reddediyor, ama aktarım edge'de DOWNLOADING kalıyor ve kira düşünce QUEUED'a dönüyor. Kılavuz bunun için bir API tanımlamıyor.
-5. `crates/guide-client/tests/e2e_edge.rs` taslağı artık gereksiz (yerini bu sürücü aldı).
 
 ## T07 için edge kancaları (A2+A4, 16.12.2026) — sürücüye bağlandı (17.12.2026)
 

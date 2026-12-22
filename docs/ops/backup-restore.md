@@ -17,11 +17,12 @@ Dosya 0600 izniyle yazılır.
 ```sh
 sudo head -c 32 /dev/urandom | sudo tee /etc/guide/backup.key >/dev/null   # yalnız ilk kez
 sudo chown root:guide /etc/guide/backup.key && sudo chmod 0640 /etc/guide/backup.key
-sudo /opt/guide/current/ops/backup.sh                    # → /var/lib/guide/backups/guide-<UTC>.gbk (+ .sha256, checkpoints-<UTC>.tar.gz)
+sudo /opt/guide/current/ops/backup.sh                    # → /var/lib/guide/backups/guide-<UTC>.gbk (+ .sha256, audit-archive-<UTC>.tar.gz, checkpoints-<UTC>.tar.gz)
 ```
 
 `backup.sh` servisi durdurmaz; `backup:create` yazıcı kilidi almaz (ADR 0008). Yedeği, `.sha256`
-dosyasını ve kontrol noktası arşivini düğüm dışına kopyalayın. Zamanlama için
+dosyasını, denetim arşivini ve kontrol noktası arşivini düğüm dışına kopyalayın. Bu iki `.tar.gz` şifresizdir
+(dosya izni 0600); içerik taşımazlar ama denetim kayıtlarını içerirler. `--keep` üç tür için de geçerlidir. Zamanlama için
 `/etc/cron.d/guide-backup` dosyasına şu satır yazılır:
 `15 2 * * * root /opt/guide/current/ops/backup.sh --keep 14`.
 
@@ -46,7 +47,8 @@ durumdur: kayıp aralık görünür kalır.
 - Çalışan `serve` sırasında `backup:create` 434 229 baytlık şifreli yedek yazdı.
 - `serve` çalışırken `backup:restore` kilit nedeniyle reddedildi (beklenen davranış).
 - SIGTERM ile kapanmadan sonra `backup:restore` başarılı oldu: `{"sessionsRevoked":0,...}`.
-- Pi üzerinde ÇALIŞTIRILAMADI.
+- Göç öncesi yedekten geri yükleme Ubuntu x86_64 üzerinde systemd ile de geçti (`tests/ops/kurulum.sh`).
+- Pi üzerinde geri yükleme ÇALIŞTIRILAMADI.
 
 ## Anahtar kurtarma prosedürü (ayrı korunur)
 

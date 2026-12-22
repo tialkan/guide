@@ -22,28 +22,29 @@
    kesilir: `sudo nft add rule inet filter input tcp dport 8443 drop`. Güvenlik duvarında yalnız
    yönetici ağı açık bırakılır.
 2. **Etkin yazıcıyı devreden çıkar ve doğrula:**
-   - `sudo systemctl stop guide-edge && sudo systemctl disable guide-edge` çalıştırılır.
+   - `sudo systemctl disable --now guide-disk-alarm.timer guide-checkpoint.timer guide-audit-export.timer guide-edge` çalıştırılır.
    - `journalctl -u guide-edge -n 3` çıktısında "WAL kırpıldı" görülür.
    - `fuser /var/lib/guide/guide.sqlite` boş dönmelidir.
    - Son bir kontrol noktası alınır: `ge audit:checkpoint`. Ardından `ge audit:verify` çalıştırılır.
 3. **Tutarlı anlık kopya** (A) veya **NVMe taşıma** (B):
    - A: Servis durduğu için dosya kopyası tutarlıdır. Kopyalanacaklar: `guide.sqlite`, `queue/`
-     (şifreli kuyruk), `pki/`, `checkpoints/` ve varsa `keys/`. Üretimde `keys/` olmayabilir (ara CA
+     (şifreli kuyruk), `pki/`, `checkpoints/`, `audit-archive/` (kapanmış denetim dönemlerinin tek
+     kopyası) ve varsa `keys/`. Üretimde `keys/` olmayabilir (ara CA
      ve denetim anahtarı `/etc/guide` altındadır); `/etc/guide` ayrıca ve aynı izinlerle kopyalanır.
      ```sh
-     cd /var/lib/guide && sudo tar -cf - guide.sqlite $(ls -d queue pki checkpoints keys 2>/dev/null) | ssh yonetici@edge-2 'sudo tar -C /var/lib/guide -xpf -'
+     cd /var/lib/guide && sudo tar -cf - guide.sqlite $(ls -d queue pki checkpoints audit-archive keys 2>/dev/null) | ssh yonetici@edge-2 'sudo tar -C /var/lib/guide -xpf -'
      sudo sha256sum /var/lib/guide/guide.sqlite; ssh yonetici@edge-2 sudo sha256sum /var/lib/guide/guide.sqlite   # eşit olmalı
      ```
    - B: edge-1 kapatılır (`poweroff`). NVMe edge-2'ye takılır; `findmnt /var/lib/guide` ile doğrulanır.
 4. **Ayar, kimlik, güven zinciri, saat, süre ve denetim sürekliliğini doğrula** (edge-2):
    ```sh
-   sudo systemctl enable --now guide-edge
+   sudo systemctl enable --now guide-edge guide-disk-alarm.timer guide-checkpoint.timer   # kullanılıyorsa guide-audit-export.timer da
    ge audit:verify --checkpoint /media/usb/checkpoints/<son>.json    # zincir kesintisiz
    curl -fsS --cacert /var/lib/guide/pki/ca.crt --resolve guide.kurum.local:8443:<edge-2-ip> https://guide.kurum.local:8443/api/v1/health/ready
    ```
    Panelde politika, TTL, kota ve kullanıcı/cihaz sayıları edge-1'deki son değerlerle karşılaştırılır.
 5. **Hizmet adresini değiştir:** edge-1 kapalı kalırken `guide.kurum.local` DNS kaydı edge-2 IP'sine
-   çevrilir (TTL ≤ 60 sn olmalı). edge-1 yeniden açılırsa `systemctl disable` nedeniyle başlamaz.
+   çevrilir (TTL ≤ 60 sn olmalı). edge-1 yeniden açılırsa servis ve zamanlayıcılar devre dışı olduğu için başlamaz.
 6. **Bekleyen makbuz ve tek teslim:** Geçişten önce kuyrukta bekleyen bir test aktarımı alıcıda
    `guide receive` ile alınır. `guide status <id>` sonucu `DELIVERED` olmalı ve tek makbuz
    görünmelidir. Aynı aktarımın ikinci `receive` çağrısı yeni bir dosya üretmez.

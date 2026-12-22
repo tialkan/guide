@@ -31,7 +31,7 @@ const USAGE: &str = "kullanım: cargo xtask <komut> [seçenekler]
   audit:hygiene                  F-21/F-26: .env depo dışı mı, üretim derlemesinde `testing` özelliği kapalı mı
   audit:package <dosya>...       paket içerik denetimi (CA anahtarı, .env, DB, log, PDF, profil yok mu)
   acceptance --suite local | --case Txx [--report]
-  bench --profile smoke|pi-full|soak
+  bench --profile smoke|remote   bu makine | uzak edge (seçenekler: bench.rs); pi-full ve soak yalnız ÇALIŞTIRILAMADI kaydı yazar
   report [--json]                son koşuların özeti
   verify:release --scope local|full";
 
@@ -185,7 +185,8 @@ fn test_integration() -> R<()> {
         "test-integration",
         vec![
             cargo_with(&["test", "-p", "guide", "--test", "guide"]),
-            cargo_with(&["test", "-p", "guide-client", "--test", "e2e_edge"]),
+            cargo_with(&["test", "-p", "guide-system", "--test", "client"]),
+            cargo_with(&["test", "-p", "guide-mobile-core", "--test", "e2e_edge"]),
         ],
     )
 }

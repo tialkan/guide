@@ -759,13 +759,15 @@ async fn t12(rep: &mut CaseReport, exe: &Path) -> R<()> {
         relog.is_ok(),
     );
     let st = alice.status(open.transfer_id).await;
+    let outcome = match &st {
+        Ok(t) => t.state.as_str().to_string(),
+        Err(e) => e.code(),
+    };
     rep.check(
         "eski oturumla istek reddedilir veya durum FAILED",
-        "hata ya da FAILED",
-        format!("{:?}", st.as_ref().map(|t| t.state.as_str())),
-        st.as_ref()
-            .map(|t| t.state == guide_contracts::TransferState::Failed)
-            .unwrap_or(true),
+        "NOT_LOGGED_IN ya da FAILED",
+        &outcome,
+        ["NOT_LOGGED_IN", "FAILED"].contains(&outcome.as_str()),
     );
     node2.stop()?;
     rep.notes.push("Eşzamanlı kota ve yarım yazım kolları edge testlerinde: transfers::concurrent_senders_get_the_last_quota_once, transfers::half_written_chunk_is_discarded_and_requested_again; tek yazıcı: hardening::second_writer_is_refused_by_the_data_dir_lock; yedek: hardening::backup_excludes_content_and_restore_fails_open_work_explicitly.".into());
@@ -1004,16 +1006,11 @@ async fn t13(rep: &mut CaseReport, exe: &Path) -> R<()> {
         ),
         foreign.is_empty(),
     );
-    rep.check(
-        "yerel ağ soketleri kayıtlı",
-        "LAN/ULA soketleri ayrıca listelenir",
-        format!(
-            "{} LAN/ULA soketi: {:?}",
-            lan.len(),
-            lan.iter().take(5).collect::<Vec<_>>()
-        ),
-        true,
-    );
+    rep.notes.push(format!(
+        "{} LAN/ULA soketi: {:?}",
+        lan.len(),
+        lan.iter().take(5).collect::<Vec<_>>()
+    ));
     rep.partial = Some("root/pcap yok: DNS/STUN/telemetri paket düzeyinde gözlenmedi; yalnız 250 ms aralıklı lsof soket örneklemesi (kısa ömürlü UDP soketleri kaçabilir). Örnekleme kurulumdan ÖNCE başlar (sürücü ve başlattığı tüm süreçler); örneklenen akışlar: kurulum/kayıt, STORE aktarımı, mesaj, yönetim, P2P (loopback test bayrağı) ve TCP yedek yolu. DNS çağrısı yokluğu yalnız kod düzeyinde denetlendi (tests/guide no_dns_resolution_outside_configured_hosts)".into());
     Ok(())
 }

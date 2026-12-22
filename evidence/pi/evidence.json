@@ -17,5 +17,5 @@
     "artifacts/runs/20261217T041634Z-bench-remote-90876/",
     "docs/research/field-pi5.md"
   ],
-  "notCovered": "Pi üzerinde geri yükleme, iki Pi düğümü (T14), 8 GB/NVMe/kablolu ölçüm, 24 saatlik soak sonucu"
+  "notCovered": "Pi üzerinde geri yükleme, iki Pi düğümü (T14), 8 GB/NVMe/kablolu ölçüm. 24 saatlik koşu sonradan tamamlandı: docs/research/soak.md"
 }

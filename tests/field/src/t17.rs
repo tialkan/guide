@@ -40,31 +40,35 @@ pub async fn run(args: &[String]) -> R<()> {
     log.push(
         json!({"at": now_rfc3339(), "step": "TTL 300 sn yapıldı", "from": orig_ttl, "version": patched["version"]}),
     );
-    let sender = open(&clients, &arg(args, "--sender")?).await?;
     let mut sent: Vec<(String, String, Uuid, PathBuf, String)> = vec![];
     let mut send_errors = vec![];
-    let mut seed = 1700u64;
-    for ((g, user), n) in groups.iter().zip(&counts) {
-        let mut rg = open(&clients, user).await?;
-        let dev = rg.whoami().await.ctx("whoami")?.device_id.ok_or("cihaz yok")?;
-        let to = sender.resolve_recipient(&dev.to_string()).await.ctx("alıcı")?;
-        for _ in 0..*n {
-            seed += 1;
-            let src = out.join("src").join(format!("t17-{seed}.bin"));
-            write_synthetic(&src, seed, 1_000_000 + seed % 7 * 4096)?;
-            match sender.send_file(&to, TRUST, &src).await {
-                Ok(v) => sent.push((
-                    g.to_string(),
-                    user.clone(),
-                    v.transfer_id,
-                    src.clone(),
-                    format!("{}|{}|{:?}|{}", v.state.as_str(), v.expires_at, v.route, v.created_at),
-                )),
-                Err(e) => send_errors.push(json!({"group": g, "error": e.to_string()})),
+    let sending = async {
+        let sender = open(&clients, &arg(args, "--sender")?).await?;
+        let mut seed = 1700u64;
+        for ((g, user), n) in groups.iter().zip(&counts) {
+            let mut rg = open(&clients, user).await?;
+            let dev = rg.whoami().await.ctx("whoami")?.device_id.ok_or("cihaz yok")?;
+            let to = sender.resolve_recipient(&dev.to_string()).await.ctx("alıcı")?;
+            for _ in 0..*n {
+                seed += 1;
+                let src = out.join("src").join(format!("t17-{seed}.bin"));
+                write_synthetic(&src, seed, 1_000_000 + seed % 7 * 4096)?;
+                match sender.send_file(&to, TRUST, &src).await {
+                    Ok(v) => sent.push((
+                        g.to_string(),
+                        user.clone(),
+                        v.transfer_id,
+                        src.clone(),
+                        format!("{}|{}|{:?}|{}", v.state.as_str(), v.expires_at, v.route, v.created_at),
+                    )),
+                    Err(e) => send_errors.push(json!({"group": g, "error": e.to_string()})),
+                }
             }
         }
+        R::Ok(sender)
     }
-    // Restore immediately (bench/soak must never see TTL 300).
+    .await;
+    // Restore immediately, also after an error (bench/soak must never see TTL 300).
     let cur = admin.expect(reqwest::Method::GET, "/admin/settings", None, 200).await?;
     let restored = admin
         .expect(
@@ -75,6 +79,7 @@ pub async fn run(args: &[String]) -> R<()> {
         )
         .await?;
     log.push(json!({"at": now_rfc3339(), "step": "TTL geri yüklendi", "ttlSecs": restored["ttlSecs"]}));
+    let sender = sending?;
 
     tokio::time::sleep(Duration::from_secs(45)).await;
     let mut outcome: Vec<Value> = vec![];

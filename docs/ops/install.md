@@ -14,8 +14,9 @@ Kurulum internet gerektirmez. Örnek değerler: hizmet adı `guide.kurum.local`,
   %10'a zorlanır (`GUIDE_MIN_FREE_PERCENT`), geliştirme Mac'inin diski %98 doluydu; `disk=false` idi. Artık hangi
   denetimin düştüğü günlüğe yazılıyor (`GUIDE hazır değil database=… disk=…`). Aynı betik boş alanı olan 1 GB'lık bir
   disk imajında `APP_ENV=production` ve %10 eşikle koşuldu: `/health/ready` 200, beş denetim true; geri alma sonrası da 200.
-- `ops/install.sh`, systemd birimleri ve gerçek Pi 5 kurulumu **ÇALIŞTIRILAMADI**: Pi donanımı ve
-  Linux/systemd ortamı yoktu. Betikler yalnız `bash -n` sözdizimi denetiminden geçti.
+- `ops/install.sh`, systemd birimleri ve göç öncesi yedekli yükseltme Raspberry Pi 5'te çalıştırıldı (17.12.2026,
+  16 GB, SD kart, Wi-Fi; kanıt `evidence/pi/evidence.json`). NVMe, kablolu ağ ve ikinci düğüm denenmedi.
+- Kurulum, yükseltme, geri alma ve kaldırma ayrıca Ubuntu x86_64 üzerinde systemd ile sınanır (`tests/ops/kurulum.sh`).
 
 ## 0. Önkoşullar
 
@@ -31,7 +32,7 @@ Kurulum internet gerektirmez. Örnek değerler: hizmet adı `guide.kurum.local`,
 USB veya kurum içi ağ ile gelen dosyalar:
 
 ```sh
-sha256sum -c SHA256SUMS --ignore-missing      # dist/SHA256SUMS: üst düzey arşiv özeti
+sha256sum -c SHA256SUMS.txt --ignore-missing  # sürüm sayfasındaki özetler; kendi derlemenizde dist/SHA256SUMS
 tar xzf guide-edge_0.1.0_arm64.tar.gz
 cd guide-edge_0.1.0_arm64
 sha256sum -c --quiet SHA256SUMS                # paket içindeki her dosya
@@ -147,11 +148,11 @@ kurulurken, veritabanı zaten varsa `install.sh` göçten önce `backup:create` 
 
 ```sh
 sudo bash -c 'set -a; . /etc/guide/guide.env; set +a; cd /var/lib/guide; runuser -u guide -- /opt/guide/current/bin/guide-edge admin:create --username admin --cert /etc/guide/admin-browser.crt'
-# parola terminalden iki kez sorulur (en az 12 karakter)
+# parola terminalden iki kez sorulur (en az 10 karakter)
 ```
 
 `admin:create` yalnız etkin bir yönetici yokken çalışır. Tarayıcıya `.p12` aktarma adımları
-(Windows, macOS, Linux): [../admin/browser-certificate.md](../admin/browser-certificate.md).
+(Windows, macOS, Linux): [browser-certificate.md](https://github.com/tialkan/guide/blob/main/docs/admin/browser-certificate.md).
 
 ## 7. LDAP (isteğe bağlı, ADR 0005)
 
@@ -169,7 +170,7 @@ Var olan bir yerel hesap şu komutla dizin hesabına çevrilir:
 ## 8. systemd: başlat ve doğrula
 
 ```sh
-sudo systemctl start guide-edge
+sudo systemctl start guide-edge guide-disk-alarm.timer guide-checkpoint.timer
 systemctl status guide-edge --no-pager
 curl -fsS --cacert /var/lib/guide/pki/ca.crt --resolve guide.kurum.local:8443:10.20.0.5 \
      https://guide.kurum.local:8443/api/v1/health/ready
@@ -211,4 +212,6 @@ Geri alma: [rollback.md](rollback.md). Yedek ve kurtarma: [backup-restore.md](ba
 | `GUIDE_ALLOWED_CIDRS` loopback içermezken düğümün kendi hazır denetimi | aynı | 403 `address_not_allowed`. Liste politika ile kesişir; `admin:recover-network` genişletemez. Bu yüzden örnek ayarda `127.0.0.0/8` var |
 | Üretimde `APP_URL` olmadan `127.0.0.1` ile istek | aynı | **400 Bad Request** (TrustHosts): bu yüzden `APP_URL` zorunlu ve curl `--resolve` kullanıyor |
 | Üretimde `GUIDE_AUDIT_KEY` olmadan `serve` | aynı | başlamaz (beklenen); `install.sh` anahtarı `/etc/guide` altında üretir |
-| `install.sh`, systemd, Pi 5 | — | **ÇALIŞTIRILAMADI**: Pi/Linux yok. Tekrar: Pi 5 üzerinde §1–§9, çıktıları `artifacts/pi/evidence.json` olarak kaydet |
+| `install.sh`, systemd, hazır yanıtı, yedekli yükseltme | Raspberry Pi 5 16 GB, SD kart, Wi-Fi | geçti (17.12.2026; `evidence/pi/evidence.json`) |
+| Kurulum, yükseltme, geri alma, kaldırma ve hata yolları | Ubuntu x86_64, systemd (`tests/ops/kurulum.sh`) | geçti (22.12.2026) |
+| NVMe, kablolu ağ, iki düğüm | — | **ÇALIŞTIRILAMADI** |

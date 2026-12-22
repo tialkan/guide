@@ -1,7 +1,7 @@
 # T19 — 24 saatlik soak (Raspberry Pi 5, 16 GB)
 
-**Koşu 1: KESİLDİ** (aşağıda). **Koşu 2: ÇALIŞIYOR**, başlangıç 2026-12-17T13:21:28Z, planlanan bitiş **2026-12-18T13:21:28Z**.
-24 saat dolmadan ve çıktı incelenmeden "geçti" denmez. Enerji ölçer yok: enerji `null`.
+**Koşu 1: KESİLDİ** (aşağıda). **Koşu 2: GEÇTİ** (24 saat, 1378/1378 aktarım; sonuç belgenin sonunda).
+Enerji ölçer yok: enerji `null`.
 
 ## Ne çalışıyor
 
@@ -58,7 +58,7 @@ Kablosuz ağ (güç tasarrufu açık), SD kart üzerindeki loop imaj, VPN açık
   değerlerinin hepsi bekleme döngüsünün zaman aşımıdır, gerçek açılış süresi değildir; ölçüm olarak kullanılmaz.
 - Bu koşu 24 saat sürmediği için "geçti" denemez: KESİLDİ (6 sa 35 dk).
 
-## Koşu 2 (20261217T132053Z-soak2): ÇALIŞIYOR
+## Koşu 2 (20261217T132053Z-soak2): hazırlık
 
 Değişiklikler (`artifacts/runs/20261217T042433Z-soak-pi5/soak-v2.sh`, `guide-soak.service`):
 - Readiness `/api/v1/health/ready` üzerinden; 100 ms aralıkla, 120 sn'ye kadar yoklanıyor; gerçek süre ve son HTTP kodu

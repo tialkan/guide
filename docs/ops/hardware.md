@@ -21,7 +21,7 @@ yerinde doğrulanır:
   "NVMe taşıma" geçişi yapılabilir. İkinci düğümün ayrı güç kaynağı ve soğutucusu da kontrol edilir.
 - **Güç:** UPS'in iki Pi + ağ anahtarı yükünü taşıdığı test edilir (fiş çekme denemesi). `vcgencmd pmic_read_adc` ile gerilim düşmesi izlenir.
 - **PCIe:** `lspci` çıktısında NVMe denetleyicisi görünmelidir. `dmesg | grep -i nvme` hatasız olmalıdır.
-- **Isı:** 30 dk yük (`cargo xtask bench --profile pi-full`) sırasında `vcgencmd measure_temp` < 80 °C olmalıdır.
+- **Isı:** 30 dk yük (başka bir makineden `cargo xtask bench --profile remote`) sırasında `vcgencmd measure_temp` < 80 °C olmalıdır.
 
 ## Pi 5 yoksa
 
@@ -31,5 +31,6 @@ yerinde doğrulanır:
 
 ## Durum
 
-Donanım bu oturumda erişilebilir değildi. Bütün donanım doğrulamaları **ÇALIŞTIRILAMADI**.
-Kanıt yeri: `artifacts/pi/evidence.json` (henüz yok).
+Yazılım bir Raspberry Pi 5 16 GB (SD kart, Wi-Fi) üzerinde kuruldu ve 24 saat çalıştı (`evidence/pi/`,
+`docs/research/soak.md`). Yukarıdaki hedef donanımın kendisi (iki 8 GB kart, NVMe, kablolu ağ, UPS) henüz
+doğrulanmadı: **ÇALIŞTIRILAMADI**.

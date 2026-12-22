@@ -2,7 +2,7 @@
 
 Bütün paketler **TEST PAKETİ**dir: kurumsal kod imzası ve notarizasyon yetkisi yoktur. Güvenlik
 ayarları (Gatekeeper, SmartScreen, imza denetimi) **kapatılmaz**. Bunların yerine yalnız bu dosya
-için tek seferlik izin verilir. İzin vermeden önce dosya `dist/SHA256SUMS` ile doğrulanır. Hedef
+için tek seferlik izin verilir. İzin vermeden önce dosya sürüm sayfasındaki `SHA256SUMS.txt` ile doğrulanır. Hedef
 mimari ve en düşük işletim sistemi sürümleri: [../release/platforms.md](../release/platforms.md).
 
 İlk açılışta her platformda aynı akış izlenir ([../desktop/desktop.md](../desktop/desktop.md)):
@@ -14,7 +14,7 @@ mimari ve en düşük işletim sistemi sürümleri: [../release/platforms.md](..
 ## macOS (arm64, macOS 11+)
 
 ```sh
-shasum -a 256 -c SHA256SUMS --ignore-missing        # GUIDE_0.1.0_macos_arm64.zip: OK
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing        # GUIDE_0.1.0_macos_arm64.zip: OK
 ditto -x -k GUIDE_0.1.0_macos_arm64.zip ~/Downloads/
 mv ~/Downloads/GUIDE_0.1.0_macos_arm64/GUIDE.app /Applications/
 codesign --verify --deep --strict /Applications/GUIDE.app   # ad-hoc imza bütünlüğü
@@ -43,14 +43,14 @@ Kaldırmadan önce yöneticiden cihazınızı iptal etmesini isteyin.
 ## Windows (x86_64, Windows 10+)
 
 1. `GUIDE_0.1.0_windows_x86_64.zip` dosyasını doğrulayın:
-   `Get-FileHash .\GUIDE_0.1.0_windows_x86_64.zip -Algorithm SHA256` sonucunu `SHA256SUMS` ile karşılaştırın.
+   `Get-FileHash .\GUIDE_0.1.0_windows_x86_64.zip -Algorithm SHA256` sonucunu `SHA256SUMS.txt` ile karşılaştırın.
 2. Zip'i `C:\Program Files\GUIDE\` altına açın (yönetici izni gerekir) veya kullanıcı dizinine açın.
 3. `guide-desktop.exe` dosyasını çalıştırın.
 
 **SmartScreen uyarısı:** "Windows bilgisayarınızı korudu" uyarısı beklenir, çünkü Authenticode
 imzası yoktur. "Ek bilgi" → "Yine de çalıştır" seçilir. SmartScreen'i KAPATMAYIN. Kurum dağıtımı için
-imzalı MSI gerekir: `packaging/guide-desktop.wxs` (WiX v4) teslim edildi. **MSI bu makinede
-üretilemedi (ÇALIŞTIRILAMADI).** Windows'ta şu komutla üretilir:
+`GUIDE_0.1.0_windows_x86_64.msi` da vardır (wixl ile üretildi, imzasız; Windows'ta kurulumu ÇALIŞTIRILAMADI).
+İmzalı paket Windows'ta şu komutla üretilip kurum sertifikasıyla imzalanır:
 `wix build packaging\guide-desktop.wxs -d BinDir=. -o GUIDE.msi`
 
 - Anahtarlar Windows Kimlik Bilgisi Yöneticisi'nde (Credential Manager) tutulur.
@@ -71,7 +71,7 @@ yardımı gösterir. Kontrol için: `busctl --user status org.freedesktop.secret
 `sudo apt install gnome-keyring`; oturum açılışında anahtarlık açık olmalıdır.
 
 ```sh
-sha256sum -c SHA256SUMS --ignore-missing
+sha256sum -c SHA256SUMS.txt --ignore-missing
 sudo apt install ./guide-desktop_0.1.0_amd64.deb      # bağımlılıkları çözer (Recommends: GL/X11/Wayland, portal, keyring)
 guide-desktop &                                        # veya uygulama menüsü → GUIDE
 ```
@@ -88,7 +88,7 @@ silinir; anahtarlık öğeleri "Parolalar ve Anahtarlar" uygulamasından (`GUIDE
 |---|---|---|
 | macOS arm64 | geçti (zip + dmg, ad-hoc imza, `codesign --verify --deep --strict` geçti) | paketlenmiş uygulama açıldı, pencere görüntülendi ([../release/platforms.md](../release/platforms.md)). Aktarım/güncelleme/kaldırma testi paketlenmiş uygulamayla ÇALIŞTIRILAMADI |
 | Linux x86_64 | tar.gz + .deb (yapı geri okunarak doğrulandı) | ÇALIŞTIRILAMADI: Linux masaüstü yok |
-| Windows x86_64 | zip (mingw-w64 çapraz derleme; içe aktarılan DLL'ler yalnız Windows sistem/UCRT DLL'leri, libgcc/libwinpthread yok) | ÇALIŞTIRILAMADI: Windows yok; MSI üretilmedi |
+| Windows x86_64 | zip ve MSI (mingw-w64 çapraz derleme; içe aktarılan DLL'ler yalnız Windows sistem/UCRT DLL'leri, libgcc/libwinpthread yok) | ÇALIŞTIRILAMADI: Windows yok (zip ve MSI) |
 
 Tekrar: her platformda bu belgedeki kur → ilk açılış → `guide send/receive` (veya GUI aktarımı) →
 güncelleme → kaldırma adımları uygulanır. Sonuç `artifacts/desktop/platform-tests.json` dosyasına yazılır.

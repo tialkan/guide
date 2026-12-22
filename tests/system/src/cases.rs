@@ -291,15 +291,12 @@ async fn t01(rep: &mut CaseReport) -> R<()> {
         !sockets.is_empty() && only_loopback(&sockets),
     );
 
-    // Observation only (A0 decides): without APP_BASE_PATH the framework resolves public/ from cwd.
+    // ADR 0007: the panel assets are in the binary, no working directory is needed.
     edge.stop()?;
     edge.base_path = None;
     edge.start().await?;
     let css2 = get("/assets/guide.css").await?;
-    rep.notes.push(format!(
-        "BULGU (A0 kararı): public/ çatı tarafından taban yoldan sunuluyor. APP_BASE_PATH yokken (cwd = boş çalışma dizini) GET /assets/guide.css → {}. Paket/systemd WorkingDirectory veya APP_BASE_PATH ayarlamalı.",
-        css2.0
-    ));
+    rep.eq("APP_BASE_PATH olmadan GET /assets/guide.css", 200, css2.0);
     rep.notes.push(
         "Dış ağ: yalnız lsof ile soket örneklemesi yapıldı (root yok, paket yakalama yok). Tam T13 ÇALIŞTIRILAMADI."
             .into(),
@@ -311,12 +308,10 @@ async fn t01(rep: &mut CaseReport) -> R<()> {
 
 async fn t02(rep: &mut CaseReport, exe: &Path) -> R<()> {
     let w = world("T02", rep, exe).await?;
-    rep.check(
-        "alice ve bob: CSR→CA→enroll→onay öncesi giriş reddi→onay→giriş",
-        "tamam",
-        w.alice.device_id.to_string() + " / " + &w.bob.device_id.to_string(),
-        true,
-    );
+    rep.notes.push(format!(
+        "alice ({}) ve bob ({}): CSR→CA→enroll→onay öncesi giriş reddi→onay→giriş kurulumda sınandı",
+        w.alice.device_id, w.bob.device_id
+    ));
     let bob = w.guide("bob", None).await?;
     let token = bob.api.access_token().await.ctx("token")?;
     // Bob's own device certificate (the session is bound to it) + bob's token.
