@@ -62,9 +62,9 @@ Android APK dışındaki tüm paketler `dist/MANIFEST.json` dosyasında listeli.
 
 ## Testler
 
-- **Çalışma alanı (`cargo test --workspace`):** 179 geçti, 0 başarısız, 2 yok sayıldı (mobil çekirdek testleri dahil). Clippy uyarısı 0.
+- **Çalışma alanı (`cargo test --workspace`):** 218 geçti, 0 başarısız, 1 yok sayıldı (22.12.2026) (mobil çekirdek testleri dahil). Clippy uyarısı 0.
 - **xtask:** `test:unit`, `test:contracts`, `test:integration` ve `test:controls` güncel kaynakta geçti.
-- **Site (`kvkkuyumlu-site`, `cargo test`):** 17 geçti.
+- **Site (`kvkkuyumlu-site`, `cargo test`):** 19 geçti (22.12.2026).
 - **Kabul (`acceptance --suite local`):** koşu `artifacts/runs/20261217T170541Z-local-20282`. 17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.
   - GEÇTİ: T01, T02, T03, T05, T06, T07, T08, T09, T10, T11, M01–M06, D01
   - KISMİ: T04 (loopback), T05B, T12 (yerel iki düğüm provası), T13 (yerel; Mac'te pcap yok)
