@@ -2,7 +2,13 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -18,9 +24,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { components: rustfmt }
       - run: cargo fmt --all --check
+      - run: pip install cryptography==46.0.3 && python3 docs/crypto/verify_vectors.py crates/guide-crypto/tests/vectors
+
+  # Edge Linux'a dağıtılır; Linux'a özel kod yollarını macOS işi derlemez.
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked -p guide -p guide-client --all-targets
+      - run: cargo test --locked -p guide-client -p guide-crypto -p guide-contracts -p guide-pki
 
   # Testler macOS'ta doğrulandı (Anahtar Zinciri, hdiutil ve masaüstü bağımlılıkları).
-  # Linux'ta tam çalışma alanı testi henüz doğrulanmadı.
+  # Linux'ta yalnız sunucu ve istemci çekirdeği denetlenir (yukarıdaki iş).
   clippy-test:
     runs-on: macos-latest
     timeout-minutes: 90
