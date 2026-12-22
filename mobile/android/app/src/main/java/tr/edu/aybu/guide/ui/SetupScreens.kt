@@ -240,6 +240,12 @@ private fun ColumnScope.Enroll(s: AppState, page: Int, next: () -> Unit, back: (
     when (page) {
         0 -> {
             Question("Kayıt kodu", "Yöneticinizin size verdiği tek kullanımlık kodu girin.")
+            if (s.pollResult == EnrollmentPoll.REJECTED) {
+                Text(
+                    "Kayıt isteğiniz reddedildi. Yöneticinizden yeni bir kayıt kodu isteyin.", color = Color(0xFFFFC9C9),
+                    modifier = Modifier.padding(bottom = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
             DarkField(code, { code = it.trim() }, "Kayıt kodu", "code", onDone = { if (code.isNotBlank()) next() })
             BigButton("Devam", code.isNotBlank(), "next", next)
             Ghost("Kurum bilgilerini değiştir", back)
@@ -279,15 +285,11 @@ private fun ColumnScope.Awaiting(s: AppState) {
     Spacer(Modifier.height(8.dp))
     DarkFingerprint(s.enrollFingerprint ?: s.status?.deviceFingerprint)
     Spacer(Modifier.height(16.dp))
-    val msg = when (s.pollResult) {
-        EnrollmentPoll.REJECTED -> "Kayıt isteği reddedildi. Yöneticinizle görüşüp yeni bir kodla deneyin."
-        EnrollmentPoll.APPROVED -> "Onaylandı."
-        else -> "Durum birkaç saniyede bir denetleniyor…"
-    }
-    Text(msg, color = if (s.pollResult == EnrollmentPoll.REJECTED) Color(0xFFFFC9C9) else Color.White,
-        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    if (s.pollResult == EnrollmentPoll.REJECTED) Ghost("Baştan başla") { s.backToInstitution() }
-    else Ghost("Şimdi denetle") { s.poll() }
+    Text(
+        if (s.pollResult == EnrollmentPoll.APPROVED) "Onaylandı." else "Durum birkaç saniyede bir denetleniyor…",
+        color = Color.White, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+    )
+    Ghost("Şimdi denetle") { s.poll() }
 }
 
 @Composable

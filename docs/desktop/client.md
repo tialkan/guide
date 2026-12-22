@@ -18,7 +18,7 @@ Kod: `crates/guide-client` (kütüphane `guide_client`, ikili `guide`). Masaüst
 
 **Özel anahtarlar** (cihaz anahtar paketi `DeviceKeys::to_pkcs8_bundle`, TLS anahtarı, yenileme belirteci)
 yalnız `KeyStore` arkasında, macOS'ta Anahtar Zinciri'nde (`security-framework`, servis `GUIDE/<profil>`).
-Başka platformda korumalı depo bağdaştırıcısı henüz yok: istemci açık metne düşmez, hata ve kurulum yardımı verir.
+Linux'ta Secret Service, Windows'ta Kimlik Bilgisi Yöneticisi kullanılır. Korumalı depo yoksa istemci açık metne düşmez, hata ve kurulum yardımı verir.
 Bellek içi depo yalnız `#[cfg(test)]` ve `tests/` içinde tanımlıdır; üretim ikilisi seçemez.
 Erişim JWT'si yalnız bellekte, yalnız `Authorization` başlığında (HTTP ve WS yükseltmesi); URL'ye/loga girmez.
 
@@ -72,7 +72,8 @@ geçici dosya silinir, yayın ve makbuz yok.
 
 **Gerçek zamanlı** — `wss://<edge>/api/v1/ws`, `Authorization: Bearer`, ilk ileti `presence.ready`.
 `transfer.available/changed` yalnız ipucu: durum her zaman `GET /transfers/{id}` ile okunur. Her bağlanışta
-önce `resume` + gelen kutusu uzlaştırması. Kopmada 1,2,4,8,16, en çok 30 sn, rastgele sapmalı bekleme.
+önce mesajlar çekilir, yarım kalan alımlar ve (otomatik kabulde) gelen kutusu sıraya alınır; aynı anda tek alım çalışır,
+WS pompası onu beklemez. Bağlantı koparsa edge üzerinden süren indirme bitirilir, sonra yeniden bağlanılır. Kopmada 1,2,4,8,16, en çok 30 sn, rastgele sapmalı bekleme.
 `session.revoked` → oturum kapanır.
 
 ## Edge API varsayımları (sözleşmede olmayanlar)
@@ -82,7 +83,7 @@ geçici dosya silinir, yayın ve makbuz yok.
 | Taban | `{edge}/api/v1` + kılavuz bölüm 7 yolları (`api::paths`) | doğrulandı: `src/routes/guide.rs` |
 | Kimlik | `Authorization: Bearer <access>` | edge `services/auth.rs` ile uyumlu |
 | Liste | `GET /transfers?direction=incoming|outgoing`, yanıt dizi | doğrulandı (`{items}` da kabul edilir) |
-| Dizin | `GET /directory` dizi (`?q=` edge'de yok sayılır) | doğrulandı |
+| Dizin | `GET /directory` dizinin tamamı; ada göre süzme istemcide (`Guide::directory(q)`) | doğrulandı |
 | Cihaz anahtarı | `GET /devices/{id}/keys/{v}` → `DirectoryEntry` | doğrulandı |
 | Challenge | `POST /devices/challenge` gövde `{}` | edge sertifika izini bağlantıdan alır |
 | Enroll yanıtı | `{deviceId, status, keyVersion, keyFingerprint, certFingerprint}` | doğrulandı: `EnrollResult` camelCase, 202 |
@@ -117,22 +118,21 @@ anahtarlar yerel geçmiş için `device-keys-previous` öğesinde kalır) ve yen
 Kanıt: T02 (yanıt kaybı ve yeniden kayıt kolları), edge `issuing_ca::e06_lost_renewal_response_is_recovered_idempotently`,
 istemci `pending_renewal_candidate_is_kept_for_recovery`. REJECTED yoklamasında `deviceId` ve iz config'ten silinir (sihirbaz 2. adıma döner).
 Gönder: `directory`, `resolve_recipient`, `trust_status` (onay ekranı için New/Known/Changed), `send_file(entry, TrustDecision, path)`, `drive_upload(id)`, `cancel`, `outbox`.
-Al: `inbox`, `receive(id, dir)`, `reject`, `status`, `journal()` (`JournalEntry::status_text`), `resume`, `resume_entry`.
+Al: `inbox`, `receive(id, dir)`, `reject`, `status`, `journal()` (`JournalEntry::status_text`), `resume` (yarım kalan bütün alımlar ve gönderimler).
 Canlı: `watch(Option<dir>)` (uzun süreli görev; iptal için tokio görevini durdurun).
 P2P: `with_p2p(P2pConfig)` yerleşik WebRTC motoru (CLI ve masaüstü varsayılan açık; `GUIDE_P2P=off` kapatır) ya da `with_direct_transport(Arc<dyn DirectTransport>)` özel motor. Ayrıntı: `docs/desktop/p2p.md`.
 
-Kurum P2P politikası (ADR 0009, F-27): istemci her doğrudan denemeden önce `GET /me` yanıtındaki `p2pPolicy {allowedCidrs, allowMdns, version}` alanını okur ve `P2pConfig::apply_policy` ile uygular. Aday süzgeci ve seçili çift özel adres, tünel olmayan arayüz **ve** politika listesi koşullarının hepsini arar; iki uçtan biri listede değilse `CONNECT_FAILED` → TCP. Politika yoksa (eski edge, hata) P2P denenmez. mDNS politikadaki `allowMdns` ile belirlenir (`GUIDE_P2P_MDNS` politika yokken anlamsızdır). Sayfalı liste: `Api::list_transfers_page(dir, cursor, limit)` (F-15).
+Kurum P2P politikası (ADR 0009, F-27): istemci her doğrudan denemeden önce `GET /me` yanıtındaki `p2pPolicy {allowedCidrs, allowMdns, version}` alanını okur ve `P2pConfig::apply_policy` ile uygular. Aday süzgeci ve seçili çift özel adres, tünel olmayan arayüz **ve** politika listesi koşullarının hepsini arar; iki uçtan biri listede değilse `CONNECT_FAILED` → TCP. Politika yoksa (eski edge, hata) P2P denenmez. mDNS yalnız politikadaki `allowMdns` ile belirlenir. Sayfalı liste: `Api::list_transfers_page(dir, state, cursor, limit)` (F-15).
 İlerleme: `Progress::{Sealing, Uploading, Downloading, State, RouteFallback, Published, ReceiptSent, ReceiptPending, Event, Reconnecting, DirectPath}`
 `ProgressSink = Arc<dyn Fn(&Progress) + Send + Sync>` üzerinden; GUI bunu kanal ile UI iş parçacığına aktarır.
-Hata: `ClientError::{code(), suggestion()}` Türkçe eylem önerisi.
+Hata: `ClientError::{code(), suggestion(), suggestion_for(Surface::Gui)}` Türkçe eylem önerisi; `ReceiveFailed.suggestion` arayüz metnidir.
 
 ## Açık işler
 
-- Linux Secret Service ve Windows Credential Manager `KeyStore` bağdaştırıcıları.
-- WebRTC P2P: yapıldı (`docs/desktop/p2p.md`); gerçek edge üzerinden uçtan uca P2P sistemi testi açık.
-- Kesilen indirmede yerelde doğrulanmış parçaları atlama (şu an indirme baştan; yayın öncesi hiçbir şey yayımlanmaz).
+- Linux Secret Service ve Windows Kimlik Bilgisi Yöneticisi bağdaştırıcıları yazıldı, bu platformlarda çalıştırılmadı.
 - Dosya yazımı async görev içinde eşzamanlı `std::fs` kullanır; GUI için `spawn_blocking`'e taşınabilir.
-- Edge HTTP yönlendirmeleri bağlandığında başlık adlarını (`X-Lease-Id`, `X-Content-SHA256`) doğrulayıp `tests/e2e_edge.rs`'i açmak.
+
+Gerçek edge'e karşı istemci testi: `tests/system/tests/client.rs`.
 
 ## Mesajlaşma ve ikinci tur eklemeleri (A6)
 

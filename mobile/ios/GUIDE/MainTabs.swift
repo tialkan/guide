@@ -32,17 +32,20 @@ struct EmptyState: View {
 
 // MARK: - Status mapping (no raw codes on screen)
 
+/// Same labels as the desktop (guide-desktop `state_label`); incoming files from the recipient's side.
 func stateLabel(_ s: String, incoming: Bool) -> (String, Tone) {
     switch s {
     case "PREPARING": ("Hazırlanıyor", .info)
+    case "NEGOTIATING": ("Bağlantı kuruluyor", .info)
+    case "DIRECT": ("Doğrudan aktarılıyor", .info)
     case "UPLOADING": ("Yükleniyor", .info)
-    case "QUEUED": (incoming ? "Onayınızı bekliyor" : "Alıcı bekleniyor", .warn)
-    case "DOWNLOADING": ("İndiriliyor", .info)
+    case "QUEUED": (incoming ? "Onayınızı bekliyor" : "Kuyrukta, alıcı bekleniyor", .warn)
+    case "DOWNLOADING": (incoming ? "İndiriliyor" : "Alıcı indiriyor", .info)
     case "DELIVERED": (incoming ? "Kaydedildi" : "Teslim edildi", .ok)
-    case "EXPIRED": ("Süresi doldu", .muted)
+    case "EXPIRED": ("Süresi doldu", .err)
     case "CANCELLED": ("İptal edildi", .muted)
-    case "REJECTED": ("Reddedildi", .err)
-    case "FAILED": ("Gönderilemedi", .err)
+    case "REJECTED": (incoming ? "Reddedildi" : "Alıcı reddetti", .err)
+    case "FAILED": ("Başarısız", .err)
     default: ("İşleniyor", .muted)
     }
 }
@@ -176,7 +179,7 @@ struct NewChatSheet: View {
                     }
                 }
             }
-            .task { await m.refreshContacts(nil) }
+            .task { await m.refreshContacts() }
         }
     }
 }
@@ -242,13 +245,24 @@ struct ChatView: View {
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { r in
             guard case let .success(u) = r else { return }
-            do { let f = try m.importFile(u); let t = text; text = ""; Task { _ = await m.post(id, text: t, file: f) } }
+            do { send(file: try m.importFile(u)) }
             catch { m.error = "Dosya eklenemedi. Başka bir dosya seçin." }
         }
         .onAppear { m.visibleChat = id }
         .onDisappear { if m.visibleChat == id { m.visibleChat = nil } }
         .onChange(of: phase) { _, p in if p == .active { Task { await m.markRead(id) } } }
         .task { m.visibleChat = id; await m.open(id); await m.refreshTransfers() }
+    }
+
+    /// The draft and the reply bar go only once it is really sent, and only if still the same.
+    private func send(file: URL? = nil) {
+        let t = text, r = replying?.messageId
+        Task {
+            await m.post(id, text: t, file: file, replyTo: r) {
+                if text == t { text = "" }
+                if replying?.messageId == r { replying = nil }
+            }
+        }
     }
 
     var composer: some View {
@@ -271,16 +285,13 @@ struct ChatView: View {
                     Image(systemName: "plus").font(.system(size: 18, weight: .semibold)).foregroundStyle(G.muted)
                         .frame(width: 36, height: 36).background(Color(.systemGray5), in: Circle())
                 }
+                .disabled(m.busy)
                 .accessibilityLabel("Dosya ekle").accessibilityIdentifier("attach")
                 TextField("Mesaj", text: $text, axis: .vertical).lineLimit(1...6).focused($focused)
                     .font(G.body(17)).padding(.horizontal, 14).padding(.vertical, 8)
                     .overlay(RoundedRectangle(cornerRadius: 19).stroke(Color(.systemGray4)))
                     .accessibilityIdentifier("messageField")
-                Button {
-                    let t = text, r = replying?.messageId
-                    text = ""; replying = nil
-                    Task { if !(await m.post(id, text: t, file: nil, replyTo: r)) { text = t } }
-                } label: {
+                Button { send() } label: {
                     Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
                         .frame(width: 36, height: 36).background(canSend ? Color("Bubble") : Color(.systemGray4), in: Circle())
                 }
@@ -405,7 +416,7 @@ struct FileCard: View {
                     if let subtitle { Text(subtitle).font(G.body(12, .caption)).foregroundStyle(fg.opacity(0.8)) }
                 }
             }
-            if let t, let p = m.progress[t.transferId], ["PREPARING", "UPLOADING", "DOWNLOADING"].contains(t.state) || p.fraction < 1 {
+            if let t, !t.terminal, let p = m.progress[t.transferId], ["PREPARING", "UPLOADING", "DOWNLOADING"].contains(t.state) || p.fraction < 1 {
                 ProgressView(value: p.fraction).tint(mine ? .white : G.steel).accessibilityValue("Yüzde \(Int(p.fraction * 100))")
             }
             if let t, t.direction == .incoming, !t.terminal {
@@ -529,7 +540,7 @@ struct SendFileSheet: View {
     @State private var query = ""
     var devices: [Contact] {
         m.contacts.filter { $0.deviceId != m.me?.deviceId }
-            .filter { query.isEmpty || $0.displayName.localizedCaseInsensitiveContains(query) }
+            .filter { $0.matches(query) }
     }
     var body: some View {
         NavigationStack {
@@ -556,12 +567,21 @@ struct SendFileSheet: View {
                     Task { await m.send(file: f, to: to) }
                 } catch { m.error = "Dosya eklenemedi. Başka bir dosya seçin." }
             }
-            .task { if m.contacts.isEmpty { await m.refreshContacts(nil) } }
+            .task { if m.contacts.isEmpty { await m.refreshContacts() } }
         }
     }
 }
 
 // MARK: - Contacts
+
+private extension Contact {
+    func matches(_ query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        return q.isEmpty || [displayName, deviceName].contains {
+            $0.range(of: q, options: .caseInsensitive, locale: Locale(identifier: "tr_TR")) != nil
+        }
+    }
+}
 
 struct ContactsView: View {
     @EnvironmentObject var m: AppModel
@@ -569,7 +589,7 @@ struct ContactsView: View {
     @State private var sendTo: Contact?
     @State private var picking = false
     @State private var path: [String] = []
-    var people: [Contact] { m.contacts.filter { $0.deviceId != m.me?.deviceId } }
+    var people: [Contact] { m.contacts.filter { $0.deviceId != m.me?.deviceId && $0.matches(query) } }
     var body: some View {
         NavigationStack(path: $path) {
             List(people, id: \.deviceId) { c in
@@ -598,9 +618,7 @@ struct ContactsView: View {
             .listStyle(.plain)
             .overlay { if people.isEmpty { EmptyState(icon: "members", text: "Kurum dizininde kişi bulunamadı.") } }
             .searchable(text: $query, prompt: "Kişi ara")
-            .onSubmit(of: .search) { Task { await m.refreshContacts(query) } }
-            .onChange(of: query) { _, q in if q.isEmpty { Task { await m.refreshContacts(nil) } } }
-            .refreshable { await m.refreshContacts(query) }
+            .refreshable { await m.refreshContacts() }
             .safeAreaInset(edge: .top) { Banners().padding(.horizontal) }
             .navigationTitle("Kişiler")
             .navigationDestination(for: String.self) { ChatView(id: $0) }
@@ -648,8 +666,8 @@ struct SettingsView: View {
                 }
                 Section {
                     FingerprintView(value: m.status?.deviceFingerprint ?? "—").listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-                } header: { Text("Bu cihazın güvenlik kodu") } footer: {
-                    Text("Karşı taraf sizi doğrularken bu kodu okumanızı isteyebilir.")
+                } header: { Text("Bu cihazın parmak izi") } footer: {
+                    Text("Karşı taraf sizi doğrularken bu parmak izini okumanızı isteyebilir.")
                 }
                 Section {
                     Toggle("Okundu bilgisi", isOn: Binding(

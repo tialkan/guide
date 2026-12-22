@@ -47,7 +47,7 @@ struct RootView: View {
             }
         }
         .overlay(alignment: .top) { TopBanners() }
-        .sheet(item: $m.trustPrompt) { TrustSheet(prompt: $0).presentationDetents([.medium, .large]) }
+        .sheet(item: Binding(get: { m.trustPrompt }, set: { if $0 == nil { m.cancelTrust() } })) { TrustSheet(prompt: $0).presentationDetents([.medium, .large]) }
     }
 }
 
@@ -103,7 +103,6 @@ struct Banners: View {
 /// Plain "verify this person" sheet, like Messages' contact key verification.
 struct TrustSheet: View {
     @EnvironmentObject var m: AppModel
-    @Environment(\.dismiss) var dismiss
     let prompt: TrustPrompt
     var changed: Bool { prompt.pending.contains { $0.contact.trust == .changed } }
     var body: some View {
@@ -112,11 +111,11 @@ struct TrustSheet: View {
                 Image("icon-fingerprint").renderingMode(.template).resizable().scaledToFit()
                     .frame(width: 44, height: 44).foregroundStyle(changed ? Color("Err") : G.steel).padding(.top, 24)
                     .accessibilityHidden(true)
-                Text(changed ? "Güvenlik kodu değişti" : "Kişiyi doğrulayın").font(G.display(26, .title)).foregroundStyle(G.ink)
+                Text(changed ? "Parmak izi değişti" : "Kişiyi doğrulayın").font(G.display(26, .title)).foregroundStyle(G.ink)
                     .accessibilityAddTraits(.isHeader)
                 Text(changed
-                     ? "Bu kişinin cihaz kodu daha önce doğruladığınızdan farklı. Kişiyle yüz yüze ya da telefonla karşılaştırmadan göndermeyin."
-                     : "Aşağıdaki kodu kişinin kendi ekranındakiyle karşılaştırın. Aynıysa gönderebilirsiniz.")
+                     ? "Bu kişinin cihazının parmak izi daha önce doğruladığınızdan farklı. Yüz yüze ya da telefonda karşılaştırmadan göndermeyin."
+                     : "Aşağıdaki parmak izini kişinin kendi Ayarlar ekranındakiyle yüz yüze ya da telefonda karşılaştırın. Aynıysa gönderebilirsiniz.")
                     .font(G.body(15, .subheadline)).foregroundStyle(G.muted).multilineTextAlignment(.center)
                 ForEach(prompt.pending, id: \.contact.deviceId) { p in
                     VStack(alignment: .leading, spacing: 8) {
@@ -128,16 +127,15 @@ struct TrustSheet: View {
                             }
                         }
                         FingerprintView(value: p.contact.fingerprint)
+                        if p.contact.trust == .changed, let old = p.storedFingerprint {
+                            Text("Önceki parmak izi: \(groupFingerprint(old))").font(G.body(13, .footnote)).foregroundStyle(G.muted)
+                        }
                     }
                 }
                 VStack(spacing: 10) {
-                    Button("Doğruladım, gönder") {
-                        let a = prompt.pending.map { Approval(deviceId: $0.contact.deviceId, fingerprint: $0.contact.fingerprint) }
-                        dismiss()
-                        Task { await prompt.resume(a) }
-                    }
+                    Button("Doğruladım, gönder") { m.approveTrust() }
                     .buttonStyle(PrimaryButton()).accessibilityIdentifier("approveFingerprint")
-                    Button("Vazgeç") { dismiss() }.font(G.bold(16)).frame(minHeight: 44)
+                    Button("Vazgeç") { m.cancelTrust() }.font(G.bold(16)).frame(minHeight: 44)
                 }
                 .padding(.top, 6)
             }

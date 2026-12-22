@@ -34,6 +34,9 @@ struct Inner {
     store: Arc<dyn KeyStore>,
     listener: Arc<dyn EventListener>,
     session: Mutex<Session>,
+    /// One sign-in at a time: the apps retry `restore_session` in the background, and a password
+    /// `login` must not race it for the stored refresh token.
+    auth: Mutex<()>,
 }
 
 #[derive(uniffi::Object)]
@@ -100,7 +103,7 @@ impl Inner {
                 if let Err(e) = r {
                     me.emit(CoreEvent::BackgroundError {
                         code: e.code(),
-                        message: e.to_string(),
+                        message: e.suggestion_for(guide_client::Surface::Gui).into(),
                     });
                 }
             }
@@ -193,6 +196,7 @@ impl GuideCore {
             store: Arc::new(PlatformKeyStore(store)),
             listener,
             session: Mutex::new(Session::None),
+            auth: Mutex::new(()),
         });
         inner.fix_ca_path()?;
         Ok(Arc::new(Self { rt: Some(rt), inner }))
@@ -314,18 +318,19 @@ impl GuideCore {
     }
 
     /// Sign in; starts the realtime pump and resumes unfinished transfers in the background.
+    /// A session that is still open (its realtime pump may have ended: revoked, refresh refused)
+    /// is closed first. Wrong credentials then leave the profile signed out, ready to try again.
     pub async fn login(&self, username: String, password: String) -> Result<Me, CoreError> {
         self.run(|i| async move {
+            let _auth = i.auth.lock().await;
             let mut s = i.session.lock().await;
             let mut g = match std::mem::replace(&mut *s, Session::None) {
                 Session::Owned(g) => g,
-                live @ Session::Live(..) => {
-                    *s = live;
-                    return Err(CoreError::Invalid {
-                        message: "zaten giriş yapılmış".into(),
-                    });
+                old => {
+                    // No `logout` on the old one: it would delete the stored refresh token.
+                    end(old);
+                    i.open().await?
                 }
-                Session::None => i.open().await?,
             };
             match g.login(username.trim(), &password).await {
                 Ok(me) => {
@@ -347,6 +352,7 @@ impl GuideCore {
     /// `Ok(None)`: the session is gone, sign in again. Network errors are returned as errors.
     pub async fn restore_session(&self) -> Result<Option<Me>, CoreError> {
         self.run(|i| async move {
+            let _auth = i.auth.lock().await;
             let live = match &*i.session.lock().await {
                 Session::Live(g, tasks) => Some((g.clone(), tasks.first().is_some_and(|t| t.is_finished()))),
                 _ => None,

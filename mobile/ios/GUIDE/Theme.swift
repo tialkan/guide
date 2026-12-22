@@ -41,26 +41,6 @@ struct PrimaryButton: ButtonStyle {
     }
 }
 
-struct SecondaryButton: ButtonStyle {
-    var tone: Color = G.ink
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(G.bold(15)).foregroundStyle(tone)
-            .padding(.horizontal, 12).frame(minHeight: 40)
-            .background(G.surface.opacity(configuration.isPressed ? 0.6 : 1))
-            .overlay(RoundedRectangle(cornerRadius: G.radius).stroke(G.lineStrong, lineWidth: 1))
-    }
-}
-
-struct Card<Content: View>: View {
-    @ViewBuilder var content: Content
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) { content }
-            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(G.surface)
-            .overlay(RoundedRectangle(cornerRadius: G.radius).stroke(G.line, lineWidth: 1))
-    }
-}
-
 struct Notice: View {
     let tone: Tone
     let text: String
@@ -85,20 +65,6 @@ struct Badge: View {
             .overlay(RoundedRectangle(cornerRadius: G.radius).stroke(tone.fg.opacity(0.35), lineWidth: 1))
     }
 }
-
-struct FieldLabel: View {
-    let text: String
-    init(_ t: String) { text = t }
-    var body: some View { Text(text).font(G.bold(13, .footnote)).foregroundStyle(G.muted) }
-}
-
-struct InputStyle: ViewModifier {
-    func body(content: Content) -> some View {
-        content.font(G.body(16)).padding(10).background(G.surface)
-            .overlay(RoundedRectangle(cornerRadius: G.radius).stroke(G.lineStrong, lineWidth: 1))
-    }
-}
-extension View { func guideInput() -> some View { modifier(InputStyle()) } }
 
 /// Header band: night strip with logo and steel underline, as on the panel.
 struct Masthead: View {
@@ -146,9 +112,15 @@ struct FingerprintView: View {
     }
 }
 
+/// Decimal units with a Turkish comma, as on the desktop and Android.
 func formatBytes(_ n: UInt64) -> String {
-    let f = ByteCountFormatter(); f.countStyle = .file
-    return f.string(fromByteCount: Int64(n))
+    func dec(_ unit: Double) -> String { String(format: "%.1f", locale: Locale(identifier: "tr_TR"), Double(n) / unit) }
+    return switch n {
+    case ..<1_000: "\(n) bayt"
+    case ..<1_000_000: "\(dec(1e3)) kB"
+    case ..<1_000_000_000: "\(dec(1e6)) MB"
+    default: "\(dec(1e9)) GB"
+    }
 }
 
 func shortTime(_ iso: String?) -> String {

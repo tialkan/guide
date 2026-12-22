@@ -50,7 +50,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -85,7 +84,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -127,7 +125,6 @@ import tr.edu.aybu.guide.AppState
 import tr.edu.aybu.guide.R
 import tr.edu.aybu.guide.TrustPrompt
 import tr.edu.aybu.guide.groupFingerprint
-import uniffi.guide_mobile_core.Approval
 import uniffi.guide_mobile_core.Chat
 import uniffi.guide_mobile_core.Contact
 import uniffi.guide_mobile_core.Direction
@@ -151,11 +148,11 @@ enum class Tab(val title: String, val icon: Int) {
 fun GuideRoot(s: AppState) {
     val snack = remember { SnackbarHostState() }
     LaunchedEffect(s.notice) { s.notice?.let { snack.showSnackbar(it); s.notice = null } }
-    s.trustPrompt?.let { TrustSheet(it) { s.trustPrompt = null } }
+    s.trustPrompt?.let { TrustSheet(it, onApprove = s::approveTrust, onCancel = s::cancelTrust) }
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val f = s.fatal
         when {
-            f != null -> Column(Modifier.padding(24.dp)) { Spacer(Modifier.height(64.dp)); Callout(f, Tone.Err) }
+            f != null -> Column(Modifier.padding(24.dp).testTag("fatal")) { Spacer(Modifier.height(64.dp)); Callout(f, Tone.Err) }
             s.status == null -> SetupBackdrop {}
             s.me == null -> SetupWizard(s)
             else -> Home(s)
@@ -241,12 +238,12 @@ private fun Home(s: AppState) {
     }
 }
 
-/** Büyük başlık + arama: arama açılınca başlık bir arama alanına dönüşür. */
+/** Büyük başlık + arama: arama açılınca başlık bir arama alanına dönüşür. [query] yoksa arama da yok. */
 @Composable
 private fun ListScaffold(
     title: String,
-    query: String,
-    onQuery: (String) -> Unit,
+    query: String? = null,
+    onQuery: (String) -> Unit = {},
     fab: @Composable () -> Unit = {},
     actions: @Composable () -> Unit = {},
     selectionBar: (@Composable () -> Unit)? = null,
@@ -261,7 +258,7 @@ private fun ListScaffold(
         topBar = {
             when {
                 selectionBar != null -> selectionBar()
-                searching -> TopAppBar(
+                searching && query != null -> TopAppBar(
                     title = {
                         TextField(
                             query, onQuery, placeholder = { Text("Ara") }, singleLine = true,
@@ -279,7 +276,7 @@ private fun ListScaffold(
                 else -> LargeTopAppBar(
                     title = { Text(title, fontFamily = Oswald, fontWeight = FontWeight.Normal, modifier = Modifier.semantics { heading() }) },
                     actions = {
-                        IconButton({ searching = true }) { Icon(painterResource(R.drawable.ic_search), "Ara") }
+                        if (query != null) IconButton({ searching = true }) { Icon(painterResource(R.drawable.ic_search), "Ara") }
                         actions()
                     },
                     colors = TopAppBarDefaults.largeTopAppBarColors(
@@ -377,8 +374,8 @@ private fun ChatsScreen(s: AppState) {
     }
     if (confirmLeave) AlertDialog(
         onDismissRequest = { confirmLeave = false },
-        title = { Text("Sohbetlerden ayrıl") },
-        text = { Text("Seçilen ${selected.size} sohbetten ayrılacaksınız. Bu işlem geri alınamaz.") },
+        title = { Text("Gruplardan ayrıl") },
+        text = { Text("Seçilen ${selected.size} gruptan ayrılacaksınız. Bu işlem geri alınamaz.") },
         confirmButton = { TextButton({ confirmLeave = false; selected.toList().forEach { s.leaveChat(it) }; selected.clear() }) { Text("Ayrıl") } },
         dismissButton = { TextButton({ confirmLeave = false }) { Text("Vazgeç") } },
     )
@@ -387,7 +384,7 @@ private fun ChatsScreen(s: AppState) {
         "Sohbetler", q, { q = it },
         fab = {
             if (selected.isEmpty()) ExtendedFloatingActionButton(
-                onClick = { s.refreshContacts(null); create = true },
+                onClick = { s.refreshContacts(); create = true },
                 icon = { Icon(painterResource(R.drawable.ic_chat), null) }, text = { Text("Yeni sohbet") },
                 containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.testTag("newChat"),
@@ -397,7 +394,12 @@ private fun ChatsScreen(s: AppState) {
             TopAppBar(
                 title = { Text("${selected.size} seçildi") },
                 navigationIcon = { IconButton({ selected.clear() }) { Icon(painterResource(R.drawable.ic_cancel), "Seçimi kaldır") } },
-                actions = { IconButton({ confirmLeave = true }) { Icon(painterResource(R.drawable.ic_logout), "Sohbetten ayrıl") } },
+                actions = {
+                    // İkili sohbetten ayrılınamaz (edge reddeder).
+                    if (selected.all { id -> s.chats.any { it.conversationId == id && it.group } }) {
+                        IconButton({ confirmLeave = true }) { Icon(painterResource(R.drawable.ic_logout), "Gruptan ayrıl") }
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
             )
         }),
@@ -480,12 +482,12 @@ private sealed interface ChatRow {
 private fun ChatScreen(s: AppState, id: String) {
     val chat = s.chats.firstOrNull { it.conversationId == id }
     val name = chatName(s, chat)
-    var text by rememberSaveable(id) { mutableStateOf("") }
+    val text = s.drafts[id].orEmpty()
     var menu by remember { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val attach = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) { s.shareFile(uri, text.trim()); text = "" }
+        if (uri != null) s.shareFile(uri)
     }
     val rows = remember(s.messages.toList()) {
         val out = mutableListOf<ChatRow>()
@@ -501,7 +503,7 @@ private fun ChatScreen(s: AppState, id: String) {
     LaunchedEffect(rows.size) { if (rows.isNotEmpty()) list.animateScrollToItem(rows.size - 1) }
     if (confirmLeave) AlertDialog(
         onDismissRequest = { confirmLeave = false },
-        title = { Text("Sohbetten ayrıl") }, text = { Text("“$name” sohbetinden ayrılmak istediğinize emin misiniz?") },
+        title = { Text("Gruptan ayrıl") }, text = { Text("“$name” grubundan ayrılmak istediğinize emin misiniz?") },
         confirmButton = { TextButton({ confirmLeave = false; s.leaveChat(id) }) { Text("Ayrıl") } },
         dismissButton = { TextButton({ confirmLeave = false }) { Text("Vazgeç") } },
     )
@@ -525,10 +527,10 @@ private fun ChatScreen(s: AppState, id: String) {
                     }
                 },
                 actions = {
-                    Box {
+                    if (chat?.group == true) Box {
                         IconButton({ menu = true }) { Icon(painterResource(R.drawable.ic_more), "Diğer") }
                         DropdownMenu(menu, { menu = false }) {
-                            DropdownMenuItem({ Text("Sohbetten ayrıl") }, { menu = false; confirmLeave = true })
+                            DropdownMenuItem({ Text("Gruptan ayrıl") }, { menu = false; confirmLeave = true })
                         }
                     }
                 },
@@ -552,9 +554,9 @@ private fun ChatScreen(s: AppState, id: String) {
                     }
                 }
             }
-            Composer(s, text, { text = it }, onAttach = { attach.launch(arrayOf("*/*")) }, onSend = {
+            Composer(s, text, { s.drafts[id] = it }, onAttach = { attach.launch(arrayOf("*/*")) }, onSend = {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                s.sendMessage(text.trim()); text = ""
+                s.sendMessage()
             }, chat = chat)
         }
     }
@@ -590,14 +592,14 @@ private fun Composer(s: AppState, text: String, onText: (String) -> Unit, onAtta
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.Bottom) {
-            IconButton(onAttach, Modifier.testTag("attach")) { Icon(painterResource(R.drawable.ic_attach), "Dosya ekle") }
+            IconButton(onAttach, Modifier.testTag("attach"), enabled = !s.busy) { Icon(painterResource(R.drawable.ic_attach), "Dosya ekle") }
             OutlinedTextField(
                 text, onText, placeholder = { Text("Mesaj") }, maxLines = 6,
                 shape = RoundedCornerShape(22.dp),
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("messageInput"),
             )
             Spacer(Modifier.width(4.dp))
-            val enabled = text.isNotBlank()
+            val enabled = text.isNotBlank() && !s.busy
             IconButton(
                 onSend, enabled = enabled,
                 modifier = Modifier.padding(bottom = 2.dp).size(48.dp)
@@ -714,19 +716,23 @@ private fun Bubble(s: AppState, m: Message, chat: Chat?, onReply: () -> Unit) {
     }
 }
 
-private fun transferLabel(t: TransferInfo, saved: Boolean): Pair<String, Tone> = when {
-    saved -> "Alındı" to Tone.Ok
-    else -> when (t.state.lowercase()) {
-        "offered", "pending", "queued", "waiting", "uploaded", "ready", "available" ->
-            (if (t.direction == Direction.INCOMING) "Onayınızı bekliyor" else "Alıcı bekleniyor") to Tone.Info
-        "uploading", "sealing", "preparing" -> "Yükleniyor" to Tone.Info
-        "downloading", "accepted" -> "İndiriliyor" to Tone.Info
-        "delivered", "completed", "received", "saved" -> "Teslim edildi" to Tone.Ok
-        "rejected" -> "Reddedildi" to Tone.Err
-        "cancelled", "canceled" -> "İptal edildi" to Tone.Warn
-        "expired" -> "Süresi doldu" to Tone.Warn
-        "failed", "integrity_failed" -> "Başarısız" to Tone.Err
-        else -> t.state to (if (t.terminal) Tone.Warn else Tone.Info)
+/** Masaüstüyle aynı etiketler (guide-desktop `state_label`); gelen dosyada alıcının gözünden. */
+private fun transferLabel(t: TransferInfo, saved: Boolean): Pair<String, Tone> {
+    val incoming = t.direction == Direction.INCOMING
+    if (saved) return "Kaydedildi" to Tone.Ok
+    return when (t.state) {
+        "PREPARING" -> "Hazırlanıyor" to Tone.Info
+        "NEGOTIATING" -> "Bağlantı kuruluyor" to Tone.Info
+        "DIRECT" -> "Doğrudan aktarılıyor" to Tone.Info
+        "UPLOADING" -> "Yükleniyor" to Tone.Info
+        "QUEUED" -> (if (incoming) "Onayınızı bekliyor" else "Kuyrukta, alıcı bekleniyor") to Tone.Warn
+        "DOWNLOADING" -> (if (incoming) "İndiriliyor" else "Alıcı indiriyor") to Tone.Info
+        "DELIVERED" -> (if (incoming) "Kaydedildi" else "Teslim edildi") to Tone.Ok
+        "EXPIRED" -> "Süresi doldu" to Tone.Err
+        "CANCELLED" -> "İptal edildi" to Tone.Info
+        "REJECTED" -> (if (incoming) "Reddedildi" else "Alıcı reddetti") to Tone.Err
+        "FAILED" -> "Başarısız" to Tone.Err
+        else -> "İşleniyor" to Tone.Info
     }
 }
 
@@ -806,14 +812,16 @@ fun shareFile(ctx: Context, path: String, s: AppState) {
 
 /** TrustRequired: kişinin adı, 4'erli parmak izi, "Doğruladım, gönder" / "Vazgeç". */
 @Composable
-fun TrustSheet(p: TrustPrompt, onDismiss: () -> Unit) {
+private fun TrustSheet(p: TrustPrompt, onApprove: () -> Unit, onCancel: () -> Unit) {
+    val changed = p.pending.any { it.contact.trust == Trust.CHANGED }
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = MaterialTheme.colorScheme.surface) {
+    ModalBottomSheet(onDismissRequest = onCancel, sheetState = state, containerColor = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Icon(painterResource(R.drawable.ic_fingerprint), null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.secondary)
-            Text("Kimliği doğrulayın", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+            Text(if (changed) "Parmak izi değişti" else "Kişiyi doğrulayın", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
             Text(
-                "Bu kişiye ilk kez gönderiyorsunuz. Aşağıdaki parmak izini karşı tarafın Ayarlar ekranındakiyle yüz yüze ya da telefonda karşılaştırın.",
+                if (changed) "Bu kişinin cihazının parmak izi daha önce doğruladığınızdan farklı. Yüz yüze ya da telefonda karşılaştırmadan göndermeyin."
+                else "Aşağıdaki parmak izini kişinin kendi Ayarlar ekranındakiyle yüz yüze ya da telefonda karşılaştırın. Aynıysa gönderebilirsiniz.",
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             p.pending.forEach { d ->
@@ -826,19 +834,25 @@ fun TrustSheet(p: TrustPrompt, onDismiss: () -> Unit) {
                     }
                     TrustBadge(d.contact.trust)
                 }
-                if (d.contact.trust == Trust.CHANGED) Callout("Dikkat: bu cihazın parmak izi daha önce doğruladığınızdan farklı.", Tone.Err)
                 Fingerprint(d.contact.fingerprint)
+                if (d.contact.trust == Trust.CHANGED) d.storedFingerprint?.let {
+                    Text("Önceki parmak izi: ${groupFingerprint(it)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             Button(
-                onClick = { p.onApprove(p.pending.map { Approval(it.contact.deviceId, it.contact.fingerprint) }); onDismiss() },
+                onClick = onApprove,
                 modifier = Modifier.fillMaxWidth().height(52.dp).testTag("trustApprove"), shape = RoundedCornerShape(12.dp),
             ) { Text("Doğruladım, gönder") }
-            TextButton(onDismiss, Modifier.fillMaxWidth().height(48.dp)) { Text("Vazgeç") }
+            TextButton(onCancel, Modifier.fillMaxWidth().height(48.dp)) { Text("Vazgeç") }
         }
     }
 }
 
 // ------------------------------------------------------------------------------ Kişi seçimi
+
+private fun List<Contact>.matching(q: String): List<Contact> = q.trim().lowercase(TR).let { t ->
+    if (t.isEmpty()) this else filter { t in it.displayName.lowercase(TR) || t in it.deviceName.lowercase(TR) }
+}
 
 @Composable
 fun ContactSheet(s: AppState, title: String, multi: Boolean, onDismiss: () -> Unit, onPick: (List<Contact>, String) -> Unit) {
@@ -846,7 +860,7 @@ fun ContactSheet(s: AppState, title: String, multi: Boolean, onDismiss: () -> Un
     var groupTitle by remember { mutableStateOf("") }
     var q by remember { mutableStateOf("") }
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val people = s.contacts.filter { q.isBlank() || it.displayName.contains(q, true) || it.deviceName.contains(q, true) }
+    val people = s.contacts.matching(q)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
             Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 8.dp).semantics { heading() })
@@ -898,7 +912,7 @@ private fun FilesScreen(s: AppState) {
         target = null
         if (uri != null && contact != null) s.sendFile(contact, uri)
     }
-    LaunchedEffect(Unit) { s.refreshTransfers(); if (s.contacts.isEmpty()) s.refreshContacts(null) }
+    LaunchedEffect(Unit) { s.refreshTransfers(); if (s.contacts.isEmpty()) s.refreshContacts() }
     LaunchedEffect(refreshing) { if (refreshing) { s.refreshTransfers(); delay(700); refreshing = false } }
     if (choosing) {
         ContactSheet(s, "Kime gönderilsin?", multi = false, onDismiss = { choosing = false }) { list, _ ->
@@ -909,7 +923,7 @@ private fun FilesScreen(s: AppState) {
         "Dosyalar", q, { q = it },
         fab = {
             ExtendedFloatingActionButton(
-                onClick = { s.refreshContacts(null); choosing = true },
+                onClick = { s.refreshContacts(); choosing = true },
                 icon = { Icon(painterResource(R.drawable.ic_send), null) }, text = { Text("Dosya gönder") },
                 containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.testTag("sendFile"),
@@ -1004,13 +1018,14 @@ private fun TransferItem(s: AppState, t: TransferInfo, ctx: Context, modifier: M
 }
 
 /** Sunucunun durum kodlarını kullanıcı diline çevirir; bilgi niteliğindeki kodlar gösterilmez. */
-private fun reasonText(t: TransferInfo): String? = when (t.reason?.uppercase()) {
-    null, "RECEIPT", "LEASE_EXPIRED", "CONNECT_FAILED" -> null
+private fun reasonText(t: TransferInfo): String? = when (t.reason) {
     "RECIPIENT_OFFLINE" -> if (t.terminal) null else "Alıcı şu an çevrimdışı; çevrimiçi olunca iletilecek."
-    "EXPIRED", "TTL_EXPIRED" -> "Saklama süresi doldu."
-    "REJECTED" -> "Alıcı reddetti."
-    "CANCELLED", "CANCELED" -> "Gönderen iptal etti."
-    else -> if (t.terminal) "Ayrıntı: ${t.reason}" else null
+    "TTL_EXPIRED" -> "Saklama süresi doldu."
+    "SENDER_CANCELLED" -> if (t.direction == Direction.INCOMING) "Gönderen iptal etti." else null
+    "INTEGRITY_FAILED" -> "Dosya doğrulanamadı; yeniden gönderilmesi gerekir."
+    "NO_CAPACITY" -> "Kurum sunucusunda yer yok. Daha sonra yeniden deneyin."
+    "CHUNK_LOST", "CHUNK_CORRUPT", "RESTORED_WITHOUT_DATA" -> "Dosya sunucuda kullanılamıyor; yeniden gönderilmesi gerekir."
+    else -> null
 }
 
 /** Çekirdek gönderen/alıcı adını vermezse dizinden bulunur. */
@@ -1040,7 +1055,8 @@ private fun ContactsScreen(s: AppState) {
         if (uri != null && c != null) s.sendFile(c, uri)
         sendTo = null
     }
-    LaunchedEffect(q) { s.refreshContacts(q) }
+    LaunchedEffect(Unit) { s.refreshContacts() }
+    val people = s.contacts.matching(q)
     selected?.let { c ->
         ModalBottomSheet({ selected = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surface) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1058,8 +1074,8 @@ private fun ContactsScreen(s: AppState) {
     }
     ListScaffold("Kişiler", q, { q = it }) { pad ->
         LazyColumn(Modifier.padding(pad).fillMaxSize()) {
-            if (s.contacts.isEmpty()) item("empty") { EmptyState(R.drawable.ic_members, "Kişi bulunamadı", "Kurum dizininde aramak için yukarıdaki büyütece dokunun.") }
-            items(s.contacts, key = { it.deviceId }) { c ->
+            if (people.isEmpty()) item("empty") { EmptyState(R.drawable.ic_members, "Kişi bulunamadı", if (q.isBlank()) "Kurum dizininde henüz başka kişi yok." else "Aramayı değiştirip yeniden deneyin.") }
+            items(people, key = { it.deviceId }) { c ->
                 Row(
                     Modifier.fillMaxWidth().combinedClickable(onClick = { selected = c }).padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1094,8 +1110,7 @@ private fun SettingsScreen(s: AppState) {
         dismissButton = { TextButton({ confirm = false }) { Text("Vazgeç") } },
     )
     val st = s.status
-    var q by rememberSaveable { mutableStateOf("") }
-    ListScaffold("Ayarlar", q, { q = it }) { pad ->
+    ListScaffold("Ayarlar") { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState())) {
             Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Avatar(s.me?.displayName ?: "?", 64)

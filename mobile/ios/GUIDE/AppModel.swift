@@ -14,6 +14,7 @@ final class Listener: EventListener, @unchecked Sendable {
 struct TrustPrompt: Identifiable {
     let id = UUID()
     let pending: [PendingDevice]
+    let cancel: @MainActor () -> Void
     let resume: @MainActor ([Approval]) async -> Void
 }
 
@@ -36,17 +37,21 @@ final class AppModel: ObservableObject {
     @Published var openMessages: [String: [Message]] = [:]
     @Published var contacts: [Contact] = []
     @Published var error: String?
-    @Published var info: String?
-    @Published var trustPrompt: TrustPrompt?
+    @Published private(set) var trustPrompt: TrustPrompt?
     @Published var busy = false
     @Published var connection: String?
     @Published var fatal: String?
     @Published var toast: String?
-    @Published var savedPaths: [String: URL] = [:]
+    /// Transfer id → file name in Gelen/ (the container path changes on app updates).
+    @Published private var savedNames: [String: String] = [:]
+    /// The administrator rejected the last enrollment: the code step says so.
+    @Published private(set) var enrollRejected = false
     @Published var tab = 0
     @Published var readReceipts: ReadReceipts?
     /// The chat currently on screen; read reports go out only for it, only while active.
     var visibleChat: String?
+    private var restoring: Task<Void, Never>?
+    private static let savedKey = "guide.saved.v1"
 
     private(set) var core: GuideCore?
     private let listener = Listener()
@@ -61,11 +66,15 @@ final class AppModel: ObservableObject {
         profilesDir = support.appendingPathComponent("profiles", isDirectory: true)
         inboxDir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Gelen", isDirectory: true)
         outgoingDir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("giden", isDirectory: true)
+        // Plaintext copies left by an earlier run: its send or confirmation never finished.
+        try? fm.removeItem(at: outgoingDir)
         for d in [profilesDir, inboxDir, outgoingDir] { try? fm.createDirectory(at: d, withIntermediateDirectories: true) }
         // Profile files and received files stay on this device: no iCloud or device backup
         // (institutional data must not leave the site; Android sets allowBackup=false likewise).
         var v = URLResourceValues(); v.isExcludedFromBackup = true
         for dir in [profilesDir, inboxDir] { var d = dir; try? d.setResourceValues(v) }
+        let names = UserDefaults.standard.dictionary(forKey: Self.savedKey) as? [String: String] ?? [:]
+        savedNames = names.filter { [inboxDir] in fm.fileExists(atPath: inboxDir.appendingPathComponent($0.value).path) }
         Self.forgetKeychainAfterReinstall()
         listener.model = self
         do {
@@ -121,12 +130,19 @@ final class AppModel: ObservableObject {
         Task { try? await Task.sleep(for: .seconds(3)); if toast == s { toast = nil } }
     }
 
-    /// Saved file for a transfer: this session's receipt, else a same-named file in Gelen/.
+    /// The file this transfer was saved as, while it is still in Gelen/.
     func savedFile(_ t: TransferInfo) -> URL? {
-        if let u = savedPaths[t.transferId] { return u }
-        guard t.direction == .incoming, t.state == "DELIVERED", let n = t.fileName else { return nil }
+        guard let n = savedNames[t.transferId] else { return nil }
         let u = inboxDir.appendingPathComponent(n)
         return FileManager.default.fileExists(atPath: u.path) ? u : nil
+    }
+
+    private func remember(_ id: String, _ path: String) {
+        let name = (path as NSString).lastPathComponent
+        // The user may have deleted an earlier file of this name: its transfer must not open this one.
+        savedNames = savedNames.filter { $0.value != name }
+        savedNames[id] = name
+        UserDefaults.standard.set(savedNames, forKey: Self.savedKey)
     }
 
     func transfer(_ id: String) -> TransferInfo? {
@@ -137,9 +153,49 @@ final class AppModel: ObservableObject {
 
     func start() async {
         await refreshStatus()
-        guard status?.step == .login, let core else { return }
-        // Silent: no stored session simply means "show the login form".
-        if let m = try? await core.restoreSession() { me = m; await refreshAll() }
+        if status?.step == .login { restore() }
+    }
+
+    /// Continues the stored session. While the edge cannot be reached the user stays where they
+    /// are and it tries again, 2 to 30 seconds apart; only a refused session signs out.
+    private func restore(after delay: Int = 0) {
+        guard let core else { return }
+        restoring?.cancel()
+        restoring = Task {
+            var pause = delay
+            while true {
+                if pause > 0 { try? await Task.sleep(for: .seconds(pause)) }
+                if Task.isCancelled { return }
+                do {
+                    let restored = try await core.restoreSession()
+                    if Task.isCancelled { return }
+                    connection = nil
+                    if let restored {
+                        if me == nil { error = nil }
+                        me = restored
+                        await refreshAll()
+                    } else if me != nil {
+                        endSession()
+                        error = "Oturum sona erdi; yeniden giriş yapın."
+                    }
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    if me == nil, connection == nil { self.error = describe(error) }
+                    connection = "Bağlanıyor…"
+                }
+                pause = min(max(pause * 2, 2), 30)
+            }
+        }
+    }
+
+    /// Nothing of the signed-in user stays behind for the next one.
+    private func endSession() {
+        restoring?.cancel()
+        cancelTrust()
+        me = nil; connection = nil; readReceipts = nil
+        chats = []; contacts = []; openMessages = [:]; progress = [:]
+        transfers = TransferLists(inbox: [], outbox: [])
     }
 
     func refreshStatus() async {
@@ -152,22 +208,26 @@ final class AppModel: ObservableObject {
     }
 
     func enroll(code: String, user: String, password: String, device: String) async -> EnrollInfo? {
-        guard let i = await run({ c -> EnrollInfo in
-            _ = try await c.makeCsr()
-            return try await c.enroll(code: code, username: user, password: password, deviceName: device)
-        }) else { return nil }
+        enrollRejected = false
+        guard let i = await run({ try await $0.enroll(code: code, username: user, password: password, deviceName: device) }) else { return nil }
         await refreshStatus()
         return i
     }
 
     func poll() async -> EnrollmentPoll? {
         guard let core else { return nil }
-        do { let p = try await core.pollEnrollment(); if p != .pending { await refreshStatus() }; return p }
+        do {
+            let p = try await core.pollEnrollment()
+            if p == .rejected { enrollRejected = true }
+            if p != .pending { await refreshStatus() }
+            return p
+        }
         catch { self.error = describe(error); haptic(.error); return nil }
     }
 
-
     func login(user: String, password: String) async {
+        restoring?.cancel()
+        connection = nil
         if let m = await run({ try await $0.login(username: user, password: password) }) {
             me = m; await refreshStatus(); await refreshAll()
         }
@@ -175,14 +235,14 @@ final class AppModel: ObservableObject {
 
     func logout() async {
         await run { try await $0.logout() }
-        me = nil; readReceipts = nil; chats = []; transfers = TransferLists(inbox: [], outbox: []); contacts = []; openMessages = [:]
+        endSession()
         await refreshStatus()
     }
 
     func refreshAll() async {
         async let a: Void = refreshTransfers()
         async let b: Void = refreshChats()
-        async let c: Void = refreshContacts(nil)
+        async let c: Void = refreshContacts()
         async let d: Void = refreshReadReceipts()
         _ = await (a, b, c, d)
     }
@@ -196,14 +256,15 @@ final class AppModel: ObservableObject {
 
     func accept(_ t: TransferInfo) async {
         if let r = await run({ [inboxDir] in try await $0.acceptTransfer(transferId: t.transferId, destDir: inboxDir.path) }) {
-            savedPaths[t.transferId] = URL(fileURLWithPath: r.path)
+            remember(t.transferId, r.path)
             haptic(.success)
             showToast("Kaydedildi: \((r.path as NSString).lastPathComponent)")
         }
+        progress[t.transferId] = nil
         await refreshTransfers()
     }
     func reject(_ t: TransferInfo) async { await run { try await $0.rejectTransfer(transferId: t.transferId) }; await refreshTransfers() }
-    func cancel(_ t: TransferInfo) async { await run { try await $0.cancelTransfer(transferId: t.transferId) }; await refreshTransfers() }
+    func cancel(_ t: TransferInfo) async { await run { try await $0.cancelTransfer(transferId: t.transferId) }; progress[t.transferId] = nil; await refreshTransfers() }
 
     /// Copies a security-scoped pick into the app sandbox; the core only ever sees our copy.
     func importFile(_ url: URL) throws -> URL {
@@ -217,25 +278,56 @@ final class AppModel: ObservableObject {
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { src in
             do { try FileManager.default.copyItem(at: src, to: dest) } catch { copyErr = error }
         }
-        if let e = err ?? copyErr { throw e }
+        if let e = err ?? copyErr { discard(dest); throw e }
         return dest
     }
 
-    func send(file: URL, to contact: Contact, approved: String? = nil) async {
-        guard let core else { return }
+    private func discard(_ copy: URL) {
+        try? FileManager.default.removeItem(at: copy.deletingLastPathComponent())
+    }
+
+    /// Runs a send. When fingerprints must be confirmed it asks, then repeats with the approvals.
+    /// `done` runs once it is over (sent, failed or given up), not while the question is open.
+    private func attempt(approvals: [Approval] = [], done: @escaping @MainActor () -> Void = {},
+                         _ block: @escaping @MainActor (GuideCore, [Approval]) async throws -> Void) async {
+        guard let core else { return done() }
         busy = true; defer { busy = false }
-        do {
-            _ = try await core.sendFile(deviceId: contact.deviceId, path: file.path, approvedFingerprint: approved)
+        error = nil
+        do { try await block(core, approvals) }
+        catch let CoreError.TrustRequired(pending) {
+            cancelTrust()
+            trustPrompt = TrustPrompt(pending: pending, cancel: done) { [weak self] more in
+                await self?.attempt(approvals: approvals + more, done: done, block)
+            }
+            return
+        } catch { self.error = describe(error); haptic(.error) }
+        done()
+    }
+
+    func approveTrust() {
+        guard let p = trustPrompt else { return }
+        trustPrompt = nil
+        let approvals = p.pending.map { Approval(deviceId: $0.contact.deviceId, fingerprint: $0.contact.fingerprint) }
+        Task { await p.resume(approvals) }
+    }
+
+    func cancelTrust() {
+        guard let p = trustPrompt else { return }
+        trustPrompt = nil
+        p.cancel()
+    }
+
+    /// Sends our plaintext copy (`importFile`) and deletes it afterwards.
+    func send(file: URL, to contact: Contact) async {
+        await attempt(done: { [weak self] in self?.discard(file) }) { [weak self] core, approvals in
+            let fp = approvals.last { $0.deviceId == contact.deviceId }?.fingerprint
+            _ = try await core.sendFile(deviceId: contact.deviceId, path: file.path, approvedFingerprint: fp)
+            guard let self else { return }
             haptic(.success)
             showToast("Gönderiliyor: \(file.lastPathComponent) → \(contact.displayName)")
-            error = nil
             await refreshTransfers()
-        } catch let CoreError.TrustRequired(pending) where approved == nil {
-            trustPrompt = TrustPrompt(pending: pending) { [weak self] approvals in
-                guard let fp = approvals.first(where: { $0.deviceId == contact.deviceId })?.fingerprint else { return }
-                await self?.send(file: file, to: contact, approved: fp)
-            }
-        } catch { self.error = describe(error); haptic(.error) }
+            if fp != nil { await refreshContacts() }
+        }
     }
 
     // MARK: - messages
@@ -246,9 +338,15 @@ final class AppModel: ObservableObject {
     }
 
     func open(_ id: String) async {
-        if let m = await run({ try await $0.openChat(conversationId: id) }) { openMessages[id] = m }
+        if visibleChat == id, let m = await run({ try await $0.openChat(conversationId: id) }) { openMessages[id] = m }
         await markRead(id)
         await refreshChats()
+    }
+
+    /// Only for the chat on screen: `openChat` syncs the conversation and marks it read.
+    private func reload(_ id: String) async {
+        guard let core, visibleChat == id, let m = try? await core.openChat(conversationId: id) else { return }
+        openMessages[id] = m
     }
 
     /// The `mark_read` point: the chat is on screen and the app is in the foreground. The core
@@ -280,30 +378,23 @@ final class AppModel: ObservableObject {
 
     func leave(_ id: String) async { await run { try await $0.leaveChat(conversationId: id) }; await refreshChats() }
 
-    /// Message or file share; on TrustRequired shows every pending fingerprint, retries with approvals.
-    func post(_ id: String, text: String, file: URL?, replyTo: String? = nil, approvals: [Approval] = []) async -> Bool {
-        guard let core else { return false }
-        busy = true; defer { busy = false }
-        do {
+    /// Message or file share (our plaintext copy, deleted afterwards). `sent` runs only on success.
+    func post(_ id: String, text: String, file: URL? = nil, replyTo: String? = nil, sent: @escaping @MainActor () -> Void) async {
+        await attempt(done: { [weak self] in if let file { self?.discard(file) } }) { [weak self] core, approvals in
             if let file { _ = try await core.shareFile(conversationId: id, path: file.path, text: text, approvals: approvals) }
             else { _ = try await core.sendMessage(conversationId: id, text: text, replyTo: replyTo, approvals: approvals) }
-            error = nil
-            haptic(.success)
-            await open(id)
-            return true
-        } catch let CoreError.TrustRequired(pending) {
-            trustPrompt = TrustPrompt(pending: pending) { [weak self] more in
-                _ = await self?.post(id, text: text, file: file, replyTo: replyTo, approvals: approvals + more)
-            }
-            return true
-        } catch { self.error = describe(error); haptic(.error); return false }
+            sent()
+            self?.haptic(.success)
+            await self?.open(id)
+        }
     }
 
     // MARK: - directory
 
-    func refreshContacts(_ q: String?) async {
+    /// The whole directory; screens filter this list themselves.
+    func refreshContacts() async {
         guard let core, me != nil else { return }
-        if let c = try? await core.directory(query: q?.isEmpty == false ? q : nil) { contacts = c }
+        if let c = try? await core.directory(query: nil) { contacts = c }
     }
 
     func name(of userId: String) -> String {
@@ -325,31 +416,34 @@ final class AppModel: ObservableObject {
         switch e {
         case let .transferProgress(id, phase, done, total):
             progress[id] = Progress(phase: phase, done: done, total: total)
-        case let .realtime(kind, _):
+        case let .realtime(kind, id):
             connection = nil
-            let before = Set(transfers.inbox.map(\.transferId))
             Task {
                 await refreshTransfers()
-                if transfers.inbox.contains(where: { !before.contains($0.transferId) && !$0.terminal }) {
+                // The edge tells the sending device too; only the recipient gets the notice.
+                if kind == "transfer.available", let id, transfers.inbox.contains(where: { $0.transferId == id && $0.state == "QUEUED" }) {
                     showToast("Yeni dosya geldi"); haptic(.success)
                 }
                 if kind.lowercased().contains("message") { await refreshChats() }
             }
-        case .transferState, .sendStarted, .receiptSent:
+        case let .transferState(id, state, _):
+            connection = nil
+            if ["DELIVERED", "EXPIRED", "CANCELLED", "REJECTED", "FAILED"].contains(state) { progress[id] = nil }
+            Task { await refreshTransfers() }
+        case .sendStarted, .receiptSent:
             connection = nil
             Task { await refreshTransfers() }
         case let .fileSaved(id, path):
             progress[id] = nil
-            savedPaths[id] = URL(fileURLWithPath: path)
+            remember(id, path)
             Task { await refreshTransfers() }
-        case let .receiptPending(_, err):
-            _ = err
+        case .receiptPending:
             showToast("Dosya kaydedildi; teslim bildirimi bağlantı gelince gönderilecek.")
-        case let .receiveFailed(_, _, suggestion):
+        case let .receiveFailed(id, _, suggestion):
+            progress[id] = nil
             error = suggestion; haptic(.error)
             Task { await refreshTransfers() }
-        case let .reconnecting(attempt, delay):
-            _ = (attempt, delay)
+        case .reconnecting:
             connection = "Bağlanıyor…"
         case let .messagesSynced(new, _, _):
             connection = nil
@@ -359,16 +453,19 @@ final class AppModel: ObservableObject {
             connection = nil
             Task {
                 await refreshChats()
-                for id in openMessages.keys { if let m = try? await core?.openChat(conversationId: id) { openMessages[id] = m } }
-                if let id = visibleChat { await markRead(id) }
+                openMessages = openMessages.filter { $0.key == visibleChat }
+                if let id = visibleChat { await reload(id); await markRead(id) }
             }
         case let .receiptsChanged(id):
-            guard openMessages[id] != nil else { return }
-            Task { if let m = try? await core?.openChat(conversationId: id) { openMessages[id] = m } }
+            Task { await reload(id) }
         case let .sessionEnded(err):
-            me = nil
-            if err != nil { error = "Oturum sona erdi; yeniden giriş yapın." }
-            Task { await refreshStatus() }
+            if err != nil, me != nil {
+                connection = "Bağlanıyor…"
+                restore(after: 2)
+            } else {
+                endSession()
+                Task { await refreshStatus() }
+            }
         case let .backgroundError(_, message):
             error = message
         }

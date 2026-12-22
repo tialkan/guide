@@ -279,8 +279,11 @@ pub fn validate_enroll(code: &str, user: &str, pass: &str) -> Result<(), &'stati
 #[derive(Debug, Clone)]
 pub struct UiError {
     pub code: String,
+    /// Technical text (may carry edge codes): for logs, not for the screen when there is a suggestion.
     pub detail: String,
     pub suggestion: String,
+    /// Second line, only when the suggestion tells the user to pass a detail to the administrator.
+    pub note: String,
     pub retryable: bool,
     pub status: Option<u16>,
 }
@@ -291,8 +294,17 @@ impl UiError {
             code: "OTHER".into(),
             detail: detail.into(),
             suggestion: String::new(),
+            note: String::new(),
             retryable: false,
             status: None,
+        }
+    }
+    /// Main line on screen: the next step; a message without one is shown as it is.
+    pub fn text(&self) -> &str {
+        if self.suggestion.is_empty() {
+            &self.detail
+        } else {
+            &self.suggestion
         }
     }
     /// Device still waiting for administrator approval (edge: 403 `device_pending`).
@@ -307,6 +319,13 @@ impl From<&ClientError> for UiError {
             code: e.code(),
             detail: e.to_string(),
             suggestion: gui_suggestion(e),
+            note: match e {
+                ClientError::Api { status, request_id, .. } if *status >= 500 && !request_id.is_empty() => {
+                    format!("İstek kimliği: {request_id}")
+                }
+                ClientError::Decode(_) | ClientError::Other(_) => e.to_string(),
+                _ => String::new(),
+            },
             retryable: e.is_retryable(),
             status: e.status(),
         }
@@ -511,6 +530,16 @@ mod tests {
             field_errors: None,
         };
         assert!(UiError::from(&pending).is_device_pending());
+        let conflict = UiError::from(&ClientError::from_api(
+            409,
+            br#"{"code":"version_conflict","requestId":"r","retryable":false}"#,
+        ));
+        assert!(!conflict.text().contains("version_conflict") && conflict.note.is_empty());
+        let internal = UiError::from(&ClientError::from_api(
+            500,
+            br#"{"code":"internal","requestId":"r-1","retryable":false}"#,
+        ));
+        assert_eq!(internal.note, "İstek kimliği: r-1");
         assert!(
             UiError::from(&ClientError::from_api(
                 403,

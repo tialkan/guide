@@ -642,7 +642,7 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
             let ready = g.api.health_ready().await;
             o.emit(Evt::Health(match (live, ready) {
                 (Ok(_), Ok(_)) => Ok("Edge çalışıyor ve hazır".into()),
-                (Ok(_), Err(e)) => Ok(format!("Edge çalışıyor, hazır değil ({})", e.code())),
+                (Ok(_), Err(_)) => Ok("Edge çalışıyor, henüz hazır değil".into()),
                 (Err(e), _) => Err((&e).into()),
             }));
         }

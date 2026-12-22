@@ -2,7 +2,7 @@
 Type=Application
 Name=GUIDE
 Comment=Kurum içi güvenli dosya paylaşımı
-Exec=/usr/bin/guide-desktop %F
+Exec=/usr/bin/guide-desktop
 Icon=guide-desktop
 Terminal=false
 Categories=Network;FileTransfer;

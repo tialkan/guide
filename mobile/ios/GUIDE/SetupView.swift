@@ -50,6 +50,7 @@ struct SetupView: View {
         // Background outside the layout so the content keeps the safe area and keyboard avoidance.
         .background { SetupBackground() }
         .animation(.easeInOut(duration: 0.25), value: dot)
+        .onChange(of: m.enrollRejected) { _, rejected in if rejected { code = ""; askAccount = false } }
     }
 }
 
@@ -151,10 +152,14 @@ struct CAStep: View {
 }
 
 struct CodeStep: View {
+    @EnvironmentObject var m: AppModel
     @Binding var code: String
     let next: () -> Void
     var body: some View {
         Question(title: "Kayıt kodu", text: "Yöneticinizin size verdiği tek kullanımlık kodu girin.")
+        if m.enrollRejected {
+            Notice(tone: .err, text: "Kayıt isteğiniz reddedildi. Yöneticinizden yeni bir kayıt kodu isteyin.")
+        }
         BigField {
             TextField("Kayıt kodu", text: $code).textInputAutocapitalization(.characters).autocorrectionDisabled()
                 .textContentType(.oneTimeCode).submitLabel(.next).onSubmit { if !code.isEmpty { next() } }
@@ -191,10 +196,9 @@ struct AccountStep: View {
 
 struct AwaitingStep: View {
     @EnvironmentObject var m: AppModel
-    @State private var last: EnrollmentPoll?
     @State private var pulse = false
     var body: some View {
-        Question(title: "Onay bekleniyor", text: "Yöneticiniz onayladığında kendiliğinden devam edeceğiz. Yönetici sizden aşağıdaki kodu okumanızı isteyebilir.")
+        Question(title: "Onay bekleniyor", text: "Yöneticiniz onayladığında kendiliğinden devam edeceğiz. Yönetici sizden aşağıdaki parmak izini okumanızı isteyebilir.")
         HStack {
             Spacer()
             ZStack {
@@ -209,18 +213,15 @@ struct AwaitingStep: View {
         .frame(height: 120)
         .onAppear { withAnimation(.easeOut(duration: 1.8).repeatForever(autoreverses: false)) { pulse = true } }
         VStack(alignment: .leading, spacing: 8) {
-            Text("Cihaz kodu").font(G.bold(14)).foregroundStyle(.white.opacity(0.8))
+            Text("Bu cihazın parmak izi").font(G.bold(14)).foregroundStyle(.white.opacity(0.8))
             FingerprintView(value: m.status?.deviceFingerprint ?? "—")
             if let id = m.status?.deviceId {
                 Text("Cihaz kimliği: \(id)").font(G.mono(11)).foregroundStyle(.white.opacity(0.7)).textSelection(.enabled)
             }
         }
-        if last == .rejected {
-            Notice(tone: .err, text: "Kayıt reddedildi. Yöneticinizle görüşün; yeni bir kayıt kodu gerekir.")
-        }
         Color.clear.frame(height: 1).task {
             while !Task.isCancelled {
-                last = await m.poll()
+                let last = await m.poll()
                 if last == .approved { m.haptic(.success) }
                 if last == .approved || last == .rejected || last == .notPending { break }
                 try? await Task.sleep(for: .seconds(4))

@@ -42,6 +42,7 @@ struct Phone {
     store: Arc<FakeStore>,
     events: Arc<Events>,
     me: Me,
+    password: String,
 }
 
 async fn phone(edge: &Edge, admin: &Admin, root: &Path, name: &str) -> Phone {
@@ -92,7 +93,7 @@ async fn phone(edge: &Edge, admin: &Admin, root: &Path, name: &str) -> Phone {
         }
     }
     assert_eq!(core.status().await.unwrap().step, SetupStep::Login);
-    let me = core.login(name.into(), password).await.unwrap();
+    let me = core.login(name.into(), password.clone()).await.unwrap();
     assert_eq!(me.device_id.as_deref(), Some(info.device_id.as_str()));
     assert!(core.status().await.unwrap().logged_in);
     Phone {
@@ -100,6 +101,7 @@ async fn phone(edge: &Edge, admin: &Admin, root: &Path, name: &str) -> Phone {
         store,
         events,
         me,
+        password,
     }
 }
 
@@ -383,20 +385,62 @@ async fn scenario(root: &Path) {
 
     // ---- restart: the stored session continues without a password; logout ends it.
     // The app container moves (iOS update/restore): the profile still opens from the new place.
+    drop(bob.core);
+    let events = Arc::new(Events::default());
     let moved = root.join("phones-moved");
-    std::fs::rename(root.join("phones"), &moved).unwrap();
+    std::fs::create_dir_all(moved.join("profiles")).unwrap();
+    std::fs::rename(phones.join("bob"), moved.join("profiles/bob")).unwrap();
     let profiles = moved.display().to_string();
-    let again = GuideCore::new(profiles.clone(), "bob".into(), bob.store.clone(), bob.events.clone()).unwrap();
+    let again = GuideCore::new(profiles.clone(), "bob".into(), bob.store.clone(), events.clone()).unwrap();
     assert_eq!(
         again.restore_session().await.unwrap().map(|m| m.user_id),
         Some(bob.me.user_id.clone())
     );
+
+    // ---- the app is at the sign-in form while the core still holds a live session (realtime
+    // ended with an error): a password login replaces it, wrong credentials leave it signed out.
+    assert!(again.status().await.unwrap().logged_in);
+    assert!(
+        again.login("bob".into(), "yanlis-parola".into()).await.is_err(),
+        "wrong password"
+    );
+    let st = again.status().await.unwrap();
+    assert_eq!((st.logged_in, st.step), (false, SetupStep::Login));
+    assert!(matches!(again.directory(None).await, Err(CoreError::NotLoggedIn)));
+    again.login("bob".into(), bob.password.clone()).await.unwrap();
+    let me = again.login("bob".into(), bob.password.clone()).await.unwrap();
+    assert_eq!(me.user_id, bob.me.user_id, "login over a live session");
+    events.0.lock().unwrap().clear();
+    alice
+        .core
+        .send_message(conv.clone(), "yeni oturum".into(), None, vec![])
+        .await
+        .unwrap();
+    until("yeni oturumda canlı mesaj", async || {
+        events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::MessagesSynced { new_messages, .. } if !new_messages.is_empty()))
+            .then_some(())
+    })
+    .await;
+    assert!(
+        !events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::SessionEnded { .. })),
+        "the replaced session does not report an end"
+    );
+
     again.logout().await.unwrap();
     assert!(matches!(again.directory(None).await, Err(CoreError::NotLoggedIn)));
     alice.core.logout().await.unwrap();
-    bob.core.logout().await.unwrap();
     assert!(
-        bob.events
+        events
             .0
             .lock()
             .unwrap()

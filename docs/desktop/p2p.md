@@ -27,10 +27,8 @@ Kod: `crates/guide-client/src/p2p.rs` (motor, çerçeve, akış), `crates/guide-
 - Toplama süzgeci `is_local_ip` şunları kabul eder: RFC1918, 169.254/16, ULA `fc00::/7`, `fe80::/10`.
   IPv4 eşlemeli IPv6 adresleri IPv4 kuralıyla değerlendirilir. Loopback yalnız `allow_loopback` ile açılır;
   bu yalnız testlerde kullanılır.
-- mDNS: `allow_mdns=false` varsayılanında `MulticastDnsMode::Disabled` kullanılır, uzak `.local`
-  adayları atılır. `true` olursa `QueryOnly` kullanılır.
-  - Kurum politikası bugün `GUIDE_P2P_MDNS=1` ortam değişkeniyle verilir.
-  - Edge politika sözleşmesine alan eklenince oradan okunmalı (açık iş).
+- mDNS edge'in P2P politikasındaki `allowMdns` alanından okunur (ADR 0009). `false` ise
+  `MulticastDnsMode::Disabled` kullanılır ve uzak `.local` adayları atılır; `true` ise `QueryOnly` kullanılır.
 - `GUIDE_P2P=off` P2P'yi kapatır; o zaman her zaman TCP kullanılır.
 - Kanal açılınca seçili (nominated) çift `get_stats` ile bulunur. İki ucun da IP'si ayrıştırılabilir
   ve yerel olmalı. `.local` adı ya da genel adres görülürse ilk veri baytından önce `CONNECT_FAILED`
@@ -49,7 +47,7 @@ Akışın adımları:
 
 1. **Gönderen** transfer `NEGOTIATING` iken teklif üretir. Bu durum alıcının çevrimiçi ve
    `presence.ready` olduğunu gösterir. Teklif `DataChannel "guide"` için üretilir (ordered, güvenilir).
-2. **Alıcı** yalnız `watch --dest` (otomatik kabul) açıksa yanıt verir; aksi halde hemen
+2. **Alıcı** yalnız `watch --auto-accept --dir` (otomatik kabul) açıksa yanıt verir; aksi halde hemen
    `rtc.failed` gönderir ve gönderen beklemeden TCP'ye geçer.
    - Kanal açılır ve çift yerel bulunursa alıcı `route DIRECT_READY` gönderir.
    - Ardından yeni sürümle doğrudan izin alır (`lease kind=direct`, 15 sn, 5 sn'de bir yenilenir).
@@ -192,13 +190,12 @@ Windows kodu yalnız derleme düzeyinde doğrulandı. Windows'ta çalıştırıl
 - `frames_reject_malformed_overlap_and_bounds`: bozuk çerçevelerin hepsi reddedilir.
 - `locality_rules`: IPv4, IPv6, ULA, link-local, eşlemeli IPv6 ve genel adres durumları denenir.
 
+Gerçek edge üzerinden iki istemciyle: `tests/system/src/p2pcases.rs` (doğrudan aktarım, ortada kesilince
+TCP yedeği) ve `tests/system/tests/client.rs` (doğrudan alım sürerken sıraya giren aktarım ve gelen mesaj).
+
 ## Açık işler
 
-- Gerçek edge üzerinden iki profil arasında uçtan uca P2P sistem testi henüz yok. `tests/system`
-  istemcileri `with_p2p` çağırmıyor; bu dizin A8'in yazma alanında.
-  - Sinyal biçimi kodda `src/signaling/mod.rs` ile eşleştirildi.
-  - Mevcut T05 (TCP yedeği, yeniden yazılan `watch` döngüsü) geçti.
-- `watch` içinde olay işleme (ör. TCP `auto_receive`) sırasında doğrudan alım ve WS pompası bekler.
-  Aynı anda tek doğrudan alım çalışır; diğer teklifler `rtc.failed` ile reddedilir.
-- mDNS politikası edge politika sözleşmesine bağlanmalı.
+- `watch` aynı anda tek alım çalıştırır. Otomatik alımlar kuyruğa girer, WS pompası onları beklemez;
+  bir alım sürerken gelen doğrudan teklif `rtc.failed` ile reddedilir ve gönderen TCP'ye geçer.
+- İki gerçek cihaz ve gerçek yerel ağ üzerinde P2P denemesi yapılmadı (sistem testleri loopback'te).
 - Windows ikilisi için bağlama araç zinciri gerekiyor (cargo-zigbuild veya mingw-w64).

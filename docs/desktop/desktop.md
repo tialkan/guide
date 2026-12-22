@@ -18,6 +18,7 @@ cargo test -p guide-desktop
 | `src/worker.rs` | ayrı iş parçacığında tokio çalışma zamanı; `Guide`'ın tek sahibi. UI `Cmd` gönderir, `Evt` alır; `ProgressSink` olayları kanal + `request_repaint` ile UI'ya gelir. Oturumdan sonra arka planda `watch(None)` ve açılışta `resume()` |
 | `src/app.rs` | ekranlar: ilk kullanım sihirbazı, Gönder, Gelen, Giden, Ayarlar, kapanış uyarısı |
 | `src/logic.rs` | UI dışı mantık + birim testleri: durum→Türkçe etiket, tr-TR boyut/hız/süre/tarih, Türkçe büyük harf (i→İ), dosya doğrulaması, GUI hata metinleri |
+| `src/assets.rs` | gömülü simge ve doku PNG'leri; düğme metnine göre simge |
 | `src/theme.rs` | `public/assets/guide.css` renkleri; gömülü yazı tipleri (`include_bytes!`: Lato metin, Oswald başlık, Crimson Pro "GUIDE"); logo `logo.svg` path'leriyle elle çizilir (resvg yok) |
 
 Anahtar deposu yalnız `guide_client::os_keystore` (macOS Anahtar Zinciri, servis `GUIDE/<profil>`). Depo yoksa
@@ -34,15 +35,17 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
    "İmzalı sertifikayı içe aktar…" → "Cihazı kaydet (içe alınan sertifikayla)" (`enroll`).
 3. **Yönetici onayı bekleniyor**: cihaz parmak izi büyük, eş aralıklı yazıyla 4'lü gruplar halinde;
    "Yöneticinize bu izi ayrı kanaldan okuyun". İz `config.json`'dan okunur (Anahtar Zinciri açılmadan).
-   Onay 3 sn'de bir kendiliğinden yoklanır (`poll_enrollment`); reddedilirse "Kayıt reddedildi".
+   Onay 3 sn'de bir kendiliğinden yoklanır (`poll_enrollment`); reddedilirse "Kayıt reddedildi" ve "Yeni kodla yeniden dene" (2. adıma döner).
    Elle akışla kaydedilmiş cihazda yoklama yoktur; "Durumu yenile" = `login`.
 4. **Sertifika**: APPROVED olunca yaprak + ara CA profile yazılır (TLS'de ikisi sunulur), sertifika izi gösterilir.
 5. **Giriş** → sekmeler (Gönder, Gelen, Giden, Mesajlar, Ayarlar). Oturum açılamazsa "Mesajları çevrimdışı görüntüle" (veya `--offline-messages`) yerel şifreli kopyayı salt okunur açar.
+   Çıkışta önceki kullanıcının listeleri, seçimleri ve sonuçları bellekten temizlenir. Canlı bağlantı kalıcı olarak
+   biterse (oturum iptali, yenileme reddi) "Bağlantı sona erdi. Yeniden giriş yapın." şeridi ve "Girişe dön" düğmesi çıkar.
 
 - **Gönder**: dizinden alıcı (kendi cihazı hariç), parmak izi 4'lü gruplar; `trust_status` New/Changed ise
   açık onay kutusu (`TrustDecision`). Dosya seçici ve sürükle-bırak aynı `logic::validate_source`
   (= `guide_client::spool::check_source`: normal dosya, ≤ 1.000.000.000 bayt). Boyut, beklenen rota
-  ("Edge üzerinden; doğrudan P2P bu sürümde yok"), beklenen süre (son ölçülen hız; yoksa "Ölçüm yok").
+  ("Uygunsa doğrudan, değilse kurum sunucusu üzerinden"), beklenen süre (son ölçülen hız; yoksa "Ölçüm yok").
   Aynı anda birden çok gönderim: `begin_send` aktarım kimliğini mühürlemeden önce `Progress::SendStarted` ile verir, `finish_send` mühürler ve yükler. Dosya ve alıcı adı yalnız yerel şifreli depoda (`local.enc`) tutulur.
 - **Gelen**: kabul → hedef klasör seçici → `receive` → doğrulama sonucu; reddet. "Alınanlar" listesi journal'dan:
   `Kaydedildi ve teslim onaylandı` ile `Kaydedildi, teslim onayı alınamadı` ayrı; ikincisi için
@@ -51,12 +54,13 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
   kalan süre, rota, son değişim; etkinken "İptal et", geçici hatada "Devam et" (`drive_upload`), terminal
   hatada "Yeni gönderim". **"Teslim edildi" yalnız `DELIVERED`** (edge makbuzu kabul ettikten sonra).
 - **Mesajlar**: solda konuşmalar (yerel okunmamış sayısı, son mesaj), "Kişisel mesaj"/"Grup oluştur" (dizinden kullanıcı seçimi);
-  sağda akış: gönderen, saat (tr-TR; bugün değilse tarih), giden mesajda "N/M cihaza teslim", yanıt (alıntı), dosya
+  sağda akış: gönderen, saat (tr-TR; bugün değilse tarih), giden mesajda tek tik (gönderildi), çift gri tik (teslim edildi), çift mavi tik (okundu), yanıt (alıntı), dosya
   ekle/sürükle-bırak (grupta alıcı cihaz başına ayrı aktarım, Giden'de izlenir), sahip için üye ekle/çıkar, gruptan ayrıl.
   Gönderimde yeni/değişen cihaz varsa tüm cihazlar tek pencerede (gruplanmış parmak izi, önceki iz) listelenir; onaylanmadan gönderilmez.
   Gelen mesajda gönderenin parmak izi onaylanmamış/değişmişse rozet gösterilir.
 - **Ayarlar**: cihaz kimliği ve parmak izi, anahtar deposu, profil, oturum, kurum adresi, bağlantı sağlığı
   (`health/live`+`ready`, canlı bildirim durumu), yerel geçici alan boyutu, sürüm, çıkış.
+- **Hatalar**: ana metin öneridir (`UiError::text`); ham kod gösterilmez. Yöneticiye iletilecek istek kimliği varsa ikinci satırdadır.
 - **Kapanış**: tamamlanmamış gönderim/indirme/teslim onayı varsa kapanış iptal edilir ve uyarı penceresi açılır.
 
 ## Paketleme (`crates/guide-desktop/packaging/`)

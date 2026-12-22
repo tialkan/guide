@@ -15,6 +15,14 @@ SwiftUI, iOS 17+. Çekirdek `crates/guide-mobile-core`; UniFFI ile Swift'e açı
 
 Yazı tipleri `public/assets/fonts/` altından doğrudan pakete kopyalanır (Lato, Oswald, Crimson Pro; OFL metinleri de pakete girer). Renkler `public/assets/guide.css` ve `crates/guide-desktop/src/theme.rs` ile aynıdır. `guide.css`'te koyu tema yoktur: koyu değerler `Assets.xcassets` içinde türetildi; giden balon için ayrı `Bubble` rengi beyaz metinle 6,6:1 (açık) ve 7,6:1 (koyu) kontrast verir. Sihirbaz arka planında beyaz metin 13,9:1'dir.
 
+## Davranış
+
+- **Bağlantı:** edge'e ulaşılamazsa "Bağlanıyor…" şeridi görünür ve `restoreSession` 2 ile 30 sn arasında artan aralıklarla yeniden denenir. Yalnız oturum geçersizse giriş ekranına dönülür.
+- **Giden dosya kopyası:** seçilen dosya `Caches/giden/<uuid>/` altına kopyalanır; gönderim bitince (başarı, hata, vazgeçme) silinir, onay beklerken durur. Yarıda kalanlar uygulama açılışında silinir.
+- **Alınan dosyalar:** hangi aktarımın hangi dosyaya kaydedildiği UserDefaults'ta tutulur (`guide.saved.v1`: aktarım kimliği ve dosya adı). "Aç" yalnız bu eşlemeyi kullanır, ada göre tahmin etmez.
+- **Kayıt reddi:** kayıt kodu adımına dönülür ve ret bilgisi orada gösterilir.
+- **Taslak:** yazılan metin ve yanıt çubuğu gönderim başarılı olana kadar kalır.
+
 ## Derleme
 
 Gerekenler: Xcode 16+ (denendi: Xcode 27.3, iOS 26.0 simülatörü), `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.

@@ -21,7 +21,7 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 
 Notlar:
 - `cargo xtask mobile:android` `cargo-ndk` istemez; NDK'nın `clang` sarmalayıcısını (API 26) doğrudan linker olarak verir. 16 KB sayfa boyutu için `-Wl,-z,max-page-size=16384` ile bağlar (`llvm-readelf -lW` → `LOAD … 0x4000`).
-- Üretilen dosyalar (`jniLibs/`, `java/uniffi/`) `.gitignore`'dadır; her derlemeden önce xtask çalıştırılır.
+- Üretilen dosyalar `.gitignore`'dadır (`jniLibs/` kökte, `java/uniffi/` `mobile/android/.gitignore` içinde); her derlemeden önce xtask çalıştırılır.
 - xtask, UniFFI 0.33 Kotlin üreticisinin `message` adlı hata alanında ürettiği belirsiz `override` hatasını üretim sonrası düzeltir (`fix_kotlin_message`).
 - `minSdk 26`, `targetSdk 36`. `applicationId tr.edu.aybu.guide` yer tutucudur.
 
@@ -56,23 +56,26 @@ Kurulum adımları:
 - **Yedekleme:** `allowBackup=false`. `dataExtractionRules` bulut yedeğini ve cihaz aktarımını tamamen dışlar.
 - **Ağ:** `networkSecurityConfig` ile düz HTTP kapalıdır. TLS'yi çekirdek, yalnız kurum CA'sı ile doğrular.
 - **Dosya paylaşımı:** `FileProvider` yalnız `files/received/` dizinini geçici okuma izniyle açar.
+- **Giden dosya kopyası:** çekirdek yol istediği için seçilen dosya `files/outgoing/<uuid>/` altına kopyalanır. Kopya gönderim bitince (başarı, hata, vazgeçme) silinir; onay beklerken durur. Yarıda kalanlar uygulama açılışında silinir.
 - **P2P ve FCM:** kapsam dışıdır. Bildirimler yalnız uygulama ön plandayken gösterilir (üst şerit ve Snackbar).
 
 ## Arayüz
 
 - **Gezinme:**
   - Alt çubukta Sohbetler (açılış), Dosyalar, Kişiler ve Ayarlar sekmeleri var.
-  - Üstte büyük başlık ve arama bulunur.
+  - Üstte büyük başlık, Ayarlar dışında arama bulunur. Kişi araması indirilen dizin üzerinde yapılır.
   - Yeni sohbet ve dosya gönderme için FAB kullanılır.
-- **Sohbet listesi:** baş harfli avatarlar, okunmamış rozeti, uzun basınca seçim (ayrılma), çekerek yenileme.
+- **Sohbet listesi:** baş harfli avatarlar, okunmamış rozeti, uzun basınca seçim (yalnız gruplar seçiliyse ayrılma), çekerek yenileme.
 - **Sohbet ekranı:**
   - Balonlar: gönderilenler sağda ve lacivert, gelenler solda ve nötr renkte.
   - Gün ayırıcıları ve saat.
-  - Gönderim durumu: tek tik "gönderildi", çift tik "teslim edildi".
+  - Gönderim durumu: tek tik "gönderildi", çift tik "teslim edildi", çift mavi tik "okundu".
+  - Yazılan metin ve yanıt çubuğu gönderim başarılı olana kadar kalır.
   - Yanıtlama: balonu sağa kaydırarak ya da uzun basınca açılan menüden. Aynı menüde kopyalama da var; TalkBack özel eylemleriyle de yapılabilir.
   - Dosya kartı balonun içinde görünür. Gelen dosyada Kabul / Reddet, kayıttan sonra Aç / Paylaş düğmeleri çıkar.
-- **Parmak izi onayı:** `TrustRequired` hatası bir ModalBottomSheet açar. Sayfada ad, 4'erli gruplanmış parmak izi ve "Doğruladım, gönder" düğmesi bulunur.
-- **Dosyalar:** gelen ve giden sekmeleri, durum çipleri ve ilerleme gösterilir. Giden aktarım sola kaydırılarak iptal edilir.
+- **Parmak izi onayı:** `TrustRequired` hatası bir ModalBottomSheet açar. Sayfada ad, 4'erli gruplanmış parmak izi ve "Doğruladım, gönder" düğmesi bulunur. Cihaz değiştiyse başlık "Parmak izi değişti" olur ve önceki iz de gösterilir.
+- **Dosyalar:** gelen ve giden sekmeleri, durum çipleri (metinler masaüstüyle aynı) ve ilerleme gösterilir. Giden aktarım sola kaydırılarak iptal edilir.
+- **Kayıt reddi:** kayıt kodu ekranına dönülür ve ret bilgisi orada gösterilir.
 - **Kurulum:** her ekranda tek soru, büyük düğmeler ve ilerleme noktaları var. Arka planda koyu doku ve gece perdesi kullanılır, metinler beyazdır.
 - **Görünüm ve erişilebilirlik:** koyu tema, edge-to-edge, predictive back (`enableOnBackInvokedCallback`), TalkBack etiketleri ve haptik geri bildirim.
 - **Bağlantı:** bağlantı koptuğunda üstte ince "Bağlanıyor…" şeridi görünür.

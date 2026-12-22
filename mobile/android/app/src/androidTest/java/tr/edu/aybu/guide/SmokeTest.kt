@@ -2,7 +2,6 @@ package tr.edu.aybu.guide
 
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Rule
 import org.junit.Test
@@ -19,9 +18,9 @@ class SmokeTest {
     @Test
     fun coreLoadsAndUiRenders() {
         rule.waitUntil(15_000) {
+            check(rule.onAllNodes(hasTestTag("fatal")).fetchSemanticsNodes().isEmpty()) { "çekirdek başlatılamadı" }
             rule.onAllNodes(hasTestTag("setup")).fetchSemanticsNodes().isNotEmpty() ||
                 rule.onAllNodes(hasTestTag("tab_Chats")).fetchSemanticsNodes().isNotEmpty()
         }
-        check(rule.onAllNodesWithText("Başlatılamadı").fetchSemanticsNodes().isEmpty()) { "çekirdek başlatılamadı" }
     }
 }

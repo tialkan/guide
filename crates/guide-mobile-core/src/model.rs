@@ -202,7 +202,8 @@ pub enum Direction {
 pub struct TransferInfo {
     pub transfer_id: String,
     pub direction: Direction,
-    /// `PREPARING`, `UPLOADING`, `QUEUED`, `DOWNLOADING`, `DELIVERED`, `EXPIRED`, `CANCELLED`, `REJECTED`, `FAILED`...
+    /// `PREPARING`, `UPLOADING`, `QUEUED`, `DOWNLOADING`, `DELIVERED`, `EXPIRED`, `CANCELLED`, `REJECTED`, `FAILED`
+    /// (`NEGOTIATING`, `DIRECT` when the other side is a desktop).
     pub state: String,
     pub terminal: bool,
     pub size_bytes: u64,
@@ -423,7 +424,7 @@ pub enum CoreEvent {
         code: String,
         suggestion: String,
     },
-    /// Realtime hint from the edge (e.g. `transfer.offered`): refresh the related list.
+    /// Realtime hint from the edge (e.g. `transfer.available`): refresh the related list.
     Realtime {
         kind: String,
         transfer_id: Option<String>,
@@ -452,7 +453,8 @@ pub enum CoreEvent {
     SessionEnded {
         error: Option<String>,
     },
-    /// A background step failed (resume of an earlier transfer, ...).
+    /// A background step failed (resume of an earlier transfer, ...). `message` is a Turkish next
+    /// step worded for a GUI, like `CoreError::Failed::suggestion`.
     BackgroundError {
         code: String,
         message: String,

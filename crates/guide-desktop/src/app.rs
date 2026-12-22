@@ -150,6 +150,8 @@ pub struct App {
     receive_result: HashMap<Uuid, Result<String, UiError>>,
     health: Option<Result<String, UiError>>,
     online: Option<bool>,
+    /// The live connection ended for good (revoked, refresh refused): only a new sign-in helps.
+    session_ended: bool,
     confirm_close: bool,
     allow_close: bool,
     last_refresh: Instant,
@@ -165,7 +167,10 @@ impl App {
         if offline {
             worker.send(Cmd::Offline);
         }
-        let device = format!("{}-masaustu", profile);
+        Self::with_worker(worker, rx, format!("{profile}-masaustu"), offset)
+    }
+
+    fn with_worker(worker: Worker, rx: Receiver<Evt>, device: String, offset: time::UtcOffset) -> Self {
         Self {
             worker,
             rx,
@@ -196,6 +201,7 @@ impl App {
             receive_result: HashMap::new(),
             health: None,
             online: None,
+            session_ended: false,
             confirm_close: false,
             allow_close: false,
             last_refresh: Instant::now(),
@@ -211,7 +217,39 @@ impl App {
         if e.is_device_pending() {
             self.wiz.awaiting = true;
         }
-        self.banner = Some((Tone::Err, e.detail, e.suggestion));
+        self.banner = Some((Tone::Err, e.text().to_owned(), e.note));
+    }
+
+    /// Everything that belongs to the signed-in user goes; the next account starts empty.
+    fn clear_session(&mut self) {
+        self.me = None;
+        self.online = None;
+        self.session_ended = false;
+        self.banner = None;
+        self.chat = Chat::default();
+        self.directory.clear();
+        self.selected = None;
+        self.trust_ok = false;
+        self.file = None;
+        self.file_err = None;
+        self.preparing.clear();
+        self.meta.clear();
+        self.outs.clear();
+        self.outbox.clear();
+        self.inbox.clear();
+        self.journal.clear();
+        self.receiving.clear();
+        self.receive_result.clear();
+        self.health = None;
+    }
+
+    fn live_state(&self) -> (Tone, &'static str) {
+        match self.online {
+            _ if self.session_ended => (Tone::Err, "Bağlantı sona erdi"),
+            Some(true) => (Tone::Ok, "Bağlı"),
+            Some(false) => (Tone::Warn, "Yeniden bağlanıyor"),
+            None => (Tone::Muted, "Bilinmiyor"),
+        }
     }
 
     fn unfinished(&self) -> usize {
@@ -331,17 +369,13 @@ impl App {
                 self.me = Some((me, info));
                 self.banner = None;
                 self.online = Some(true);
+                self.session_ended = false;
                 self.chat = Chat::default();
                 self.worker.send(Cmd::Directory);
                 self.worker.send(Cmd::Health);
                 self.worker.send(Cmd::Chats);
             }
-            Evt::LoggedOut => {
-                self.me = None;
-                self.chat = Chat::default();
-                self.online = None;
-                self.outs.clear();
-            }
+            Evt::LoggedOut => self.clear_session(),
             Evt::Directory(d) => {
                 self.directory = d;
                 self.selected = None;
@@ -416,12 +450,7 @@ impl App {
                 self.receive_result.insert(id, Err(err));
             }
             Evt::Health(h) => self.health = Some(h),
-            Evt::WatchEnded(e) => {
-                self.online = Some(false);
-                if let Some(e) = e {
-                    self.error(e);
-                }
-            }
+            Evt::WatchEnded(_) => self.session_ended = true,
             Evt::Error(e) => {
                 self.chat.posting = false;
                 self.error(e)
@@ -633,10 +662,9 @@ impl App {
                     transfer_id,
                     Err(UiError {
                         code: "RECEIPT_PENDING".into(),
-                        detail: format!("Kaydedildi, teslim onayı alınamadı ({error})"),
-                        suggestion:
-                            "Bağlantı düzelince Gelen ekranında “Teslim onayını yeniden gönder” düğmesini kullanın."
-                                .into(),
+                        detail: error,
+                        suggestion: "Dosya kaydedildi, teslim onayı henüz gönderilemedi.".into(),
+                        note: "Bağlantı düzelince “Teslim onayını yeniden gönder” düğmesini kullanın.".into(),
                         retryable: true,
                         status: None,
                     }),
@@ -661,9 +689,10 @@ impl App {
                 self.receive_result.insert(
                     transfer_id,
                     Err(UiError {
-                        code: code.clone(),
-                        detail: code,
+                        detail: code.clone(),
+                        code,
                         suggestion: suggestion.into(),
+                        note: String::new(),
                         retryable: false,
                         status: None,
                     }),
@@ -817,7 +846,7 @@ impl eframe::App for App {
             self.worker.send(Cmd::MarkRead(c));
         }
         self.focused = focused;
-        if self.me.is_some() && self.last_refresh.elapsed().as_secs() >= 15 {
+        if self.me.is_some() && !self.session_ended && self.last_refresh.elapsed().as_secs() >= 15 {
             self.last_refresh = Instant::now();
             self.worker.send(Cmd::Refresh);
         }
@@ -889,6 +918,9 @@ impl eframe::App for App {
                     }
                     egui::ScrollArea::vertical().show(ui, |ui| self.wizard(ui));
                 } else {
+                    if self.session_ended {
+                        self.session_ended_bar(ui);
+                    }
                     self.tabs(ui);
                     ui.add_space(12.0);
                     if self.tab != Tab::Messages {
@@ -968,11 +1000,7 @@ impl App {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some((me, info)) = &self.me {
-                            let (t, txt) = match self.online {
-                                Some(true) => (Tone::Ok, "Bağlı"),
-                                Some(false) => (Tone::Warn, "Yeniden bağlanıyor"),
-                                None => (Tone::Muted, "Bilinmiyor"),
-                            };
+                            let (t, txt) = self.live_state();
                             ui.label(RichText::new(format!("● {txt}")).color(theme::tone(t).1));
                             ui.label(
                                 RichText::new(format!("{} · profil {}", me.display_name, info.profile))
@@ -983,6 +1011,33 @@ impl App {
                     });
                 });
             });
+    }
+
+    /// Shown until the user signs in again: nothing reconnects by itself any more.
+    fn session_ended_bar(&mut self, ui: &mut Ui) {
+        let (fg, bg) = theme::tone(Tone::Err);
+        Frame::new()
+            .fill(bg)
+            .stroke(Stroke::new(1.0, fg.gamma_multiply(0.4)))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Bağlantı sona erdi. Yeniden giriş yapın.")
+                            .color(fg)
+                            .font(FontId::new(14.0, theme::bold())),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary(ui, "Girişe dön", !self.wiz.busy) {
+                            // The worker keeps the old session until logout; login alone is ignored.
+                            self.wiz.busy = true;
+                            self.worker.send(Cmd::Logout);
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
     }
 
     fn tabs(&mut self, ui: &mut Ui) {
@@ -1251,6 +1306,10 @@ impl App {
         if self.wiz.rejected {
             badge(ui, "Kayıt reddedildi", Tone::Err);
             ui.label("Yönetici bu cihazın kaydını reddetti. Yeni bir kayıt kodu için yöneticinize başvurun.");
+            ui.add_space(8.0);
+            if primary(ui, "Yeni kodla yeniden dene", true) {
+                self.restart_enrollment();
+            }
             return;
         }
         badge(ui, "Onay bekleniyor", Tone::Warn);
@@ -1305,6 +1364,17 @@ impl App {
                 );
             });
         }
+    }
+
+    /// After a rejection the client has already dropped the device id: back to step 2.
+    fn restart_enrollment(&mut self) {
+        self.wiz.rejected = false;
+        self.wiz.awaiting = false;
+        self.wiz.code.clear();
+        self.wiz.device_fp = None;
+        self.wiz.last_poll = None;
+        self.banner = None;
+        self.step = Some(Step::Enroll);
     }
 
     fn wiz_installed(&mut self, ui: &mut Ui) {
@@ -1480,7 +1550,11 @@ impl App {
                     "Boyut",
                     format!("{} ({} bayt)", logic::format_bytes(*n), logic::group_int(*n)),
                 );
-                kv(ui, "Beklenen rota", "Edge üzerinden (doğrudan P2P bu sürümde yok)");
+                kv(
+                    ui,
+                    "Beklenen rota",
+                    "Uygunsa doğrudan, değilse kurum sunucusu üzerinden",
+                );
                 let rate = self.outs.values().map(|r| r.meter.rate).fold(0.0, f64::max);
                 kv(
                     ui,
@@ -1918,15 +1992,7 @@ impl App {
                     ui.label(&e.suggestion);
                 }
             }
-            kv(
-                ui,
-                "Canlı bildirim",
-                match self.online {
-                    Some(true) => "Bağlı",
-                    Some(false) => "Yeniden bağlanıyor",
-                    None => "Bilinmiyor",
-                },
-            );
+            kv(ui, "Canlı bildirim", self.live_state().1);
             if secondary(ui, "Yeniden ölç", true) {
                 self.worker.send(Cmd::Health);
             }
@@ -1961,9 +2027,9 @@ fn result_line(ui: &mut Ui, r: &Result<String, UiError>) {
             } else {
                 Tone::Err
             };
-            ui.label(RichText::new(&e.detail).color(theme::tone(t).0));
-            if !e.suggestion.is_empty() {
-                ui.label(RichText::new(&e.suggestion).color(MUTED));
+            ui.label(RichText::new(e.text()).color(theme::tone(t).0));
+            if !e.note.is_empty() {
+                ui.label(RichText::new(&e.note).color(MUTED));
             }
         }
     }
@@ -2210,10 +2276,13 @@ impl App {
                     if self.chat.messages.is_empty() {
                         empty_state(ui, "Bu konuşmada mesaj yok.");
                     }
-                    let msgs = self.chat.messages.clone();
+                    // Taken out for the frame, not cloned: the rows need `&mut self`.
+                    let msgs = std::mem::take(&mut self.chat.messages);
+                    let by_id: HashMap<Uuid, &StoredMessage> = msgs.iter().map(|m| (m.message_id, m)).collect();
                     for m in &msgs {
-                        self.message_row(ui, m, &msgs, now, online);
+                        self.message_row(ui, m, &by_id, now, online);
                     }
+                    self.chat.messages = msgs;
                 });
         });
         if online {
@@ -2226,7 +2295,7 @@ impl App {
         &mut self,
         ui: &mut Ui,
         m: &StoredMessage,
-        all: &[StoredMessage],
+        by_id: &HashMap<Uuid, &StoredMessage>,
         now: time::OffsetDateTime,
         online: bool,
     ) {
@@ -2264,9 +2333,8 @@ impl App {
                     });
                 });
                 if let Some(r) = m.reply_to {
-                    let quoted = all
-                        .iter()
-                        .find(|x| x.message_id == r)
+                    let quoted = by_id
+                        .get(&r)
                         .map(|x| {
                             format!(
                                 "{}: {}",
@@ -2548,5 +2616,92 @@ impl App {
         } else if close {
             self.chat.trust = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    fn app() -> (App, UnboundedReceiver<Cmd>) {
+        let (tx, cmds) = unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let app = App::with_worker(Worker { tx }, rx, "test".into(), time::UtcOffset::UTC);
+        (app, cmds)
+    }
+
+    #[test]
+    fn logout_leaves_nothing_of_the_previous_user() {
+        let (mut a, _cmds) = app();
+        let id = Uuid::new_v4();
+        let view: TransferView = serde_json::from_value(serde_json::json!({
+            "transferId": id, "senderUserId": id, "senderDeviceId": id, "senderKeyVersion": 1,
+            "recipientUserId": id, "recipientDeviceId": id, "recipientKeyVersion": 1,
+            "sizeBytes": 1, "chunkCount": 1, "state": "QUEUED", "route": "NONE", "version": 1,
+            "createdAt": "2026-12-22T10:00:00Z", "expiresAt": "2026-12-23T10:00:00Z", "reason": null
+        }))
+        .unwrap();
+        a.handle(Evt::Lists {
+            inbox: vec![view.clone()],
+            outbox: vec![view],
+            journal: vec![],
+        });
+        a.handle(Evt::Health(Ok("iyi".into())));
+        a.handle(Evt::ReceiveFailed {
+            id,
+            err: UiError::msg("x"),
+        });
+        a.receiving.insert(id, (0, 1, Meter::default()));
+        a.out_row(id);
+        a.file = Some(("gizli.pdf".into(), 1));
+        a.handle(Evt::LoggedOut);
+        assert!(a.inbox.is_empty() && a.outbox.is_empty() && a.outs.is_empty());
+        assert!(a.receiving.is_empty() && a.receive_result.is_empty());
+        assert!(a.health.is_none() && a.file.is_none());
+        assert_eq!(a.unfinished(), 0);
+    }
+
+    #[test]
+    fn a_finished_watch_is_not_shown_as_reconnecting() {
+        let (mut a, _cmds) = app();
+        a.handle(Evt::Progress(Progress::Reconnecting {
+            attempt: 1,
+            delay_ms: 1000,
+        }));
+        assert_eq!(a.live_state().1, "Yeniden bağlanıyor");
+        a.handle(Evt::WatchEnded(Some(UiError::msg("x"))));
+        assert_eq!(a.live_state().1, "Bağlantı sona erdi");
+        a.handle(Evt::LoggedOut);
+        assert!(!a.session_ended);
+    }
+
+    #[test]
+    fn a_rejected_enrollment_can_start_again() {
+        let (mut a, _cmds) = app();
+        a.handle(Evt::Enrolled {
+            fingerprint: Some("eski".into()),
+        });
+        a.handle(Evt::Rejected);
+        assert!(a.wiz.rejected);
+        a.restart_enrollment();
+        assert!(a.step == Some(Step::Enroll) && !a.wiz.rejected && !a.wiz.awaiting);
+        assert!(a.wiz.device_fp.is_none());
+    }
+
+    #[test]
+    fn a_failed_receive_shows_the_suggestion_not_the_code() {
+        let (mut a, _cmds) = app();
+        let id = Uuid::new_v4();
+        a.handle(Evt::Progress(Progress::ReceiveFailed {
+            transfer_id: id,
+            code: "VERIFY_FAILED".into(),
+            suggestion: "Göndericiden yeni gönderim isteyin.",
+        }));
+        let Some(Err(e)) = a.receive_result.get(&id) else {
+            panic!("sonuç yok")
+        };
+        assert_eq!(e.text(), "Göndericiden yeni gönderim isteyin.");
+        assert!(e.note.is_empty());
     }
 }

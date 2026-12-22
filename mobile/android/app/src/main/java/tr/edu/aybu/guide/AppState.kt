@@ -11,6 +11,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,7 +41,7 @@ import uniffi.guide_mobile_core.TransferLists
 data class Progress(val done: Long, val total: Long, val phase: String)
 
 /** Kullanıcıya gösterilip onay beklenen parmak izleri; onaylanırsa [onApprove] aynı izlerle yeniden dener. */
-class TrustPrompt(val pending: List<PendingDevice>, val onApprove: (List<Approval>) -> Unit)
+class TrustPrompt(val pending: List<PendingDevice>, val onCancel: () -> Unit, val onApprove: (List<Approval>) -> Unit)
 
 /** Çekirdek ile arayüz arasındaki durum. Tüm alanlar ana iş parçacığında değiştirilir. */
 class AppState(private val ctx: Context) : EventListener {
@@ -51,7 +53,7 @@ class AppState(private val ctx: Context) : EventListener {
     var me by mutableStateOf<Me?>(null); private set
     var busy by mutableStateOf(false); private set
     var notice by mutableStateOf<String?>(null)
-    var trustPrompt by mutableStateOf<TrustPrompt?>(null)
+    var trustPrompt by mutableStateOf<TrustPrompt?>(null); private set
     var enrollFingerprint by mutableStateOf<String?>(null); private set
     var pollResult by mutableStateOf<EnrollmentPoll?>(null); private set
 
@@ -67,6 +69,8 @@ class AppState(private val ctx: Context) : EventListener {
     var replyTo by mutableStateOf<Message?>(null)
     private val prefs = ctx.getSharedPreferences("received", Context.MODE_PRIVATE)
     val messages = mutableStateListOf<Message>()
+    /** Sohbet başına yazılan metin; yalnız gönderim başarılı olunca silinir. */
+    val drafts = mutableStateMapOf<String, String>()
     var readReceipts by mutableStateOf<ReadReceipts?>(null); private set
     /** Etkinlik ön planda mı (onResume/onPause); okundu bilgisi yalnız ön plandayken gider. */
     var foreground = false
@@ -81,6 +85,8 @@ class AppState(private val ctx: Context) : EventListener {
     private val outgoingDir: File get() = File(ctx.filesDir, "outgoing").apply { mkdirs() }
 
     init {
+        // Önceki çalışmadan kalan şifresiz kopyalar: gönderim ya da onay yarıda kalmış.
+        outgoingDir.deleteRecursively()
         prefs.all.forEach { (k, v) -> if (v is String && File(v).exists()) received[k] = v }
         launch { refreshStatus(); if (status?.step == uniffi.guide_mobile_core.SetupStep.LOGIN) restore() }
     }
@@ -110,6 +116,7 @@ class AppState(private val ctx: Context) : EventListener {
     fun configure(edgeUrl: String, caPem: String) = launch { status = it.configure(edgeUrl.trim(), caPem) }
 
     fun enroll(code: String, user: String, password: String, deviceName: String) = launch {
+        pollResult = null
         val r = it.enroll(code, user, password, deviceName)
         enrollFingerprint = r.deviceFingerprint
         refreshStatus()
@@ -166,10 +173,16 @@ class AppState(private val ctx: Context) : EventListener {
 
     fun logout() = launch {
         it.logout()
-        me = null
-        transfers = TransferLists(emptyList(), emptyList())
-        chats = emptyList(); contacts = emptyList(); messages.clear(); openChatId = null; readReceipts = null
+        clearSession()
         refreshStatus()
+    }
+
+    private fun clearSession() {
+        me = null
+        cancelTrust()
+        transfers = TransferLists(emptyList(), emptyList())
+        progress.clear(); chats = emptyList(); contacts = emptyList(); readReceipts = null
+        openChatId = null; messages.clear(); replyTo = null; drafts.clear()
     }
 
     /** Kurulumu baştan almak için kurum adımına dön (yalnız giriş yapılmamışken). */
@@ -178,7 +191,7 @@ class AppState(private val ctx: Context) : EventListener {
     // ----------------------------------------------------------------- listeler
 
     fun refreshAll() {
-        refreshTransfers(); refreshChats(); refreshContacts(null); refreshReadReceipts()
+        refreshTransfers(); refreshChats(); refreshContacts(); refreshReadReceipts()
     }
 
     fun refreshReadReceipts() = launch(false) { readReceipts = it.readReceipts() }
@@ -197,12 +210,17 @@ class AppState(private val ctx: Context) : EventListener {
 
     fun refreshTransfers() = launch(false) { transfers = it.transfers(); reconnecting = false }
     fun refreshChats() = launch(false) { chats = it.chats() }
-    fun refreshContacts(query: String?) = launch(false) { contacts = it.directory(query?.ifBlank { null }) }
+    /** Dizinin tamamı; arama ekranda, bu liste üzerinde yapılır. */
+    fun refreshContacts() = launch(false) { contacts = it.directory(null) }
 
     // ----------------------------------------------------------------- aktarımlar
 
     fun accept(id: String) = launch {
-        val r = it.acceptTransfer(id, receivedDir.absolutePath)
+        val r = try {
+            it.acceptTransfer(id, receivedDir.absolutePath)
+        } finally {
+            progress.remove(id)
+        }
         remember(id, r.path)
         notice = "Dosya alındı ve doğrulandı: ${File(r.path).name}"
         transfers = it.transfers()
@@ -219,44 +237,68 @@ class AppState(private val ctx: Context) : EventListener {
     fun reject(id: String) = launch { it.rejectTransfer(id); transfers = it.transfers() }
     fun cancel(id: String) = launch { it.cancelTransfer(id); transfers = it.transfers() }
 
-    /** SAF ile seçilen dosyayı uygulama dizinine kopyalar (çekirdek yol ister). */
-    suspend fun importUri(uri: Uri): File = withContext(Dispatchers.IO) {
-        val name = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
-        }?.replace('/', '_')?.takeIf { it.isNotBlank() && it != "." && it != ".." } ?: "dosya"
-        val dir = File(outgoingDir, System.currentTimeMillis().toString()).apply { mkdirs() }
-        val f = File(dir, name)
-        ctx.contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-        f
-    }
-
-    fun sendFile(contact: Contact, uri: Uri) = launch {
-        val f = importUri(uri)
-        try {
-            it.sendFile(contact.deviceId, f.absolutePath, null)
-            transfers = it.transfers()
-        } catch (e: CoreException.TrustRequired) {
-            trustPrompt = TrustPrompt(e.pending) { approvals ->
-                val fp = approvals.firstOrNull { a -> a.deviceId == contact.deviceId }?.fingerprint
-                launch { c ->
-                    c.sendFile(contact.deviceId, f.absolutePath, fp)
-                    transfers = c.transfers()
-                    contacts = c.directory(null)
+    /** SAF ile seçilen dosyayı uygulama dizinine kopyalar (çekirdek yol ister); olmazsa bildirir, null döner. */
+    private suspend fun importUri(uri: Uri): File? {
+        val dir = File(outgoingDir, UUID.randomUUID().toString())
+        return try {
+            withContext(Dispatchers.IO) {
+                val name = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }?.replace('/', '_')?.takeIf { it.isNotBlank() && it != "." && it != ".." } ?: "dosya"
+                dir.mkdirs()
+                File(dir, name).also { f ->
+                    ctx.contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
                 }
             }
+        } catch (e: Exception) {
+            dir.deleteRecursively()
+            if (e is CancellationException) throw e
+            notice = "Dosya eklenemedi. Başka bir dosya seçin."
+            null
         }
     }
 
-    /** Alınan dosyayı kullanıcının seçtiği konuma (SAF) kopyalar. */
-    fun export(path: String, dest: Uri) = scope.launch {
+    /**
+     * Gönderim: parmak izi onayı gerekirse sorar ve onaylanan izlerle yeniden dener. [onDone] iş bitince
+     * (başarı, hata ya da vazgeçme) bir kez çağrılır; onay beklerken çağrılmaz.
+     */
+    private fun attempt(
+        approvals: List<Approval> = emptyList(), onDone: () -> Unit = {}, block: suspend (GuideCore, List<Approval>) -> Unit,
+    ): Job = launch { c ->
+        var waiting = false
         try {
-            withContext(Dispatchers.IO) {
-                ctx.contentResolver.openOutputStream(dest)!!.use { o -> File(path).inputStream().use { it.copyTo(o) } }
-            }
-            notice = "Dosya kaydedildi."
-        } catch (e: Exception) {
-            notice = "Dosya kaydedilemedi: ${e.message}"
+            block(c, approvals)
+        } catch (e: CoreException.TrustRequired) {
+            waiting = true
+            cancelTrust()
+            trustPrompt = TrustPrompt(e.pending, onDone) { more -> attempt(approvals + more, onDone, block) }
+        } finally {
+            if (!waiting) onDone()
         }
+    }
+
+    fun approveTrust() {
+        val p = trustPrompt ?: return
+        trustPrompt = null
+        p.onApprove(p.pending.map { Approval(it.contact.deviceId, it.contact.fingerprint) })
+    }
+
+    fun cancelTrust() {
+        val p = trustPrompt ?: return
+        trustPrompt = null
+        p.onCancel()
+    }
+
+    /** Seçilen dosyanın şifresiz kopyasıyla gönderim; kopya iş bitince silinir. */
+    private fun withCopy(uri: Uri, block: suspend (GuideCore, File, List<Approval>) -> Unit) = launch {
+        val f = importUri(uri) ?: return@launch
+        attempt(onDone = { f.parentFile?.deleteRecursively() }) { c, approvals -> block(c, f, approvals) }.join()
+    }
+
+    fun sendFile(contact: Contact, uri: Uri) = withCopy(uri) { c, f, approvals ->
+        c.sendFile(contact.deviceId, f.absolutePath, approvals.lastOrNull { it.deviceId == contact.deviceId }?.fingerprint)
+        transfers = c.transfers()
+        if (approvals.isNotEmpty()) contacts = c.directory(null)
     }
 
     // ----------------------------------------------------------------- mesajlar
@@ -265,43 +307,43 @@ class AppState(private val ctx: Context) : EventListener {
         openChatId = id
         replyTo = null
         messages.clear()
-        if (id != null) launch(false) { messages.addAll(it.openChat(id)); markRead() }
+        if (id != null) launch(false) { showMessages(it, id); markRead() }
     }
 
-    private fun withTrust(block: suspend (GuideCore, List<Approval>) -> Unit) = launch { c ->
-        try {
-            block(c, emptyList())
-        } catch (e: CoreException.TrustRequired) {
-            trustPrompt = TrustPrompt(e.pending) { approvals -> launch { c2 -> block(c2, approvals) } }
-        }
+    /** Yanıt gelene kadar başka sohbete geçilmiş olabilir: yalnız hâlâ açık olan sohbetin mesajları gösterilir. */
+    private suspend fun showMessages(c: GuideCore, id: String) {
+        if (openChatId != id) return
+        val m = c.openChat(id)
+        if (openChatId == id) { messages.clear(); messages.addAll(m) }
     }
 
-    fun sendMessage(text: String) {
+    fun sendMessage() {
         val id = openChatId ?: return
-        val reply = replyTo?.messageId
-        replyTo = null
-        withTrust { c, approvals ->
-            c.sendMessage(id, text, reply, approvals)
-            reloadChat(c, id)
+        val text = drafts[id].orEmpty()
+        val reply = replyTo
+        attempt { c, approvals ->
+            c.sendMessage(id, text.trim(), reply?.messageId, approvals)
+            sent(c, id, text, reply)
         }
     }
 
-    fun shareFile(uri: Uri, text: String) {
+    /** Dosyayı taslaktaki metinle paylaşır. */
+    fun shareFile(uri: Uri) {
         val id = openChatId ?: return
-        scope.launch {
-            val f = importUri(uri)
-            withTrust { c, approvals ->
-                c.shareFile(id, f.absolutePath, text, approvals)
-                reloadChat(c, id)
-                transfers = c.transfers()
-            }
+        val text = drafts[id].orEmpty()
+        val reply = replyTo
+        withCopy(uri) { c, f, approvals ->
+            c.shareFile(id, f.absolutePath, text.trim(), approvals)
+            sent(c, id, text, reply)
+            transfers = c.transfers()
         }
     }
 
-    private suspend fun reloadChat(c: GuideCore, id: String) {
-        if (openChatId == id) {
-            val m = c.openChat(id); messages.clear(); messages.addAll(m)
-        }
+    /** Taslak ve yanıt, gönderim sürerken değiştirilmediyse kapanır. */
+    private suspend fun sent(c: GuideCore, id: String, text: String, reply: Message?) {
+        if (drafts[id] == text) drafts.remove(id)
+        if (replyTo?.messageId == reply?.messageId) replyTo = null
+        showMessages(c, id)
         chats = c.chats()
     }
 
@@ -334,9 +376,16 @@ class AppState(private val ctx: Context) : EventListener {
             is CoreEvent.ReceiptPending -> notice = "Dosya kaydedildi; teslim bildirimi daha sonra gönderilecek."
             is CoreEvent.ReceiveFailed -> { progress.remove(e.transferId); notice = e.suggestion; refreshTransfers() }
             is CoreEvent.Realtime -> {
-                reconnecting = false
-                if (e.kind == "transfer.offered") banner = "Yeni dosya geldi"
-                refreshTransfers(); if (e.kind.startsWith("message") || e.kind.startsWith("conversation")) refreshChats() }
+                launch(false) { c ->
+                    transfers = c.transfers()
+                    reconnecting = false
+                    // Edge olayı gönderen cihaza da yollar; yalnız alıcıya haber verilir.
+                    if (e.kind == "transfer.available" && transfers.inbox.any { it.transferId == e.transferId && it.state == "QUEUED" }) {
+                        banner = "Yeni dosya geldi"
+                    }
+                }
+                if (e.kind.startsWith("message") || e.kind.startsWith("conversation")) refreshChats()
+            }
             is CoreEvent.Reconnecting -> reconnecting = true
             is CoreEvent.MessagesSynced, is CoreEvent.MessageSent, is CoreEvent.ConversationChanged -> {
                 reconnecting = false
@@ -344,14 +393,14 @@ class AppState(private val ctx: Context) : EventListener {
                     banner = if (e.newMessages.size == 1) "Yeni mesaj" else "${e.newMessages.size} yeni mesaj"
                 }
                 refreshChats()
-                openChatId?.let { id -> launch(false) { c -> val m = c.openChat(id); messages.clear(); messages.addAll(m); markRead() } }
+                openChatId?.let { id -> launch(false) { c -> showMessages(c, id); markRead() } }
             }
             is CoreEvent.ReceiptsChanged -> if (e.conversationId == openChatId) {
-                launch(false) { c -> val m = c.openChat(e.conversationId); messages.clear(); messages.addAll(m) }
+                launch(false) { c -> showMessages(c, e.conversationId) }
             }
             is CoreEvent.SessionEnded -> {
                 if (e.error == null) {
-                    me = null
+                    clearSession()
                     launch(false) { refreshStatus() }
                 } else {
                     // Bağlantı koptu: oturumu (yenileme belirteciyle) yeniden kurmayı dene, kullanıcıyı çıkarma.
@@ -367,7 +416,7 @@ class AppState(private val ctx: Context) : EventListener {
         const val PROFILE = "default"
 
         fun describe(e: CoreException): String = when (e) {
-            is CoreException.Failed -> e.suggestion.ifBlank { e.code }.let { s -> "$s (${e.code})" }
+            is CoreException.Failed -> e.suggestion.ifBlank { "İşlem tamamlanamadı. Yeniden deneyin." }
             is CoreException.TrustRequired -> "Parmak izi onayı gerekli."
             is CoreException.NotLoggedIn -> "Önce giriş yapın."
             is CoreException.Invalid -> "Geçersiz girdi: ${e.message}"
