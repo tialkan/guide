@@ -5,6 +5,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::services::support::{data_dir, new_id};
 
 pub fn objects_dir() -> PathBuf {
@@ -23,10 +25,16 @@ fn object_path(key: &str) -> Option<PathBuf> {
     valid.then(|| objects_dir().join(key))
 }
 
-/// Durably store `bytes` and return the new object key.
-pub fn put(transfer: &str, bytes: &[u8]) -> std::io::Result<String> {
-    let key = format!("{transfer}/{}", new_id());
-    let path = object_path(&key).ok_or_else(|| std::io::Error::other("invalid object key"))?;
+/// The object key of a chunk. It follows from the content, so storing the same chunk twice writes
+/// the same file and no attempt leaves a second one behind.
+pub fn chunk_key(transfer: &str, index: u64, bytes: &[u8]) -> String {
+    let digest: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    format!("{transfer}/{index}-{digest}")
+}
+
+/// Durably store `bytes` under `key`.
+pub fn put(key: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let path = object_path(key).ok_or_else(|| std::io::Error::other("invalid object key"))?;
     let parent = path.parent().expect("object has a parent");
     fs::create_dir_all(parent)?;
     fs::create_dir_all(tmp_dir())?;
@@ -45,7 +53,7 @@ pub fn put(transfer: &str, bytes: &[u8]) -> std::io::Result<String> {
         return Err(error);
     }
     sync_dir(parent)?;
-    Ok(key)
+    Ok(())
 }
 
 pub fn get(key: &str) -> std::io::Result<Vec<u8>> {
@@ -124,6 +132,11 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 pub fn disk_space() -> Option<(u64, u64)> {
     let dir = data_dir();
     fs::create_dir_all(&dir).ok()?;
+    space_at(&dir)
+}
+
+/// (total, available) bytes of the filesystem holding the existing path `dir`.
+pub fn space_at(dir: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -137,5 +150,8 @@ pub fn disk_space() -> Option<(u64, u64)> {
         Some((stat.f_blocks as u64 * frsize, stat.f_bavail as u64 * frsize))
     }
     #[cfg(not(unix))]
-    None
+    {
+        let _ = dir;
+        None
+    }
 }

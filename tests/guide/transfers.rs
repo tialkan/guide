@@ -1190,3 +1190,309 @@ async fn half_written_chunk_is_discarded_and_requested_again(app: Application) {
         guide_contracts::TransferState::Queued
     );
 }
+
+async fn lease(member: &Member, id: uuid::Uuid, body: Value) -> crate::support::Resp {
+    member.client.post(&format!("/api/v1/transfers/{id}/lease"), body).await
+}
+
+async fn lease_expiry(lease: &str) -> i64 {
+    laravel::db::query!("SELECT expires_at FROM leases WHERE id = {lease}")
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A renewal repeats the grant's own checks: another kind, another version or a transfer that left
+/// DOWNLOADING ends the permit instead of extending it.
+#[laravel::test(app = node)]
+async fn a_download_lease_is_renewed_only_as_what_it_is(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let t = create(&alice, &bob, 3000).await;
+    let queued = upload(&alice, &t, &seal(&t, &alice, &bob, &plain(3000))).await;
+    let id = t.transfer_id;
+    let granted = lease(&bob, id, json!({"kind": "download", "expectedVersion": queued.version})).await;
+    granted.expect(200);
+    let granted = granted.json();
+    let (permit, version) = (
+        granted["leaseId"].as_str().unwrap().to_string(),
+        granted["version"].as_u64().unwrap(),
+    );
+    let expiry = lease_expiry(&permit).await;
+    app.travel(5.seconds());
+    for (kind, expected) in [
+        ("direct", version),
+        ("direct", queued.version),
+        ("download", queued.version),
+        ("download", version + 1),
+    ] {
+        let refused = lease(
+            &bob,
+            id,
+            json!({"kind": kind, "expectedVersion": expected, "leaseId": permit}),
+        )
+        .await;
+        refused.expect(409);
+        assert_eq!(refused.code(), "lease_lost", "{kind} {expected}");
+        assert_eq!(lease_expiry(&permit).await, expiry);
+    }
+    // As v0.1.1 renews: same kind, the version of its last lease.
+    for _ in 0..2 {
+        let renewed = lease(
+            &bob,
+            id,
+            json!({"kind": "download", "expectedVersion": version, "leaseId": permit}),
+        )
+        .await;
+        renewed.expect(200);
+        assert_eq!(renewed.json()["leaseId"], permit.as_str());
+        assert_eq!(renewed.json()["version"], version);
+    }
+    let renewed = lease_expiry(&permit).await;
+    assert!(renewed > expiry);
+    // A state change that left the permit active (the case no path produces today).
+    let row = id.to_string();
+    laravel::db::query!("UPDATE transfers SET state = 'QUEUED', version = version + 1 WHERE id = {row}")
+        .update()
+        .await
+        .unwrap();
+    for expected in [version, version + 1] {
+        lease(
+            &bob,
+            id,
+            json!({"kind": "download", "expectedVersion": expected, "leaseId": permit}),
+        )
+        .await
+        .expect(409);
+    }
+    assert_eq!(lease_expiry(&permit).await, renewed);
+    app.travel_back();
+}
+
+/// A direct permit taken while NEGOTIATING survives the step to DIRECT, whether the client renews
+/// with the version of its grant or with the newer one; it cannot turn into a download permit.
+#[laravel::test(app = node)]
+async fn a_direct_lease_survives_the_step_to_direct(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let ready = json!({"v": 1, "eventId": uuid::Uuid::new_v4(), "type": "presence.ready", "payload": {}});
+    let mut bob_ws = ws_connect(&world.node, &bob).await;
+    bob_ws.send(Message::Text(ready.to_string().into())).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let t = create(&alice, &bob, 4000).await;
+    let sealed = seal(&t, &alice, &bob, &plain(4000));
+    let id = t.transfer_id;
+    let pinned = alice
+        .client
+        .put_json(&format!("/api/v1/transfers/{id}/envelope"), &sealed.envelope)
+        .await
+        .json();
+    assert_eq!(pinned["state"], "NEGOTIATING");
+    let version = pinned["version"].as_u64().unwrap();
+    let granted = lease(&alice, id, json!({"kind": "direct", "expectedVersion": version})).await;
+    granted.expect(200);
+    let permit = granted.json()["leaseId"].clone();
+    let renew = async |kind: &str, expected: u64| {
+        lease(
+            &alice,
+            id,
+            json!({"kind": kind, "expectedVersion": expected, "leaseId": permit}),
+        )
+        .await
+    };
+    renew("direct", version).await.expect(200);
+    bob.client
+        .post(
+            &format!("/api/v1/transfers/{id}/route"),
+            json!({"expectedVersion": version, "reason": "DIRECT_READY"}),
+        )
+        .await
+        .expect(200);
+    let renewed = renew("direct", version).await;
+    renewed.expect(200);
+    assert_eq!(renewed.json()["leaseId"], permit);
+    assert_eq!(renewed.json()["version"], version + 1);
+    renew("direct", version + 1).await.expect(200);
+    renew("download", version + 1).await.expect(409);
+    renew("direct", version - 1).await.expect(409);
+}
+
+/// A client that hangs up at any moment of a chunk upload leaves no file without a row, and the same
+/// chunk sent twice at once keeps the one file its row names.
+#[laravel::test(app = node)]
+async fn a_dropped_upload_leaves_no_file_without_a_row(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let data = plain(1_048_576);
+    let queue = app::transfers::store::objects_dir();
+    let mut paths = Vec::new();
+    for round in 0..12 {
+        let t = create(&alice, &bob, data.len() as u64).await;
+        let sealed = seal(&t, &alice, &bob, &data);
+        alice
+            .client
+            .put_json(
+                &format!("/api/v1/transfers/{}/envelope", t.transfer_id),
+                &sealed.envelope,
+            )
+            .await
+            .expect(200);
+        let path = format!("/api/v1/transfers/{}/chunks/1", t.transfer_id);
+        let (client, url, chunk) = (alice.client.clone(), path.clone(), sealed.chunks[0].clone());
+        let upload = tokio::spawn(async move { client.send("PUT", &url, &[], chunk).await });
+        let dir = if round % 2 == 0 {
+            queue.join(t.transfer_id.to_string())
+        } else {
+            app::transfers::store::tmp_dir()
+        };
+        // Hang up as soon as the edge starts writing.
+        while !upload.is_finished() && !std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+            tokio::task::yield_now().await;
+        }
+        upload.abort();
+        paths.push((path, sealed.chunks[0].clone()));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let rows = async || {
+        let mut keys = laravel::db::query!("SELECT object_key FROM chunks")
+            .select_as::<String>()
+            .await
+            .unwrap();
+        keys.sort();
+        keys
+    };
+    let files = || {
+        let mut keys = app::transfers::store::all_keys();
+        keys.sort();
+        keys
+    };
+    assert_eq!(files(), rows().await);
+
+    let (path, chunk) = paths.pop().unwrap();
+    laravel::db::query!("DELETE FROM chunks").delete().await.unwrap();
+    let send = || alice.client.send("PUT", &path, &[], chunk.clone());
+    let (a, b, c) = tokio::join!(send(), send(), send());
+    for response in [a, b, c] {
+        assert!([200, 201].contains(&response.status), "{}", response.status);
+    }
+    let kept = rows().await;
+    assert_eq!(kept.len(), 1);
+    assert!(
+        app::transfers::store::exists(&kept[0]),
+        "the recorded file is still there"
+    );
+}
+
+/// An open transfer costs rows on every later pass: a user cannot hold any number of them.
+#[laravel::test(app = node)]
+async fn open_transfers_per_user_are_limited(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let t = create(&alice, &bob, 10).await;
+    let (id, more) = (t.transfer_id.to_string(), app::transfers::MAX_OPEN_TRANSFERS - 1);
+    laravel::db::query!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {more})
+         INSERT INTO transfers (id, sender_user_id, sender_device_id, sender_key_version, recipient_user_id, recipient_device_id,
+            recipient_key_version, size_bytes, chunk_count, state, route, version, created_at, expires_at, updated_at)
+         SELECT 'fill-' || i, sender_user_id, sender_device_id, 1, recipient_user_id, recipient_device_id, 1, 1, 1, 'PREPARING',
+            'NONE', 1, created_at, expires_at, updated_at FROM n JOIN transfers t WHERE t.id = {id}"
+    )
+    .insert()
+    .await
+    .unwrap();
+    let body = json!({"recipientDeviceId": bob.device_id, "sizeBytes": 1, "recipientKeyVersion": 1});
+    let refused = alice.client.post("/api/v1/transfers", body.clone()).await;
+    refused.expect(429);
+    assert_eq!(refused.code(), "too_many_open_transfers");
+    // The limit is the sender's own, and closing one makes room.
+    create(&bob, &alice, 10).await;
+    laravel::db::query!("UPDATE transfers SET state = 'CANCELLED' WHERE id = 'fill-1'")
+        .update()
+        .await
+        .unwrap();
+    alice.client.post("/api/v1/transfers", body).await.expect(201);
+}
+
+/// `GET /transfers` closes only the caller's expired transfers; the worker sees to the others.
+#[laravel::test(app = node)]
+async fn the_list_expires_only_the_callers_transfers(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let carol = world.member("carol").await;
+    let mine = create(&alice, &bob, 10).await;
+    let other = create(&bob, &carol, 10).await;
+    laravel::db::query!("UPDATE transfers SET expires_at = 1")
+        .update()
+        .await
+        .unwrap();
+    let list = alice.client.get("/api/v1/transfers").await;
+    list.expect(200);
+    assert_eq!(list.json()[0]["state"], "EXPIRED");
+    let state = async |id: uuid::Uuid| {
+        let id = id.to_string();
+        laravel::db::query!("SELECT state FROM transfers WHERE id = {id}")
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(state(mine.transfer_id).await, "EXPIRED");
+    assert_eq!(state(other.transfer_id).await, "PREPARING");
+    app::transfers::cleanup::run_once().await.unwrap();
+    assert_eq!(state(other.transfer_id).await, "EXPIRED");
+}
+
+/// The system clock jumps 40 days ahead while the node runs: nothing expires and nothing is
+/// deleted, not even through a request. When the clock is right again, ordinary expiry goes on; a
+/// node that was only switched off for 40 days cleans up at once.
+#[laravel::test(app = node)]
+async fn a_clock_jump_while_running_deletes_nothing(app: Application) {
+    use app::transfers::{cleanup, clock};
+    const DAY_MS: i64 = 86_400_000;
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let t = create(&alice, &bob, 3000).await;
+    upload(&alice, &t, &seal(&t, &alice, &bob, &plain(3000))).await;
+    let (_, direct) = crate::messaging::conversation(&alice, "DIRECT", &[&bob], None).await;
+    let set = crate::messaging::devices(&alice, direct.conversation_id).await;
+    let message = crate::messaging::seal(&alice, direct.conversation_id, set.version, &set, "bekleyen");
+    crate::messaging::post(&alice, &message).await.expect(201);
+    cleanup::run_once().await.unwrap();
+    let left = async || {
+        let bodies = laravel::db::query!("SELECT COUNT(body) FROM messages")
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap();
+        (bodies, app::transfers::store::all_keys().len())
+    };
+    assert_eq!(left().await, (1, 1));
+
+    clock::simulate(DAY_MS, 40 * DAY_MS);
+    app.travel(40.days());
+    assert!(clock::paused());
+    let report = cleanup::run_once().await.unwrap();
+    assert_eq!((report.expired, report.disposed, report.messages_purged), (0, 0, 0));
+    assert_eq!(
+        app::transfers::fresh(&t.transfer_id.to_string()).await.unwrap().state,
+        "QUEUED"
+    );
+    assert_eq!(left().await, (1, 1));
+
+    // Switched off for 40 days: the recorded time is old, the process is new.
+    let seen = app::services::support::data_dir().join(clock::LAST_SEEN_FILE);
+    let recorded: i64 = std::fs::read_to_string(&seen).unwrap().parse().unwrap();
+    std::fs::write(&seen, (recorded - 40 * DAY_MS).to_string()).unwrap();
+    clock::simulate(0, 0);
+    assert!(!clock::paused());
+    let report = cleanup::run_once().await.unwrap();
+    assert_eq!((report.expired, report.disposed, report.messages_purged), (1, 1, 1));
+    assert_eq!(left().await, (0, 0));
+
+    // Started behind the recorded time: the clock is wrong, deleting waits.
+    std::fs::write(&seen, (recorded + 40 * DAY_MS).to_string()).unwrap();
+    clock::simulate(0, 0);
+    assert!(clock::paused());
+    app.travel_back();
+}
