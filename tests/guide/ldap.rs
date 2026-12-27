@@ -36,7 +36,7 @@ struct Entry {
 }
 
 #[derive(Default)]
-struct Directory {
+pub struct Directory {
     entries: Vec<Entry>,
     /// Filters received, for the injection test.
     filters: Vec<LdapFilter>,
@@ -51,7 +51,7 @@ struct Directory {
     fail_page_at: Option<usize>,
     pages: usize,
     /// Answer searches only after this long.
-    search_delay: Option<Duration>,
+    pub search_delay: Option<Duration>,
 }
 
 impl Directory {
@@ -131,10 +131,10 @@ fn done(code: LdapResultCode) -> LdapResult {
 }
 
 /// A minimal LDAPv3 server: simple bind, search (base/subtree), unbind. ldaps only.
-struct TestLdap {
+pub struct TestLdap {
     port: u16,
     ca_pem: String,
-    dir: Arc<Mutex<Directory>>,
+    pub dir: Arc<Mutex<Directory>>,
 }
 
 impl TestLdap {
@@ -312,7 +312,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 }
 
 /// World + directory: alice (GUIDE user), bob (no GUIDE group), carol (GUIDE admin).
-async fn setup(app: &Application) -> (World, TestLdap) {
+pub async fn setup(app: &Application) -> (World, TestLdap) {
     let world = World::new(app).await;
     let directory = TestLdap::start().await;
     {
@@ -326,7 +326,7 @@ async fn setup(app: &Application) -> (World, TestLdap) {
     (world, directory)
 }
 
-async fn user_id(name: &str) -> Option<String> {
+pub async fn user_id(name: &str) -> Option<String> {
     laravel::db::query!("SELECT id FROM users WHERE username = {name}")
         .scalar::<String>()
         .await

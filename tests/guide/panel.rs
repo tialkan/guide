@@ -910,3 +910,452 @@ async fn an_old_sync_error_is_not_a_configuration_error(app: Application) {
     assert!(page.body.contains("Yapılandırılmadı"));
     assert!(!page.body.contains("Hatalı yapılandırma"));
 }
+
+/// A device row as an enrollment leaves it, with a key fingerprint of the real length.
+async fn seed_device(user: &str, name: &str, status: &str, fingerprint: &str) -> String {
+    let (device, now) = (uuid::Uuid::new_v4().to_string(), app::services::support::now_ms());
+    let cert = format!("cert-{device}");
+    laravel::db::query!(
+        "INSERT INTO devices (id, user_id, name, status, cert_fingerprint, current_key_version, created_at) VALUES ({device}, {user}, {name}, {status}, {cert}, 1, {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+    laravel::db::query!(
+        "INSERT INTO device_keys (device_id, version, sign_public_key, wrap_public_key, fingerprint, created_at) VALUES ({device}, 1, 'sign', 'wrap', {fingerprint}, {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+    device
+}
+
+async fn device_status(device: &str) -> String {
+    laravel::db::query!("SELECT status FROM devices WHERE id = {device}")
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The employee's screen shows the fingerprint in groups of four; the form takes it as it is read.
+#[laravel::test(app = node)]
+async fn a_grouped_fingerprint_is_accepted_and_the_code_lifetime_is_chosen(app: Application) {
+    let world = World::new(&app).await;
+    let user = world.user("ali.y").await;
+    let key = "tAeOLFD01K2g-cZ4q8ZtAAAABBBBCCCCLm2x_9Kd0aB";
+    let device = seed_device(&user, "ali-laptop", "PENDING", key).await;
+    let mut browser = logged_in(&world).await;
+    let page = browser.get("/admin/devices").await;
+    assert!(page.body.contains("Boşluklar önemsiz, büyük küçük harf önemli."));
+
+    let groups: Vec<&str> = (0..key.len())
+        .step_by(4)
+        .map(|i| &key[i..(i + 4).min(key.len())])
+        .collect();
+    let action = format!("/admin/devices/{device}/approve");
+    let wrong_case = groups.join(" ").to_lowercase();
+    browser
+        .submit("/admin/devices", &action, &[("key_fingerprint", &wrong_case)])
+        .await;
+    assert_eq!(device_status(&device).await, "PENDING");
+    browser
+        .submit("/admin/devices", &action, &[("key_fingerprint", &groups.join("  "))])
+        .await;
+    assert_eq!(device_status(&device).await, "ACTIVE");
+
+    let lifetimes = async || {
+        laravel::db::query!("SELECT (expires_at - created_at) / 60000 FROM enrollments ORDER BY created_at, rowid")
+            .select_as::<i64>()
+            .await
+            .unwrap()
+    };
+    let hour = [("user_id", user.as_str()), ("ttl_minutes", "60")];
+    let page = browser.submit("/admin/devices", "/admin/enrollments", &hour).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    for refused in ["61", "1440", "-15", "0", "abc"] {
+        let form = [("user_id", user.as_str()), ("ttl_minutes", refused)];
+        let page = browser.submit("/admin/devices", "/admin/enrollments", &form).await;
+        assert_eq!(page.status, 303, "{refused}");
+    }
+    assert!(
+        browser
+            .get("/admin/devices")
+            .await
+            .body
+            .contains("15, 30 ya da 60 dakika")
+    );
+    assert_eq!(lifetimes().await, [60]);
+    // A page opened before the update has no such field.
+    let form = [("user_id", user.as_str())];
+    browser.submit("/admin/devices", "/admin/enrollments", &form).await;
+    assert_eq!(lifetimes().await, [60, 15]);
+}
+
+/// Closing an active device or a key in use takes a second step; the first one changes nothing.
+#[laravel::test(app = node)]
+async fn closing_a_device_or_a_key_needs_a_confirmation(app: Application) {
+    let world = World::new(&app).await;
+    let user = world.user("ali.y").await;
+    let device = seed_device(&user, "ali-laptop", "ACTIVE", "q8ZtAAAABBBBCCCCLm2x").await;
+    let pending = seed_device(&user, "ali-tablet", "PENDING", "q8ZtAAAABBBBCCCCLm3y").await;
+    let mut browser = logged_in(&world).await;
+    let list = browser.get("/admin/devices").await;
+    assert!(list.body.contains("aria-label=\"Cihazı kapat: ali-laptop, ali.y\""));
+
+    let action = format!("/admin/devices/{device}/revoke");
+    let page = browser.submit("/admin/devices", &action, &[]).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    page.assert_hardened();
+    for text in [
+        "ali-laptop",
+        "ali.y",
+        "Bu işlem geri alınamaz",
+        "Vazgeç",
+        "Açık aktarım",
+    ] {
+        assert!(page.body.contains(text), "{text}");
+    }
+    assert_eq!(device_status(&device).await, "ACTIVE");
+    // The form on that page is all it takes, no script.
+    assert!(page.body.contains(&format!("action=\"{action}\"")));
+    assert!(page.body.contains("name=\"confirm\" value=\"1\""));
+    let token = page.token();
+    let form = [("_token", token.as_str()), ("confirm", "1")];
+    let page = browser.send("POST", &action, Some(ORIGIN), &form).await;
+    assert_eq!(page.status, 303);
+    assert_eq!(device_status(&device).await, "REVOKED");
+
+    // Refusing a device that was never approved takes nothing away from anybody.
+    let action = format!("/admin/devices/{pending}/revoke");
+    assert_eq!(browser.submit("/admin/devices", &action, &[]).await.status, 303);
+    assert_eq!(device_status(&pending).await, "REVOKED");
+
+    let collector = world.pki.identity("metrics-collector");
+    let form = [("name", "olcum"), ("cert_fingerprint", collector.fingerprint.as_str())];
+    browser
+        .submit("/admin/service-keys", "/admin/service-keys", &form)
+        .await;
+    let key = app::services::service_keys::list().await.unwrap().remove(0).id;
+    let action = format!("/admin/service-keys/{key}/revoke");
+    let revoked = async || {
+        app::services::service_keys::list()
+            .await
+            .unwrap()
+            .remove(0)
+            .revoked_at
+            .is_some()
+    };
+    let page = browser.submit("/admin/service-keys", &action, &[]).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("olcum") && page.body.contains("Bu işlem geri alınamaz"));
+    assert!(!revoked().await);
+    browser
+        .submit("/admin/service-keys", &action, &[("confirm", "1")])
+        .await;
+    assert!(revoked().await);
+}
+
+/// The table cell row of one line of "Sertifikalar, yedek ve dizin".
+fn upkeep(page: &Page, label: &str) -> String {
+    let start = page
+        .body
+        .find(&format!("<th scope=\"row\">{label}</th>"))
+        .unwrap_or_else(|| panic!("{label}: {}", page.body));
+    page.body[start..].split("</tr>").next().unwrap().to_string()
+}
+
+#[laravel::test(app = node)]
+async fn the_overview_warns_of_expiry_and_missing_backups(app: Application) {
+    let world = World::new(&app).await;
+    let user = world.user("ali.y").await;
+    let device = seed_device(&user, "ali-laptop", "ACTIVE", "q8ZtAAAABBBBCCCCLm2x").await;
+    let mut browser = logged_in(&world).await;
+    let page = browser.get("/admin").await;
+    assert!(upkeep(&page, "Sertifika veren CA").contains("tag ok"));
+    assert!(upkeep(&page, "Son yedek").contains("Düzenli yedek yok"));
+    assert!(upkeep(&page, "Kurum dizini (LDAP)").contains("Yapılandırılmadı"));
+    // The files of the server certificate are not where the node looks for them in this harness.
+    assert!(upkeep(&page, "Sunucu sertifikası").contains("Okunamadı"));
+
+    let keys = app::services::support::data_dir().join("keys");
+    for (days, tone, text) in [(20, "warn", "19 gün kaldı"), (5, "err", "4 gün kaldı")] {
+        let ca = world
+            .pki
+            .root
+            .issue_intermediate("Kisa CA", &["guide.test"], days)
+            .unwrap();
+        for name in ["issuing-ca.crt", "issuing-ca.key"] {
+            std::fs::remove_file(keys.join(name)).unwrap();
+        }
+        ca.save(&keys.join("issuing-ca.crt"), &keys.join("issuing-ca.key"))
+            .unwrap();
+        let page = browser.get("/admin").await;
+        let row = upkeep(&page, "Sertifika veren CA");
+        assert!(row.contains(&format!("tag {tone}")) && row.contains(text), "{row}");
+        assert!(page.body.contains(&format!("<li>Sertifika veren CA: {text}")));
+        assert!(
+            page.body
+                .contains(&format!("<div class=\"notice {tone}\" role=\"alert\">"))
+        );
+    }
+
+    app::services::support::tx(async |_| {
+        app::services::audit::append(app::services::audit::Event::new("backup.created")).await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let row = upkeep(&browser.get("/admin").await, "Son yedek");
+    assert!(row.contains("tag ok") && row.contains("dan az önce"), "{row}");
+    app.travel(3.days());
+    let mut browser = logged_in(&world).await;
+    let row = upkeep(&browser.get("/admin").await, "Son yedek");
+    assert!(row.contains("tag warn") && row.contains("3 gün 0 sa önce"), "{row}");
+
+    // The end of a device certificate, when it is known.
+    let page = browser.get("/admin/devices").await;
+    assert!(page.body.contains("Sertifika bitişi") && !page.body.contains("Süresi doldu"));
+    let (cert, now) = (format!("cert-{device}"), app::services::support::now_ms());
+    let end = now / 1000 - 3600;
+    laravel::db::query!(
+        "INSERT INTO device_certificates (fingerprint, device_id, serial_hex, not_after, issued_at) VALUES ({cert}, {device}, 'aa', {end}, {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+    assert!(browser.get("/admin/devices").await.body.contains("Süresi doldu"));
+}
+
+#[laravel::test(app = node)]
+async fn a_password_is_reset_from_the_user_row(app: Application) {
+    let world = World::new(&app).await;
+    let alice = world.member("alice").await;
+    alice.client.get("/api/v1/me").await.expect(200);
+    let id = laravel::db::query!("SELECT id FROM users WHERE username = 'alice'")
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = async || {
+        laravel::db::query!("SELECT password_hash FROM users WHERE id = {id}")
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut browser = logged_in(&world).await;
+    let action = format!("/admin/users/{id}/password");
+    let page = browser.get("/admin/users?q=alice").await;
+    assert!(page.body.contains(&format!("action=\"{action}\"")));
+    assert!(page.body.contains("aria-label=\"Kilitle: alice\""));
+
+    let before = hash().await;
+    browser.submit("/admin/users", &action, &[("password", "kısa")]).await;
+    assert!(browser.get("/admin/users").await.body.contains("en az 10 karakter"));
+    assert_eq!(hash().await, before);
+    alice.client.get("/api/v1/me").await.expect(200);
+
+    let new = "yepyeni bir parola";
+    browser.submit("/admin/users", &action, &[("password", new)]).await;
+    let page = browser.get("/admin/users").await;
+    assert!(page.body.contains("alice parolası değişti") && !page.body.contains(new));
+    assert_ne!(hash().await, before);
+    alice.client.get("/api/v1/me").await.expect(401);
+
+    // A directory account has no local password to reset.
+    laravel::db::query!("UPDATE users SET auth_source = 'ldap' WHERE id = {id}")
+        .update()
+        .await
+        .unwrap();
+    let page = browser.get("/admin/users?q=alice").await;
+    assert!(!page.body.contains(&action) && page.body.contains("Parola kurum dizininde yönetilir"));
+    let before = hash().await;
+    browser.submit("/admin/users", &action, &[("password", new)]).await;
+    assert_eq!(hash().await, before);
+}
+
+/// The button starts the pass and returns; the pass goes on without the page.
+#[laravel::test(app = node)]
+async fn the_sync_button_does_not_wait_for_a_slow_directory(app: Application) {
+    let (world, directory) = crate::ldap::setup(&app).await;
+    let mut browser = logged_in(&world).await;
+    let page = browser
+        .submit("/admin/settings", "/admin/settings/ldap/test", &[])
+        .await;
+    assert_eq!(page.status, 303);
+    assert!(browser.get("/admin/settings").await.body.contains("2 etkin üye var"));
+
+    directory.dir.lock().unwrap().search_delay = Some(std::time::Duration::from_secs(6));
+    let page = browser
+        .submit("/admin/settings", "/admin/settings/ldap/sync", &[])
+        .await;
+    assert_eq!(page.status, 303);
+    assert!(
+        crate::ldap::user_id("carol").await.is_none(),
+        "answered before the pass ended"
+    );
+    assert!(browser.get("/admin/settings").await.body.contains("Eşitleme başladı"));
+    browser
+        .submit("/admin/settings", "/admin/settings/ldap/sync", &[])
+        .await;
+    assert!(browser.get("/admin/settings").await.body.contains("zaten sürüyor"));
+    for _ in 0..150 {
+        if app::services::ldap::status().await.last_sync_at.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(crate::ldap::user_id("carol").await.is_some(), "the pass went on");
+    let page = browser.get("/admin").await;
+    let row = upkeep(&page, "Kurum dizini (LDAP)");
+    assert!(row.contains("tag ok") && row.contains("2 dizin kullanıcısı"), "{row}");
+}
+
+fn node_without_debug() -> Application {
+    app::testing::node_with(&app::testing::fresh_dir(), &[("APP_DEBUG", "false")])
+}
+
+/// Errors nobody handled still look like the panel: Turkish, no inline style the CSP would block.
+#[laravel::test(app = node_without_debug)]
+async fn unexpected_errors_are_turkish_pages(app: Application) {
+    let world = World::new(&app).await;
+    let mut browser = logged_in(&world).await;
+    let method = browser.send("PUT", "/admin/users", Some(ORIGIN), &[]).await;
+    assert_eq!(method.status, 405);
+    method.assert_hardened();
+    assert!(method.body.contains("İstek işlenemedi"), "{}", method.body);
+    let outside = browser.get("/yok-boyle-bir-sayfa").await;
+    assert_eq!(outside.status, 404);
+    assert!(outside.body.contains("Sayfa bulunamadı"));
+
+    laravel::db::query!("ALTER TABLE message_deliveries RENAME TO gone")
+        .statement()
+        .await
+        .unwrap();
+    let broken = browser.get("/admin").await;
+    assert_eq!(broken.status, 500);
+    broken.assert_hardened();
+    assert!(broken.body.contains("Beklenmeyen hata"), "{}", broken.body);
+    for page in [&method, &outside, &broken] {
+        assert!(page.header("content-type").starts_with("text/html"));
+        assert!(page.body.contains("<html lang=\"tr\">") && page.body.contains("/assets/guide.css"));
+        assert!(!page.body.contains("<style") && !page.body.contains(" style="));
+        for english in ["Server Error", "Not Allowed", "Not Found", "message_deliveries"] {
+            assert!(!page.body.contains(english), "{english}");
+        }
+    }
+}
+
+#[laravel::test(app = node)]
+async fn the_user_search_knows_turkish_letters(app: Application) {
+    let world = World::new(&app).await;
+    for (name, display) in [("kisi.bir", "İsmail Kaya"), ("kisi.iki", "IŞIK Demir")] {
+        let id = world.user(name).await;
+        laravel::db::query!("UPDATE users SET display_name = {display} WHERE id = {id}")
+            .update()
+            .await
+            .unwrap();
+    }
+    let mut browser = logged_in(&world).await;
+    for (query, found) in [
+        ("ismail", "kisi.bir"),
+        ("İSMAİL", "kisi.bir"),
+        ("ISMAIL", "kisi.bir"),
+        ("ışık", "kisi.iki"),
+        ("IŞIK", "kisi.iki"),
+        ("ADMIN", "admin"),
+        (" KISI.BIR ", "kisi.bir"),
+    ] {
+        let page = browser.get(&format!("/admin/users?q={}", encode(query))).await;
+        assert!(
+            page.body.contains(&format!("<td class=\"mono\">{found}")),
+            "{query} finds {found}"
+        );
+        assert_eq!(page.body.matches("<td class=\"mono\">").count(), 1, "{query}");
+    }
+}
+
+/// A refused quota or network names its field and line, and the form keeps what was typed.
+#[laravel::test(app = node)]
+async fn a_refused_setting_names_its_field_and_line(app: Application) {
+    let world = World::new(&app).await;
+    let mut browser = logged_in(&world).await;
+    let base = [
+        ("version", "1"),
+        ("ttl_minutes", "720"),
+        ("user_quota_gb", "5"),
+        ("node_quota_gb", "50"),
+        ("message_ttl_days", "30"),
+        ("cidrs", ""),
+        ("p2p_cidrs", ""),
+    ];
+    for (field, value, text) in [
+        ("user_quota_gb", "beş", "Kullanıcı kotası sıfır ya da daha büyük"),
+        ("node_quota_gb", "-1", "Düğüm kotası sıfır ya da daha büyük"),
+        (
+            "cidrs",
+            "10.0.0.0/8\n\n10.10.0/16",
+            "İzinli ağlar, 3. satır geçersiz: 10.10.0/16.",
+        ),
+        (
+            "p2p_cidrs",
+            "10.0.0.0/8, <b>\n",
+            "P2P ağları, 1. satır geçersiz: &lt;b&gt;.",
+        ),
+    ] {
+        let form = base.map(|(k, v)| if k == field { (k, value) } else { (k, v) });
+        let page = browser.submit("/admin/settings", "/admin/settings", &form).await;
+        assert_eq!(page.status, 422, "{field}");
+        assert!(page.body.contains(text), "{field}: {}", page.body);
+        assert_eq!(page.body.matches("aria-invalid=\"true\"").count(), 1, "{field}");
+        assert!(
+            page.body.contains(&format!("aria-describedby=\"{field}-sorun\"")),
+            "{field}"
+        );
+        assert!(page.body.contains("value=\"720\""), "the form keeps the other fields");
+    }
+}
+
+/// WCAG 1.4.11 and 1.4.3 for the colour pairs of the design system.
+#[test]
+fn colour_pairs_have_enough_contrast() {
+    let css = include_str!("../../public/assets/guide.css");
+    let token = |name: &str| {
+        let at = css.find(&format!("{name}: #")).unwrap_or_else(|| panic!("{name}")) + name.len() + 3;
+        let channel = |i: usize| {
+            let c = u8::from_str_radix(&css[at + i..at + i + 2], 16).unwrap() as f64 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+    };
+    for (front, back, least) in [
+        ("--field-line", "--surface", 3.0),
+        ("--focus", "--surface", 3.0),
+        ("--focus-night", "--night", 3.0),
+        ("--text", "--surface", 4.5),
+        ("--muted", "--canvas", 4.5),
+        ("--steel", "--canvas", 4.5),
+        ("--ok", "--ok-bg", 4.5),
+        ("--warn", "--warn-bg", 4.5),
+        ("--err", "--err-bg", 4.5),
+        ("--info", "--info-bg", 4.5),
+    ] {
+        let (a, b) = (token(front), token(back));
+        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        assert!(ratio >= least, "{front} on {back}: {ratio:.2}");
+    }
+    let inputs = css.split("input, select, textarea {").nth(1).unwrap();
+    assert!(
+        inputs
+            .split('}')
+            .next()
+            .unwrap()
+            .contains("border: 1px solid var(--field-line)")
+    );
+    assert!(css.contains(".masthead :focus-visible, .skip:focus-visible { outline-color: var(--focus-night); }"));
+}
