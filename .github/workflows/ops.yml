@@ -3,9 +3,9 @@ name: ops
 # ops/ betikleri gerçek systemd üzerinde: kurulum, yükseltme, geri alma, yedek, kaldırma.
 on:
   push:
-    paths: ["ops/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", "rust-toolchain.toml", ".github/workflows/ops.yml"]
+    paths: ["ops/**", "docs/ops/**", "crates/**", "tests/field/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", "rust-toolchain.toml", ".github/workflows/ops.yml"]
   pull_request:
-    paths: ["ops/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", "rust-toolchain.toml", ".github/workflows/ops.yml"]
+    paths: ["ops/**", "docs/ops/**", "crates/**", "tests/field/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", "rust-toolchain.toml", ".github/workflows/ops.yml"]
 
 permissions:
   contents: read
@@ -29,10 +29,12 @@ jobs:
       - name: Edge'i bu kaynaktan derle ve paketle
         run: |
           cargo build --release --locked -p guide --bin guide-edge
+          cargo build --locked -p guide-field
           p=guide-edge_kaynak_amd64
           mkdir -p "$p/bin"
           cp target/release/guide-edge "$p/bin/"
           cp -a ops "$p/ops"
           printf '{\n  "version": "0.0.0",\n  "arch": "amd64"\n}\n' > "$p/VERSION.json"
           tar czf "$p.tar.gz" "$p"
-      - run: sudo KABUL=evet bash tests/ops/kurulum.sh guide-edge_kaynak_amd64.tar.gz
+      - run: bash tests/ops/deneme.sh guide-edge_kaynak_amd64.tar.gz
+      - run: sudo KABUL=evet SAHA=$PWD/target/debug/field bash tests/ops/kurulum.sh guide-edge_kaynak_amd64.tar.gz
