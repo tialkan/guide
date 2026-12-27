@@ -92,7 +92,8 @@ bu projede denenmedi ve `install.sh` onları kurmaz. Hangi yol seçilirse seçil
 ### Saat
 
 Sertifikalar, aktarım süreleri, saklama ve denetim zamanı düğümün saatine dayanır. Saat geride kalırsa süreler uzar ve denetim kayıtları yanlış
-zaman taşır. Saat ileri atlarsa süresi dolmuş sayılan dosyalar ve mesajlar kalıcı silinir. İnternetsiz ağda Raspberry Pi OS'un varsayılan NTP sunucularına ulaşılamaz;
+zaman taşır. Sunucu saat ilerideyken başlarsa süresi dolmuş sayılan dosyalar ve mesajlar kalıcı silinir. Çalışırken bir saatten büyük atlamada 0.1.2 ve sonrası silmeyi durdurur
+([operations.md](operations.md#saat-bekçisi)); 0.1.1 durdurmaz. İnternetsiz ağda Raspberry Pi OS'un varsayılan NTP sunucularına ulaşılamaz;
 kurum NTP sunucusunu yazın:
 
 ```sh
@@ -236,6 +237,8 @@ sudo bash -c 'set -a; . /etc/guide/guide.env; set +a; cd /var/lib/guide; runuser
 
 **Kişiler iki gruba doğrudan üye olmalıdır.** GUIDE yalnız kullanıcının kendi `memberOf` değerine bakar. Gruba kişileri değil birim gruplarını koyarsanız (iç içe grup) kimse giremez
 ve denetimde `ldap_not_in_group` görünür. AD'de kullanıcının birincil grubu da `memberOf` içinde yer almaz; ayrı bir güvenlik grubu açın.
+
+`GUIDE_LDAP_USER_FILTER` 0.1.2 ve sonrasında eşitlemede de uygulanır: süzgecin dışında kalan hesap kapanır ([operations.md](operations.md#dizin-ldap-eşitlemesi)).
 
 Var olan bir yerel hesap şu komutla dizin hesabına çevrilir:
 `guide-edge admin:convert-ldap --username <ad>`.

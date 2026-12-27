@@ -36,7 +36,7 @@ NUT ile kapanma bu projede denenmedi: **ÇALIŞTIRILAMADI**. Düğümdeki verita
 
 ## Kapasite
 
-- Aynı anda en çok **512 bağlantı** kabul edilir. 0.1.2 ve sonrasında sınır `GUIDE_MAX_CONNECTIONS` ile değişir ve açık WebSocket bağlantıları bu sayıya girmez.
+- Aynı anda en çok **512 bağlantı** kabul edilir. 0.1.2 ve sonrasında sınır `GUIDE_MAX_CONNECTIONS` ile değişir ve açık WebSocket bağlantıları bu sayıya girmez ([operations.md](operations.md#bağlantı-sınırları)).
 - Pi 5'te 50 sanal kullanıcıyla **dosya aktarımı** ölçüldü ([field-pi5.md](https://github.com/tialkan/guide/blob/main/docs/research/field-pi5.md)).
 - Pi 5'te **mesaj yükü ölçülmedi**. Desteklenen kullanıcı sayısı bu yüzden yazılmaz. Büyük bir kuruluma geçmeden önce kendi ağınızda küçük bir grupla deneyin.
 
