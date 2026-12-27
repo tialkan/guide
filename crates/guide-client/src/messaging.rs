@@ -180,6 +180,12 @@ impl Peers {
         Ok(write_atomic(path, &serde_json::to_vec_pretty(self).expect("json"))?)
     }
 
+    /// Held from reading the file to writing it.
+    pub(crate) fn writing() -> std::sync::MutexGuard<'static, ()> {
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        WRITING.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Record a conversation seen for the first time. A known one only loses the people who left
     /// the group: they are shown again if they come back. `true`: something changed.
     pub fn note(&mut self, v: &ConversationView, me: Uuid) -> bool {
@@ -215,6 +221,16 @@ impl Peers {
         new
     }
 
+    /// The user founded the group `id` with these people (and `me`). A conversation already known
+    /// under this id stays what it is.
+    pub fn founded(&mut self, id: Uuid, me: Uuid, users: &[Uuid]) -> bool {
+        let new = !self.direct.contains_key(&id) && !self.groups.contains_key(&id);
+        if new {
+            self.groups.insert(id, users.iter().copied().chain([me]).collect());
+        }
+        new
+    }
+
     /// The user added these people to the group in this app, which is their approval.
     pub fn joined(&mut self, group: Uuid, users: &[Uuid]) -> bool {
         self.groups.get_mut(&group).is_some_and(|known| {
@@ -238,17 +254,24 @@ pub async fn check_conversation<A: MessageApi>(
 ) -> Result<()> {
     let id = devs.conversation_id;
     let path = peers_path(trust_path);
+    let seen = |p: &Peers| p.direct.contains_key(&id) || p.groups.contains_key(&id);
+    let first = if seen(&Peers::load(&path)?) {
+        None
+    } else {
+        Some(api.conversation(id).await?)
+    };
+    // From here to the end nothing waits, so no other change of the file can be lost.
+    let _writing = Peers::writing();
     let mut peers = Peers::load(&path)?;
     let mut noted = false;
-    if !peers.direct.contains_key(&id) && !peers.groups.contains_key(&id) {
-        let v = api.conversation(id).await?;
+    if let Some(v) = first {
         if v.conversation_id != id {
             return Err(ClientError::State(
                 "sunucu başka bir konuşmanın bilgisini döndürdü".into(),
             ));
         }
         noted = peers.note(&v, me.user_id);
-        if !noted && v.kind == ConversationKind::Direct && v.members.len() > 1 {
+        if !seen(&peers) && v.members.len() > 1 {
             let stranger = v.members.iter().rfind(|m| m.user_id != me.user_id);
             return Err(ClientError::ForeignDevice {
                 name: stranger.map(|m| m.display_name.clone()).unwrap_or_default(),
@@ -1249,7 +1272,7 @@ mod tests {
         let me = me(&w.alice);
         let yes = [(w.bob.1, w.bob.2.fingerprint()), (w.carol.1, w.carol.2.fingerprint())];
         check_devices(&tp, &[b.clone(), c.clone()], &me, &yes).unwrap();
-        let fe = edge(&w, vec![a.clone(), b.clone()]);
+        let mut fe = edge(&w, vec![a.clone(), b.clone()]);
         send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("1")).await.unwrap();
         *fe.devices.lock().unwrap() = vec![a, b, c];
         for _ in 0..2 {
@@ -1265,6 +1288,15 @@ mod tests {
             .await
             .unwrap();
         send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("3")).await.unwrap();
+        // Slipped into a group the user has just founded without her.
+        let first = std::mem::replace(&mut fe.conv, Uuid::new_v4());
+        let mut peers = Peers::load(&peers_path(&tp)).unwrap();
+        assert!(peers.founded(fe.conv, w.alice.0, &[w.bob.0]));
+        assert!(!peers.founded(first, w.alice.0, &[]), "a known group keeps its members");
+        peers.save(&peers_path(&tp)).unwrap();
+        let r = send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("x")).await;
+        assert!(matches!(r, Err(ClientError::TrustRequired(p)) if p[0].new_member));
+        fe.conv = first;
         // Left and came back: shown again.
         let mut peers = Peers::load(&peers_path(&tp)).unwrap();
         let mut v = fe.conversation(fe.conv).await.unwrap();

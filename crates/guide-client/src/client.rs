@@ -1250,6 +1250,8 @@ impl Guide {
                 online.notified().await;
             }
             again = false;
+            // Copies of a share whose message was never sent are cancelled, not uploaded.
+            let _ = self.close_cut_shares().await;
             for (id, dir) in self.send_spools() {
                 let driver = driver_of(&dir);
                 // Being sealed or uploaded by the send itself.
@@ -2716,6 +2718,7 @@ impl Guide {
     /// Change `peers.json`; `change` says whether there is anything to write.
     fn note_peers(&self, change: impl FnOnce(&mut Peers) -> bool) -> Result<()> {
         let path = self.profile.peers_path();
+        let _writing = Peers::writing();
         let mut peers = Peers::load(&path)?;
         if change(&mut peers) {
             peers.save(&path)?;
@@ -2749,13 +2752,17 @@ impl Guide {
                 "grup en çok {MAX_GROUP_MEMBERS} üyeli olabilir"
             )));
         }
-        self.api
+        let me = self.my_user()?;
+        let v = self
+            .api
             .create_conversation(&CreateConversationRequest {
                 kind: ConversationKind::Group,
-                member_user_ids: members,
+                member_user_ids: members.clone(),
                 title: Some(title.into()),
             })
-            .await
+            .await?;
+        self.note_peers(|p| p.founded(v.conversation_id, me, &members))?;
+        Ok(v)
     }
 
     pub async fn conversation(&self, id: Uuid) -> Result<ConversationView> {
@@ -2901,12 +2908,7 @@ impl Guide {
     ) -> Result<SharedFile> {
         let keys = self.keys()?;
         let my_device = self.my_device()?;
-        let me = Me {
-            user_id: self.my_user()?,
-            device_id: my_device,
-            key_version: self.config.key_version,
-            keys: &keys,
-        };
+        let me = self.me(&keys)?;
         let devs = self.api.conversation_devices(conv).await?;
         messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, approvals, true).await?;
         let targets: Vec<&DirectoryEntry> = devs.devices.iter().filter(|d| d.device_id != my_device).collect();
