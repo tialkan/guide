@@ -4,6 +4,7 @@ use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use laravel::db;
 use serde_json::{Map, Value, json};
 
+use super::node_lock;
 use super::support::{b64, iso, now_ms, secret_key};
 use crate::config::guide::Guide;
 
@@ -565,11 +566,15 @@ fn verify_with_key(key_id: &str, signature: &str, bytes: &[u8]) -> bool {
 const MIN_PERIOD_MS: i64 = 86_400_000;
 
 /// F-06: close the audit period of every event older than `cutoff_ms`. Order: the rows are read and
-/// must be complete, a closing event and a checkpoint are appended, the rows are written to a
-/// fsynced archive file under `<data_dir>/audit-archive/`, and one transaction then stores the signed
-/// period and deletes the rows (the delete trigger admits only rows a period covers). The newest row
-/// is never archived, so new events keep linking to the chain.
+/// must be complete and pass verification, a closing event and a checkpoint are appended, the rows
+/// are written to a fsynced archive file under `<data_dir>/audit-archive/`, and one transaction then
+/// stores the signed period and deletes the rows (the delete trigger admits only rows a period
+/// covers). The newest row is never archived, so new events keep linking to the chain. One process
+/// at a time: `Ok(None)` while another is closing.
 pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>> {
+    let Some(_lock) = node_lock::try_lock(&super::support::data_dir(), node_lock::ARCHIVE_LOCK_FILE)? else {
+        return Ok(None);
+    };
     let closed = last_closed().await?;
     // Earlier versions deleted in a second step; rows left behind by an interruption are archived.
     if closed > 0 && oldest_seq().await?.is_some_and(|seq| seq <= closed) {
@@ -608,11 +613,21 @@ pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>>
     .select_as::<Row>()
     .await?;
     if rows.len() as i64 != last - first + 1 {
-        // Another process closed this period and took the rows away: its archive file has the same
-        // name and is their only copy. Otherwise rows are missing, and an archive would hide it.
-        if last_closed().await? == closed {
-            tracing::error!(target: "guide::audit", first, last, found = rows.len(), "audit period not closed: the log has a gap");
-        }
+        // Rows are missing, and an archive would hide it.
+        tracing::error!(target: "guide::audit", first, last, found = rows.len(), "audit period not closed: the log has a gap");
+        return Ok(None);
+    }
+    let mut archive = String::new();
+    for row in &rows {
+        archive.push_str(
+            &json!({"seq": row.seq, "event": row.event, "prevHash": row.prev_hash, "hash": row.hash}).to_string(),
+        );
+        archive.push('\n');
+    }
+    let last_hash = rows.last().map(|row| row.hash.clone()).unwrap_or_default();
+    let problems = period_problems(first, last, rows).await?;
+    if !problems.is_empty() {
+        tracing::error!(target: "guide::audit", first, last, ?problems, "audit period not closed: the log is damaged");
         return Ok(None);
     }
     let reason = format!("seq {first}..{last}");
@@ -623,25 +638,14 @@ pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>>
     .await
     .map_err(laravel::Error::from)?;
     checkpoint().await?;
-    let mut archive = String::new();
-    for row in &rows {
-        archive.push_str(
-            &json!({"seq": row.seq, "event": row.event, "prevHash": row.prev_hash, "hash": row.hash}).to_string(),
-        );
-        archive.push('\n');
-    }
-    let last_hash = rows.last().map(|row| row.hash.clone()).unwrap_or_default();
     let digest = super::support::sha256_b64(archive.as_bytes());
-    let file = super::support::data_dir()
-        .join("audit-archive")
-        .join(format!("period-{first:012}-{last:012}.jsonl"));
-    guide_pki::write_file(&file, archive.as_bytes(), 0o600)?;
+    write_archive(&format!("period-{first:012}-{last:012}.jsonl"), archive.as_bytes())?;
     let key = audit_key()?;
     let signature = b64(&key.sign(&period_bytes(first, last, &last_hash, &digest)?).to_bytes());
     let key_id = audit_public_key()?;
     let at = now_ms();
     let stored = super::support::tx(async |_| {
-        // `guide:cleanup` beside `serve`: the other process may have closed this period.
+        // Not every version takes the lock.
         if last_closed().await? != closed {
             return Ok(false);
         }
@@ -659,6 +663,65 @@ pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>>
     .await
     .map_err(laravel::Error::from)?;
     Ok(stored.then_some((first, last)))
+}
+
+/// What a verification finds in the rows of a period about to be closed (all of `first..=last`):
+/// later ones trust the period and read neither its rows nor the checkpoints it covers. A checkpoint
+/// with a bad signature is not listed here, because every verification goes on reporting it.
+async fn period_problems(first: i64, last: i64, rows: Vec<Row>) -> laravel::Result<Vec<String>> {
+    let before = db::query!("SELECT last_hash FROM audit_periods ORDER BY last_seq DESC LIMIT 1")
+        .scalar::<String>()
+        .await?;
+    let prev = match before.as_deref().map(decode_hash) {
+        None => [0; 32],
+        Some(Ok(hash)) => hash,
+        Some(Err(_)) => return Ok(vec!["the hash of the previous period is unreadable".into()]),
+    };
+    let checkpoints = db::query!(
+        "SELECT id, seq, head_hash, signature, key_id FROM checkpoints WHERE seq BETWEEN {first} AND {last} ORDER BY id"
+    )
+    .select_as::<Checkpoint>()
+    .await?;
+    let trusted = audit_public_key()?;
+    blocking(move || {
+        let mut signed = Signed::default().add(checkpoints, &trusted, false)?;
+        signed.problems.clear();
+        let chain = Chain {
+            report: VerifyReport::default(),
+            prev,
+            expected_seq: first,
+            last_seq: first - 1,
+            wanted: signed.heads.iter().map(|(seq, _)| *seq).collect(),
+            found: Default::default(),
+        };
+        // An event that cannot even be hashed is damage too, not a reason to stop the worker's pass.
+        Ok(match chain.add(rows) {
+            Ok(chain) => chain.finish(signed).problems,
+            Err(error) => vec![error.to_string()],
+        })
+    })
+    .await
+}
+
+/// Call with the archive lock held. A file of this name that no period covers comes from a close
+/// that was cut short, or, after a restore, from the history the restore replaced. Unless it is the
+/// same archive it is kept under another name: it may be the only copy of its events.
+fn write_archive(name: &str, bytes: &[u8]) -> laravel::Result<()> {
+    let dir = super::support::data_dir().join("audit-archive");
+    let file = dir.join(name);
+    match std::fs::read(&file) {
+        Ok(existing) if existing != bytes => std::fs::rename(&file, dir.join(format!("onceki-{}-{name}", now_ms())))?,
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // What a write cut short left behind.
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|x| x == "tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(guide_pki::write_file(&file, bytes, 0o600)?)
 }
 
 async fn oldest_seq() -> laravel::Result<Option<i64>> {

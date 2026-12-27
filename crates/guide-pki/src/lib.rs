@@ -683,29 +683,51 @@ fn validity(params: &mut CertificateParams, days: i64) {
     params.serial_number = Some(SerialNumber::from_slice(&serial));
 }
 
-/// Write a file atomically with the given Unix mode.
+/// Write a file atomically with the given Unix mode. The temporary file `<name>.<random>.tmp` beside
+/// it belongs to this call alone: `serve` and a console command may write the same file at once.
 pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
+    let mut unique = [0u8; 8];
+    provider()
+        .secure_random
+        .fill(&mut unique)
+        .map_err(|_| PkiError::Invalid("operating system RNG"))?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", hex_encode(&unique)));
+    let tmp = Path::new(&tmp);
+    let written = write_and_publish(tmp, path, bytes, mode);
+    if written.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    written
+}
+
+fn write_and_publish(tmp: &Path, path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(mode);
     }
-    let mut file = options.open(&tmp)?;
+    let mut file = options.open(tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(tmp, fs::Permissions::from_mode(mode))?;
     }
     let _ = mode;
-    fs::rename(&tmp, path)?;
+    fs::rename(tmp, path)?;
+    // The new name survives a power cut only once its directory is on disk. Not every filesystem
+    // can do that (network mounts).
+    #[cfg(unix)]
+    if let Some(Ok(dir)) = path.parent().map(fs::File::open) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -752,6 +774,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Two processes write the same file: each write is whole, and neither touches what the other has
+    /// not published yet.
+    #[test]
+    fn concurrent_writers_do_not_share_a_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("guide-pki-yaz-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("arsiv.jsonl");
+        std::thread::scope(|scope| {
+            for writer in 0..4u8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        write_file(path, &vec![writer; 200_000], 0o600).unwrap();
+                        let seen = fs::read(path).unwrap();
+                        assert!(seen.len() == 200_000 && seen.iter().all(|b| *b == seen[0]));
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing left behind");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

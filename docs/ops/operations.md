@@ -31,7 +31,10 @@ günlüğe `system clock jumped` yazılır. İki durumda devreye girer:
 Aynı dosya sayesinde makine yeniden başlatılmadıkça sıçramayı yeni süreçler de görür: `guide-edge` servisini yeniden başlatmak bekçiyi kaldırmaz,
 elle çalıştırılan `guide:cleanup` da hiçbir şey silmez, dosyanın adını yazar ve 1 ile çıkar.
 
-1. `timedatectl` ile saati ve NTP'yi düzeltin.
+**Önce saati düzeltin.** Makine yeniden başladıktan sonra ileride olan bir saat, uzun süre kapalı kalmış bir düğümden ayırt edilemez ve doğru kabul
+edilir; süresi dolmamış içerik silinebilir. Bu durumda günlüğe `the clock is ahead of the last time this node saw` uyarısı yazılır.
+
+1. `timedatectl` ile saati ve NTP'yi düzeltin. Saat yanlışken makineyi yeniden başlatmayın.
 2. Hazır ucuna yeniden bakın. Saat düzelince bekçi kendiliğinden kalkar.
 3. Hâlâ 503 ise ve **saatin doğru olduğundan eminseniz** kayıtlı saat yanlıştır (ör. saat uzun süre yanlış kalmış, şimdi düzeltilmiştir):
    `sudo rm /var/lib/guide/clock-last-seen`. Sunucu o anki saati doğru kabul eder; yeniden başlatma gerekmez.
@@ -111,11 +114,11 @@ Loglar dosya içeriği, parola, belirteç veya anahtar içermez ([data-inventory
 - 0.1.2 ve sonrasında `GUIDE_LDAP_USER_FILTER` girişte olduğu gibi eşitlemede de uygulanır. **Süzgecin ya da grubun dışında kalan hesap eşitlemede kapanır**,
   oturumları biter ve açık aktarımları düşer. Süzgeci değiştirmeden önce kimleri dışarıda bıraktığına dizinde bakın.
 - Dizine dönen kişinin hesabı sonraki eşitlemede açılır. Yöneticinin panelden kilitlediği hesap kilitli kalır.
+- Grubun bir üyesinin kimliği, adı ya da grubu okunamıyorsa (servis hesabının okuma izni eksik) o eşitlemede listede görünmeyen hesaplar **kapatılmaz**. Panel
+  "Bazı grup üyelerinin bilgisi okunamadı" der, `ldap` ölçümünde son hata `ldap_sync_incomplete` olur. İzni düzeltip yeniden eşitleyin. Dizinde kapalı görünen hesap yine kapanır.
 - Aynı anda tek eşitleme çalışır. Süren varken ikinci istek 409 `ldap_sync_running` alır; bitmesini bekleyin.
 
 ## Yönetici parolası
-- Grubun bir üyesinin kimliği, adı ya da grubu okunamıyorsa (servis hesabının okuma izni eksik) o eşitlemede listede görünmeyen hesaplar **kapatılmaz**. Panel
-  "Bazı grup üyelerinin bilgisi okunamadı" der, `ldap` ölçümünde son hata `ldap_sync_incomplete` olur. İzni düzeltip yeniden eşitleyin. Dizinde kapalı görünen hesap yine kapanır.
 
 Tek yönetici parolasını yitirirse düğümün konsolundan yenisi verilir (0.1.2 ve sonrası): `ge admin:set-password --username admin`.
 Komut parolayı sorar, işlemi denetim izine yazar ve o yöneticinin açık oturumlarını kapatır. Dizin hesabının parolası dizinde değişir.
@@ -152,12 +155,12 @@ yazar; 7 günden sonra her gün yazar. Yönetici sertifikasının bitişi yalnı
   sunucuda değil istemcide başlar, bu yüzden 0.1.1 sunucusuyla da çalışır. Yanıt yolda kaybolursa sonraki girişte tamamlanır.
 - **Süresi biten cihaz** hiçbir sürümde kendiliğinden dönemez. Panelden yeni kayıt kodu verilir, cihaz
   yeniden kaydolur ve parmak izi karşılaştırılarak onaylanır. Komut satırında: `guide enroll --reenroll --code …`.
+  Süre açık bir bağlantı sürerken dolarsa sunucu isteği 401 `certificate_expired` ile reddeder ve bağlantıyı kapatır.
 
 0.1.1 kullanan kurum her cihazın onay tarihini not eder ve 90 gün dolmadan istemcileri yükseltir.
 
 ### Ara CA yenileme
 
-  Süre açık bir bağlantı sürerken dolarsa sunucu isteği 401 `certificate_expired` ile reddeder ve bağlantıyı kapatır.
 **Sürüm koşulu:** Bu adımları CA makinesindeki `guide-edge` 0.1.2 ya da daha yeniyse uygulayın. 0.1.1 ve öncesi
 her ara CA'ya aynı adı verir. Aynı adlı yeni ara CA kurulunca **önceden kayıtlı bütün cihazlar TLS bağlantısında reddedilir**
 ve hepsinin yeniden kaydolması gerekir. 0.1.1 ile ara CA'yı değiştirmeyin, önce sürümü yükseltin.
@@ -294,6 +297,7 @@ kapanışıyla** arşivler: önce `audit.period.close` olayı ve bir kontrol nok
 `/var/lib/guide/audit-archive/period-<ilk>-<son>.jsonl` dosyasına `fsync` ile yazılır, dönem kaydı
 (son seq, son özet, arşiv SHA-256) denetim anahtarıyla imzalanır ve ancak ondan sonra satırlar
 silinir. Kalan zincir dönemin son özetine bağlanır; `audit:verify` bunu `archivedTo` alanıyla
-gösterir. Arşiv dosyaları da düğüm dışına (ör. `/mnt/guide-audit/archive/`) kopyalanmalıdır.
+gösterir. Satırları doğrulamadan geçmeyen dönem **kapatılmaz**: günlüğe `audit period not closed` yazılır ve `audit:verify`
+sorunu göstermeye devam eder. Aynı adda farklı bir arşiv varsa (ör. geri yüklemeden sonra) `onceki-<zaman>-period-…` adıyla saklanır. Arşiv dosyaları da düğüm dışına (ör. `/mnt/guide-audit/archive/`) kopyalanmalıdır.
 `ops/backup.sh` onları yedek anahtarıyla şifreli paketler (`backup-restore.md`).
 Süreler ve gerekçe: `docs/security/retention.md`.
