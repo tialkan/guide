@@ -368,8 +368,9 @@ pub struct Recovery {
 }
 
 /// Two `Guide`s in one process may share a store (a session being replaced), and not every
-/// platform has file locks, so access within the process is serialized for all stores.
-static IO: Mutex<()> = Mutex::new(());
+/// platform has file locks, so access within the process is serialized for all stores. Holds the
+/// hashes of the keys erased by this process: a store opened before that must not write again.
+static IO: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Superseded lines worth a rewrite: at least this many and a quarter of the file.
 const COMPACT_MIN_LINES: usize = 64;
@@ -485,6 +486,16 @@ impl LocalStore {
         Ok(a)
     }
 
+    /// Delete the key from the KeyStore. Whoever still holds a store opened with it gets an error
+    /// from `append`: its records would make a new, unreadable file.
+    pub(crate) fn erase_key(store: &dyn KeyStore) -> Result<()> {
+        let mut erased = IO.lock().unwrap_or_else(|p| p.into_inner());
+        let key = store.get(ITEM_LOCAL_STORE).ok().flatten();
+        store.delete(ITEM_LOCAL_STORE)?;
+        erased.extend(key.map(|k| guide_crypto::sha256_b64(&k)));
+        Ok(())
+    }
+
     pub fn with_key(path: PathBuf, key: Zeroizing<[u8; 32]>) -> Self {
         Self {
             path,
@@ -532,6 +543,7 @@ impl LocalStore {
         if !kept.is_empty() {
             kept.push(b'\n');
         }
+        old.forget_cursors();
         // The file first: a new key never meets records of the old one.
         if path.exists() {
             write_atomic(path, &kept)?;
@@ -595,7 +607,10 @@ impl LocalStore {
             buf.push_str(&self.seal(r)?);
             buf.push('\n');
         }
-        let _io = IO.lock().unwrap_or_else(|p| p.into_inner());
+        let erased = IO.lock().unwrap_or_else(|p| p.into_inner());
+        if erased.contains(&guide_crypto::sha256_b64(&self.key[..])) {
+            return Err(ClientError::State("yerel geçmiş bu sırada silindi".into()));
+        }
         let _file = self.lock_file()?;
         // Not in append mode: Windows does not let such a handle cut the file.
         let mut f = open_private_rw(&self.path)?;
@@ -613,6 +628,7 @@ impl LocalStore {
         }
         let good = self.without_bad_last_line(&mut f, keep)?;
         if good < keep {
+            self.forget_cursors();
             f.set_len(good)?;
             keep = good;
         }
@@ -632,6 +648,12 @@ impl LocalStore {
             });
         }
         Ok(())
+    }
+
+    /// Records were lost, maybe messages the cursors stand behind: let the edge send everything
+    /// it still has once more.
+    fn forget_cursors(&self) {
+        let _ = std::fs::remove_file(crate::messaging::cursors_path(&self.path));
     }
 
     /// Where the next record goes in a file of `len` bytes that ends in a newline: before the last

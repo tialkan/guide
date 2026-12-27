@@ -609,6 +609,7 @@ pub async fn sync_conversation<A: MessageApi>(
     } else {
         BTreeMap::new()
     };
+    let known = !cursors.is_empty();
     let start = cursors.get(&conv).cloned();
     let mut after = start.clone();
     let mut all = SyncReport::default();
@@ -629,7 +630,10 @@ pub async fn sync_conversation<A: MessageApi>(
             break;
         }
     }
+    // Gone since they were read: records were lost or erased, and with them what the cursors mean.
+    let forgotten = known && !path.exists();
     if after != start
+        && !forgotten
         && let Some(c) = after
     {
         cursors.insert(conv, c);
@@ -1336,6 +1340,40 @@ mod tests {
         std::fs::remove_file(local.path()).unwrap();
         let r = sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
         assert_eq!(r.new_messages.len(), n + 1);
+    }
+
+    /// The cursor stands behind messages that a damaged store has lost, and the edge does not
+    /// send acknowledged messages again.
+    #[tokio::test]
+    async fn messages_lost_with_a_damaged_store_are_pulled_again() {
+        use crate::keystore::{ITEM_LOCAL_STORE, KeyStore, mem::MemKeyStore};
+        let w = world();
+        let fe = edge(&w, vec![]);
+        let bob = me(&w.bob);
+        for (tag, damaged, recover) in [("ilk", 0, true), ("son", 2, false)] {
+            let dir = w.dir.join(tag);
+            let local = store(&dir);
+            let tp = dir.join("trust.json");
+            *fe.stored.lock().unwrap() = letters(&w, fe.conv, 0, 3);
+            sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+            let text = std::fs::read_to_string(local.path()).unwrap();
+            let mut lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 3);
+            lines[damaged] = "bozuk";
+            std::fs::write(local.path(), lines.join("\n") + "\n").unwrap();
+            if recover {
+                let ks = MemKeyStore::default();
+                ks.put(ITEM_LOCAL_STORE, &[3u8; 32]).unwrap();
+                assert_eq!(LocalStore::recover(local.path(), &ks).unwrap().skipped, 1);
+            } else {
+                // The next message cuts the damaged line off; the cursor is held in memory then.
+                fe.stored.lock().unwrap().extend(letters(&w, fe.conv, 3, 1));
+                sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+            }
+            sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+            let all = fe.stored.lock().unwrap().len();
+            assert_eq!(local.load().unwrap().conversation(fe.conv).len(), all, "{tag}");
+        }
     }
 
     #[tokio::test]

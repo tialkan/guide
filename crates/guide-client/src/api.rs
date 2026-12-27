@@ -6,6 +6,7 @@
 //! single-flighted through one async mutex.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -170,6 +171,8 @@ pub struct ApiClient {
     tokens: Mutex<Option<Session>>,
     refresh_sink: Option<RefreshSink>,
     refresh_source: Option<RefreshSource>,
+    /// From the start of `logout` to the next login: no refresh stores its token.
+    signed_out: AtomicBool,
     /// End of the presented client certificate, Unix seconds.
     cert_ends: Option<i64>,
     max_attempts: u32,
@@ -226,6 +229,7 @@ impl ApiClient {
             tokens: Mutex::new(None),
             refresh_sink: None,
             refresh_source: None,
+            signed_out: AtomicBool::new(false),
             cert_ends: None,
             max_attempts: 6,
         })
@@ -318,7 +322,9 @@ impl ApiClient {
             Ok((_, b)) => {
                 let pair: TokenPair = decode(&b)?;
                 let access = pair.access_token.clone();
-                if let Some(s) = &self.refresh_sink {
+                if let Some(s) = &self.refresh_sink
+                    && !self.signed_out.load(Ordering::SeqCst)
+                {
                     s(Some(&pair.refresh_token));
                 }
                 *g = Some(Session::new(pair));
@@ -542,13 +548,20 @@ impl ApiClient {
                 false,
             )
             .await?;
+        self.signed_out.store(false, Ordering::SeqCst);
         if let Some(s) = &self.refresh_sink {
             s(Some(&pair.refresh_token));
         }
         *self.tokens.lock().await = Some(Session::new(pair.clone()));
         Ok(pair)
     }
+    /// The stored refresh token goes first: the caller may give up waiting for the edge, and a
+    /// request still under way must not store a new one afterwards.
     pub async fn logout(&self) -> Result<()> {
+        self.signed_out.store(true, Ordering::SeqCst);
+        if let Some(s) = &self.refresh_sink {
+            s(None);
+        }
         let res = if self.tokens.lock().await.is_some() {
             self.call(Method::POST, paths::LOGOUT, Body::None, true, None, None)
                 .await

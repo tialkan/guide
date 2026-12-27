@@ -329,7 +329,7 @@ async fn the_journal_forgets_the_name_of_a_delivered_file() {
         ..e.entry(Stage::ReceiptSent)
     })
     .unwrap();
-    e.guide.retire_delivered().await;
+    e.guide.retire_delivered();
     let raw = std::fs::read_to_string(e.guide.profile.journal_path()).unwrap();
     assert!(raw.contains(&e.id.to_string()));
     for word in ["bordro", "maa", "/dest", "abab"] {
@@ -518,4 +518,145 @@ async fn a_refresh_token_the_key_store_refused_is_not_lost() {
     t.save(Some("R3"));
     t.save(None);
     assert_eq!((t.load(), saved()), (None, None));
+}
+
+/// A download the user started may take an hour; after a reconnect the event pump has to start
+/// all the same.
+#[tokio::test]
+async fn a_running_download_does_not_hold_up_a_reconnect() {
+    let e = Edge::new().await;
+    let download = e.guide.journal_lock.lock().await;
+    let ready = tokio::time::timeout(Duration::from_secs(20), e.guide.backlog(None)).await;
+    assert!(ready.is_ok());
+    drop(download);
+}
+
+/// The history is erased while a receipt is being fetched.
+#[tokio::test]
+async fn a_receipt_check_brings_no_erased_record_back() {
+    let e = Edge::new().await;
+    let done = TransferView {
+        state: TransferState::Delivered,
+        ..e.view()
+    };
+    let line = format!("GET /transfers/{}/receipt", e.id);
+    let r = crate::recv::make_receipt(&key("recipient"), &e.f.env, e.f.rdev, "2026-12-16T10:00:00Z".into()).unwrap();
+    let r = json!({"transferId": e.id, "state": "DELIVERED", "receipt": r, "receivedAt": "2026-12-16T10:00:00Z", "keyVersion": 1});
+    e.on(&line, 200, r);
+    let sent = TransferMeta {
+        peer_device_id: Some(e.f.rdev),
+        envelope_hash: Some(e.f.env.envelope_hash.clone()),
+        recipient_sign_key: Some(key("recipient").sign_public_b64()),
+        ..TransferMeta::new(e.id, LocalDirection::Out, "a.txt".into(), "2026-12-16T10:00:00Z".into())
+    };
+    e.guide.record_transfer(sent).unwrap();
+    let wipe = async {
+        while !e.asked(&line) {
+            tokio::task::yield_now().await;
+        }
+        e.guide.wipe_local_messages(false).await.unwrap();
+    };
+    tokio::join!(e.guide.verify_receipts(std::slice::from_ref(&done)), wipe);
+    assert!(e.guide.local_state().unwrap().transfers.is_empty());
+}
+
+/// Unfinished downloads lie decrypted in the download folder, and only the journal knows them.
+#[tokio::test]
+async fn wiping_removes_unfinished_plaintext_and_keeps_saved_files() {
+    let e = Edge::new().await;
+    let part = |id: Uuid| e.f.dest.join(format!(".guide-{id}.part"));
+    let (half, saved) = (Uuid::new_v4(), Uuid::new_v4());
+    let kept = e.f.dest.join("a.txt");
+    for p in [part(half), part(e.id), kept.clone()] {
+        std::fs::write(p, b"gizli").unwrap();
+    }
+    let mut j = e.guide.journal().unwrap();
+    for entry in [
+        JournalEntry {
+            transfer_id: half,
+            ..e.entry(Stage::Downloading)
+        },
+        JournalEntry {
+            temp_path: Some(part(e.id)),
+            final_path: Some(e.f.dest.join("b.txt")),
+            ..e.entry(Stage::Verified)
+        },
+        JournalEntry {
+            transfer_id: saved,
+            final_path: Some(kept.clone()),
+            ..e.entry(Stage::Published)
+        },
+    ] {
+        j.put(entry).unwrap();
+    }
+    e.guide.wipe_local_messages(false).await.unwrap();
+    assert_eq!(names_in(&e.f.dest), ["a.txt"]);
+}
+
+/// Something of an older session still runs when the history is erased.
+#[tokio::test]
+async fn a_store_opened_before_the_history_was_erased_writes_no_more() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let sent = || TransferMeta::new(Uuid::new_v4(), LocalDirection::Out, "a".into(), now_rfc3339());
+    let old = g.local_store().unwrap();
+    old.append(&[LocalRecord::Transfer(sent())]).unwrap();
+    g.wipe_local_messages(false).await.unwrap();
+    assert!(old.append(&[LocalRecord::Transfer(sent())]).is_err());
+    assert!(!g.profile.local_store_path().exists());
+    g.record_transfer(sent()).unwrap();
+    assert_eq!(g.local_state().unwrap().transfers.len(), 1);
+}
+
+/// The edge was out of reach at sign-out, and a request from before it is still under way.
+#[tokio::test]
+async fn a_late_refresh_does_not_bring_the_session_back() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let told = tokio::time::timeout(Duration::ZERO, g.logout()).await;
+    assert!(told.is_err());
+    g.store.delete(ITEM_REFRESH).unwrap();
+    let _ = g.api.refresh_now("").await;
+    assert!(g.store.get(ITEM_REFRESH).unwrap().is_none());
+    // Signed in again on the same object: that session is kept.
+    let pair = json!({"accessToken": "b", "refreshToken": "N", "accessExpiresAt": "2099-01-01T00:00:00Z", "refreshExpiresAt": "2099-01-01T00:00:00Z"});
+    e.on("POST /auth/login", 200, pair);
+    g.api.login("bob", "x").await.unwrap();
+    assert_eq!(g.store.get(ITEM_REFRESH).unwrap().unwrap()[..], b"N"[..]);
+    g.api.refresh_now("b").await.unwrap();
+    assert_eq!(g.store.get(ITEM_REFRESH).unwrap().unwrap()[..], b"R"[..]);
+}
+
+/// The connection came back while the send itself still held the transfer, and then the send
+/// failed. The app has told the user that the upload goes on by itself.
+#[tokio::test]
+async fn an_upload_that_was_busy_at_the_reconnect_is_looked_at_again() {
+    let e = Edge::new().await;
+    let dir = e.guide.profile.send_spool(e.id);
+    std::fs::rename(&e.f.spool, &dir).unwrap();
+    let driver = driver_of(&dir);
+    let send = driver.lock().await;
+    let online = tokio::sync::Notify::new();
+    online.notify_one();
+    let line = format!("GET /transfers/{}", e.id);
+    let later = async {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        drop(send);
+        tokio::time::pause();
+        tokio::time::advance(UPLOAD_RETRY + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        for _ in 0..100 {
+            if e.asked(&line) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    tokio::select! {
+        never = e.guide.resume_uploads(&online) => match never {},
+        seen = later => assert!(seen),
+    }
 }

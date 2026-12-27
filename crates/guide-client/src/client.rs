@@ -15,8 +15,8 @@ use crate::error::{ClientError, PendingTrust, Result};
 use crate::fsutil::now_rfc3339;
 use crate::journal::{Journal, JournalEntry, Stage};
 use crate::keystore::{
-    ITEM_DEVICE_KEYS, ITEM_DEVICE_KEYS_PREVIOUS, ITEM_ENROLLMENT_ID, ITEM_LOCAL_STORE, ITEM_POLL_SECRET, ITEM_REFRESH,
-    ITEM_TLS_CSR_NEXT, ITEM_TLS_KEY, ITEM_TLS_KEY_NEXT, KeyStore,
+    ITEM_DEVICE_KEYS, ITEM_DEVICE_KEYS_PREVIOUS, ITEM_ENROLLMENT_ID, ITEM_POLL_SECRET, ITEM_REFRESH, ITEM_TLS_CSR_NEXT,
+    ITEM_TLS_KEY, ITEM_TLS_KEY_NEXT, KeyStore,
 };
 use crate::localstore::{
     LocalDirection, LocalRecord, LocalState, LocalStore, ReceiptCheck, Recovery, SenderTrust, StoredMessage,
@@ -1257,9 +1257,16 @@ impl Guide {
             let _ = self.close_cut_shares().await;
             for (id, dir) in self.send_spools() {
                 let driver = driver_of(&dir);
-                // Being sealed or uploaded by the send itself.
-                let Ok(_g) = driver.try_lock() else { continue };
-                if sealing_alive(&dir) || !spool::envelope_path(&dir).exists() {
+                // Being sealed or uploaded by the send itself, which may still fail: look again.
+                let Ok(_g) = driver.try_lock() else {
+                    again = true;
+                    continue;
+                };
+                if sealing_alive(&dir) {
+                    again = true;
+                    continue;
+                }
+                if !spool::envelope_path(&dir).exists() {
                     continue;
                 }
                 again |= self.drive(id, &dir).await.is_err_and(|e| e.is_retryable());
@@ -1524,9 +1531,10 @@ impl Guide {
         }
     }
 
-    /// Journals written up to v0.1.1 name every file ever received.
-    async fn retire_delivered(&self) {
-        let _g = self.journal_lock.lock().await;
+    /// Journals written up to v0.1.1 name every file ever received. Left for the next time while a
+    /// download holds the journal: the event pump must not wait for it.
+    fn retire_delivered(&self) {
+        let Ok(_g) = self.journal_lock.try_lock() else { return };
         let Ok(mut journal) = self.journal() else { return };
         let mut changed = false;
         for e in journal.entries.values_mut() {
@@ -2128,7 +2136,7 @@ impl Guide {
     /// Resume all unfinished receive journal entries and sender spools.
     pub async fn resume(&self) -> Vec<(Uuid, Result<String>)> {
         let mut out = vec![];
-        self.retire_delivered().await;
+        self.retire_delivered();
         if let Ok(j) = self.journal() {
             for e in j.pending() {
                 let id = e.transfer_id;
@@ -2422,7 +2430,7 @@ impl Guide {
         let _ = self.sync_messages().await;
         let _ = self.close_cut_shares().await;
         let _ = self.close_unprepared().await;
-        self.retire_delivered().await;
+        self.retire_delivered();
         self.verify_waiting_receipts().await;
         let mut work: std::collections::VecDeque<Work> = self
             .journal()
@@ -2583,15 +2591,22 @@ impl Guide {
     }
 
     /// Erase the message history and transfer records of this device. The key goes first: whatever
-    /// a failure (or the storage hardware) leaves of the files is unreadable from then on. Confirmed
-    /// devices stay unless `forget_devices`. Nothing changes on the edge, and unfinished transfers
-    /// cannot be continued afterwards.
+    /// a failure (or the storage hardware) leaves of the files is unreadable from then on. The
+    /// plaintext of unfinished downloads goes too, saved files stay. Confirmed devices stay unless
+    /// `forget_devices`. Nothing changes on the edge, and unfinished transfers cannot be continued
+    /// afterwards.
     pub async fn wipe_local_messages(&self, forget_devices: bool) -> Result<()> {
         let _journal = self.journal_lock.lock().await;
         let _messages = self.msg_lock.lock().await;
         let mut open = self.local.lock().unwrap_or_else(|p| p.into_inner());
-        self.store.delete(ITEM_LOCAL_STORE)?;
+        LocalStore::erase_key(&*self.store)?;
         *open = None;
+        if let Ok(mut journal) = self.journal() {
+            let unfinished: Vec<Uuid> = journal.pending().iter().map(|e| e.transfer_id).collect();
+            for id in unfinished {
+                let _ = self.forget_receive(&mut journal, id);
+            }
+        }
         let mut files = vec![
             self.profile.local_store_path(),
             self.profile.cursors_path(),
@@ -2677,10 +2692,8 @@ impl Guide {
             } else {
                 ReceiptCheck::Invalid
             };
-            let _ = self.record_transfer(TransferMeta {
-                receipt: Some(check),
-                ..m.clone()
-            });
+            // The record as it is now: it may have changed or been erased during the request.
+            let _ = self.update_transfer(v.transfer_id, |m| m.receipt = Some(check));
         }
     }
 
