@@ -237,6 +237,18 @@ async fn the_sender_of_a_waiting_file_is_known_before_the_download() {
     store.save(&e.guide.profile.trust_path()).unwrap();
     assert_eq!(standing().await, SenderTrust::Known);
     assert!(e.guide.incoming_trust(e.id).await.unwrap().is_none());
+    // Approved while the directory is silent: no made-up name is recorded, or the real one would
+    // look like a change later.
+    e.on(
+        "GET /directory",
+        503,
+        json!({"code": "x", "requestId": "r", "retryable": false}),
+    );
+    std::fs::remove_file(e.guide.profile.trust_path()).unwrap();
+    let yes = [(h.sender_device_id, key("sender").fingerprint())];
+    e.guide.check_sender(&h, &yes).await.unwrap();
+    let store = TrustStore::load(&e.guide.profile.trust_path()).unwrap();
+    assert_eq!(store.devices[&h.sender_device_id].name, None);
     // The same device in someone else's name.
     let mut store = TrustStore::default();
     store.confirm(&DirectoryEntry {
@@ -358,8 +370,35 @@ async fn wiping_leaves_no_history_and_keeps_confirmed_devices() {
     std::fs::write(g.profile.local_store_path(), copy).unwrap();
     let left = LocalStore::open(g.profile.local_store_path(), &*g.store).and_then(|s| s.load());
     assert!(left.is_err() || left.unwrap().transfers.is_empty());
+    std::fs::remove_dir_all(g.profile.tmp_dir()).unwrap();
     g.wipe_local_messages(true).await.unwrap();
     assert!(!g.profile.trust_path().exists());
+}
+
+#[tokio::test]
+async fn unverifiable_messages_are_counted() {
+    let e = Edge::new().await;
+    assert_eq!(e.guide.failed_message_count().unwrap(), 0);
+    let failed = LocalRecord::Failed {
+        message_id: Uuid::new_v4(),
+        code: "OWN_KEY_MISMATCH".into(),
+    };
+    e.guide.local_store().unwrap().append(&[failed]).unwrap();
+    assert_eq!(e.guide.failed_message_count().unwrap(), 1);
+}
+
+/// A laptop on a guest network: `watch` waits for the way back instead of ending.
+#[tokio::test]
+async fn watch_outlasts_a_refused_address() {
+    let e = Edge::new().await;
+    let refused = json!({"code": "address_not_allowed", "requestId": "r", "retryable": false});
+    e.on("POST /auth/refresh", 403, refused);
+    let wait = tokio::time::timeout(Duration::from_secs(4), e.guide.watch(None)).await;
+    assert!(wait.is_err(), "{wait:?}");
+    let ended = json!({"code": "session_ended", "requestId": "r", "retryable": false});
+    e.on("POST /auth/refresh", 401, ended);
+    let end = tokio::time::timeout(Duration::from_secs(10), e.guide.watch(None)).await;
+    assert!(end.unwrap().unwrap_err().ends_session());
 }
 
 /// Refuses the next `n` writes.

@@ -1605,15 +1605,18 @@ impl Guide {
         })
     }
 
-    async fn name_sender(&self, e: &mut DirectoryEntry) {
+    /// Fill in the names for the screen. `false`: not listed, the names are placeholders.
+    async fn name_sender(&self, e: &mut DirectoryEntry) -> bool {
         let listed = self.api.directory().await.unwrap_or_default();
         let listed = listed
             .into_iter()
             .find(|l| l.device_id == e.device_id && l.user_id == e.user_id);
+        let found = listed.is_some();
         (e.display_name, e.device_name) = listed.map_or_else(
             || ("Gönderen".into(), "dizinde olmayan cihaz".into()),
             |l| (l.display_name, l.device_name),
         );
+        found
     }
 
     /// The sender's signing key, compared with the trust store like the key of a message: a
@@ -1635,7 +1638,9 @@ impl Guide {
                 // A file sealed under an older key must not take the place of a newer confirmed one.
                 let held = store.devices.get(&entry.device_id);
                 if held.is_none_or(|t| t.key_version <= entry.key_version) {
-                    self.name_sender(&mut entry).await;
+                    if !self.name_sender(&mut entry).await {
+                        entry.display_name.clear();
+                    }
                     store.confirm(&entry);
                     store.save(&path)?;
                 }
@@ -2315,7 +2320,14 @@ impl Guide {
             }
             .await;
             match res {
-                Err(e) if !(e.is_retryable() || matches!(e, ClientError::Network(_))) => return Err(e),
+                // On a network the institution does not allow: the session waits for the way back.
+                Err(e)
+                    if !(e.is_retryable()
+                        || matches!(e, ClientError::Network(_))
+                        || e.is_api_code("address_not_allowed")) =>
+                {
+                    return Err(e);
+                }
                 _ => {}
             }
             let mut d = backoff::delay(attempt);
@@ -2549,7 +2561,10 @@ impl Guide {
                 _ => {}
             }
         }
-        std::fs::remove_dir_all(self.profile.tmp_dir())?;
+        match std::fs::remove_dir_all(self.profile.tmp_dir()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         Ok(crate::fsutil::private_dir(&self.profile.tmp_dir())?)
     }
 
@@ -2761,7 +2776,8 @@ impl Guide {
                 title: Some(title.into()),
             })
             .await?;
-        self.note_peers(|p| p.founded(v.conversation_id, me, &members))?;
+        // The group exists by now; an error here would only make the user found it twice.
+        let _ = self.note_peers(|p| p.founded(v.conversation_id, me, &members));
         Ok(v)
     }
 
