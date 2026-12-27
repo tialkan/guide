@@ -11,13 +11,15 @@
 //!   enroll --clients D --profile P --user U --code C --password-file F   (cihaz tarafı, CSR)
 //!   setup --clients D --users a,b,c                                     (yönetici + cihaz, tek süreç)
 //!   agent send|receive|watch|reject|status --clients D --profile P [--p2p] ...
-//!   bench ...  (bkz. bench.rs)
+//!   bench ... | summarize --run D | soak-memory --run D   (bkz. bench.rs)
+//!   evidence ...  (bkz. evidence.rs)
 //!   t17 ...    (bkz. t17.rs)
 
 #[path = "../../system/src/keystore.rs"]
 mod keystore;
 
 mod bench;
+mod evidence;
 mod t17;
 
 use std::io::Write;
@@ -524,6 +526,9 @@ async fn run(args: &[String]) -> R<()> {
         }
         "agent" => agent(rest).await?,
         "bench" => bench::run(rest).await?,
+        "summarize" => bench::summarize_recorded(rest)?,
+        "soak-memory" => bench::soak_memory(rest)?,
+        "evidence" => evidence::run(rest)?,
         "t17" => t17::run(rest).await?,
         _ => return Err(format!("bilinmeyen komut {cmd:?}")),
     }
