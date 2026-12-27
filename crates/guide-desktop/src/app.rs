@@ -2771,6 +2771,9 @@ mod tests {
                     },
                     status: TrustStatus::Changed,
                     stored: Some("eski".into()),
+                    stored_name: None,
+                    known_devices_of_user: 0,
+                    new_member: false,
                 },
                 err: UiError::msg("parmak izi değişti"),
             });

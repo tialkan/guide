@@ -521,6 +521,9 @@ mod tests {
                 },
                 status: guide_client::TrustStatus::Changed,
                 stored: Some("a".into()),
+                stored_name: None,
+                known_devices_of_user: 0,
+                new_member: false,
             })),
             ClientError::DevicePending {
                 request_id: String::new(),
@@ -590,6 +593,7 @@ mod tests {
             recipient_devices: 4,
             read_users: 0,
             recipient_users: 3,
+            sender_fingerprint: None,
         };
         assert_eq!(message_status(&m).0, "message-delivered-partial");
         m.delivered_devices = 0;

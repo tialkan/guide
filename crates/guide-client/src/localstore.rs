@@ -73,6 +73,9 @@ pub struct StoredMessage {
     pub read_users: u64,
     #[serde(default)]
     pub recipient_users: u64,
+    /// Fingerprint of the key that signed the message (absent in records up to v0.1.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_fingerprint: Option<String>,
 }
 
 /// What an outgoing bubble shows: one tick, two ticks, two coloured ticks.
@@ -118,6 +121,51 @@ pub struct TransferMeta {
     pub peer_device_id: Option<Uuid>,
     pub conversation_id: Option<Uuid>,
     pub recorded_at: String,
+    // The fields below are absent in records up to v0.1.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// Outgoing: what the recipient's receipt has to name, and the key it has to be signed with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_sign_key: Option<String>,
+    /// Outgoing: the receipt as checked on this device. `None`: not checked (yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ReceiptCheck>,
+    /// Incoming: where the file was saved, and its SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hash: Option<String>,
+}
+
+/// Result of checking the recipient's signed delivery receipt on the sending device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReceiptCheck {
+    Verified,
+    /// The edge says delivered, but its receipt is not one of the recipient's device.
+    Invalid,
+}
+
+impl TransferMeta {
+    pub fn new(transfer_id: Uuid, direction: LocalDirection, file_name: String, recorded_at: String) -> Self {
+        Self {
+            transfer_id,
+            direction,
+            file_name,
+            peer_name: None,
+            peer_device_id: None,
+            conversation_id: None,
+            recorded_at,
+            size_bytes: None,
+            envelope_hash: None,
+            recipient_sign_key: None,
+            receipt: None,
+            saved_path: None,
+            file_hash: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -542,6 +590,7 @@ mod tests {
             recipient_devices: 3,
             read_users: 0,
             recipient_users: 0,
+            sender_fingerprint: None,
         }
     }
 
@@ -638,15 +687,12 @@ mod tests {
                 read_users: i % 3,
                 recipient_users: 2,
             });
-            recs.push(LocalRecord::Transfer(TransferMeta {
-                transfer_id: conv,
-                direction: LocalDirection::In,
-                file_name: format!("{i}.txt"),
-                peer_name: None,
-                peer_device_id: None,
-                conversation_id: None,
-                recorded_at: at,
-            }));
+            recs.push(LocalRecord::Transfer(TransferMeta::new(
+                conv,
+                LocalDirection::In,
+                format!("{i}.txt"),
+                at,
+            )));
         }
         s.append(&recs).unwrap();
         let st = s.load().unwrap();
@@ -785,13 +831,14 @@ mod tests {
                 total: 3,
             },
             LocalRecord::Transfer(TransferMeta {
-                transfer_id: tid,
-                direction: LocalDirection::Out,
-                file_name: "maaş-bordrosu.pdf".into(),
                 peer_name: Some("Ayşe".into()),
-                peer_device_id: None,
                 conversation_id: Some(conv),
-                recorded_at: "2026-12-16T10:00:00Z".into(),
+                ..TransferMeta::new(
+                    tid,
+                    LocalDirection::Out,
+                    "maaş-bordrosu.pdf".into(),
+                    "2026-12-16T10:00:00Z".into(),
+                )
             }),
         ])
         .unwrap();

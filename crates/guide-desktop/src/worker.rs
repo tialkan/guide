@@ -589,10 +589,7 @@ async fn refresh(g: &Guide, o: &Out) {
     let outbox = g.outbox().await;
     match (inbox, outbox) {
         (Ok(inbox), Ok(outbox)) => {
-            let journal = g
-                .journal()
-                .map(|j| j.entries.into_values().collect())
-                .unwrap_or_default();
+            let journal = g.received().unwrap_or_default();
             o.emit(Evt::Lists { inbox, outbox, journal });
             if let Ok(st) = g.local_state() {
                 o.emit(Evt::TransferMeta(st.transfers.into_values().collect()));

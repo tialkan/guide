@@ -17,13 +17,23 @@ pub enum Surface {
 pub struct PendingTrust {
     pub entry: guide_contracts::DirectoryEntry,
     pub status: crate::profile::TrustStatus,
-    /// Previously confirmed fingerprint when `status == Changed`.
+    /// Previously confirmed fingerprint when `status == Changed`. Equal to the current one when
+    /// the device itself is the same but is now listed for another person (`stored_name`).
     pub stored: Option<String>,
+    /// The name the device was confirmed under, when that is known and differs from the one now
+    /// listed.
+    pub stored_name: Option<String>,
+    /// Other confirmed devices of the same user, counted from the local records: 0 is a first
+    /// meeting, more means a device was added to someone already known.
+    pub known_devices_of_user: usize,
+    /// The person joined the group after the user's last approval of its members. The device may
+    /// then have `status == Known`; it still has to be approved once.
+    pub new_member: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("edge hatası {status} {code} (istek {request_id})")]
+    #[error("kurum sunucusu hatası {status} {code} (istek {request_id})")]
     Api {
         status: u16,
         code: String,
@@ -53,7 +63,8 @@ pub enum ClientError {
     TooLarge { size: u64, max: u64 },
     #[error("yetersiz disk alanı: gereken {needed}, boş {free}")]
     NoSpace { needed: u64, free: u64 },
-    #[error("alıcı parmak izi değişti: kayıtlı {stored}, dizindeki {current}")]
+    /// The fingerprint, or the person the confirmed device belongs to, is not the confirmed one.
+    #[error("alıcının onaylı cihaz kaydı değişti: kayıtlı {stored}, dizindeki {current}")]
     FingerprintChanged {
         device_id: uuid::Uuid,
         stored: String,
@@ -69,6 +80,15 @@ pub enum ClientError {
         .0.stored.as_deref().unwrap_or("-"), .0.entry.fingerprint
     )]
     SenderKeyChanged(Box<PendingTrust>),
+    /// A direct chat lists a device of someone other than its two people.
+    #[error("birebir sohbete {name} adına bir cihaz eklenmiş")]
+    ForeignDevice { name: String },
+    /// Made by a newer client: neither damaged nor readable here.
+    #[error("içerik daha yeni bir GUIDE sürümüyle hazırlanmış")]
+    UnsupportedVersion,
+    /// The file is sealed to another key version than the one this device holds.
+    #[error("dosya bu cihazın {wanted} numaralı anahtarı için hazırlanmış, cihazdaki anahtar {held}")]
+    LocalKeyVersion { wanted: u32, held: u32 },
     /// The enrollment request went out and its answer never arrived: the code may be spent.
     #[error("kayıt isteğinin yanıtı alınamadı: {0}")]
     EnrollmentUnconfirmed(String),
@@ -138,6 +158,21 @@ impl ClientError {
         }
     }
 
+    /// The session is over and only a password login helps. The one list of session-end codes: a
+    /// refused network address, a wrong host name or any other reply leaves the session alone.
+    pub fn ends_session(&self) -> bool {
+        const CODES: [&str; 6] = [
+            "invalid_token",
+            "session_ended",
+            "refresh_reused",
+            "certificate_revoked",
+            // The user was disabled, or the device was revoked.
+            "user_inactive",
+            "device_not_allowed",
+        ];
+        matches!(self, Self::NotLoggedIn) || CODES.iter().any(|c| self.is_api_code(c))
+    }
+
     /// True for an edge error with this `code` (case-insensitive).
     pub fn is_api_code(&self, want: &str) -> bool {
         matches!(self, Self::Api { code, .. } if code.eq_ignore_ascii_case(want))
@@ -167,11 +202,11 @@ impl ClientError {
                 413 => "Dosya izin verilen boyutu (1 GB) aşıyor.",
                 422 => "Bütünlük doğrulaması başarısız. Yeni bir gönderim başlatın.",
                 429 => "Çok fazla istek. Biraz bekleyip yeniden deneyin.",
-                503 => "Edge geçici olarak hizmet veremiyor. Otomatik yeniden denenecek.",
-                507 => "Edge kuyruğunda yer yok. Daha sonra deneyin veya yöneticinize bildirin.",
-                _ => "Beklenmeyen edge yanıtı. İstek kimliğiyle yöneticinize başvurun.",
+                503 => "Kurum sunucusu geçici olarak hizmet veremiyor. Otomatik yeniden denenecek.",
+                507 => "Kurum sunucusunun kuyruğunda yer yok. Daha sonra deneyin veya yöneticinize bildirin.",
+                _ => "Kurum sunucusundan beklenmeyen yanıt geldi. İstek kimliğiyle yöneticinize başvurun.",
             },
-            Self::Network(_) => "Edge'e ulaşılamıyor. Ağ bağlantınızı ve edge adresini kontrol edin.",
+            Self::Network(_) => "Kurum sunucusuna ulaşılamıyor. Ağ bağlantınızı ve sunucu adresini kontrol edin.",
             Self::NotLoggedIn => "Önce `guide login` ile giriş yapın.",
             Self::Profile(_) => "Profili `guide init --edge <adres> --ca <yol>` ile kurun.",
             Self::KeyStoreUnavailable(_) => KEYSTORE_HELP,
@@ -193,6 +228,13 @@ impl ClientError {
             }
             Self::SenderKeyChanged(_) => {
                 "Dosya kaydedilmedi. Yeni parmak izini gönderenle ayrı kanaldan karşılaştırın, sonra `guide receive <id> --dir <dizin> --trust-new-key <parmak izi>` ile onaylayın."
+            }
+            Self::ForeignDevice { .. } => {
+                "Hiçbir şey gönderilmedi. Bu sohbette yalnız ikinizin cihazları olabilir. Yöneticinize haber verin."
+            }
+            Self::UnsupportedVersion => "GUIDE'ı güncelleyin ve yeniden deneyin. İçerik sunucuda bekliyor.",
+            Self::LocalKeyVersion { .. } => {
+                "Dosya sunucuda bekliyor. Göndericiden dosyayı yeniden göndermesini isteyin; sorun sürerse yöneticinize haber verin."
             }
             Self::EnrollmentUnconfirmed(_) => {
                 "Kayıt kodu kullanılmış olabilir. Yöneticinizden yeni kod isteyin ve kaydı yeni kodla yapın. Bu cihaz için onay bekleyen yarım bir kayıt varsa yöneticiniz onu reddetsin."
@@ -259,6 +301,9 @@ impl ClientError {
             Self::FingerprintUnconfirmed { .. } => "FINGERPRINT_UNCONFIRMED".into(),
             Self::TrustRequired(_) => "TRUST_REQUIRED".into(),
             Self::SenderKeyChanged(_) => "SENDER_KEY_CHANGED".into(),
+            Self::ForeignDevice { .. } => "FOREIGN_DEVICE".into(),
+            Self::UnsupportedVersion => "UNSUPPORTED_VERSION".into(),
+            Self::LocalKeyVersion { .. } => "LOCAL_KEY_VERSION".into(),
             Self::EnrollmentUnconfirmed(_) => "ENROLLMENT_UNCONFIRMED".into(),
             Self::ProfileInUse => "PROFILE_IN_USE".into(),
             Self::DevicePending { .. } => "DEVICE_PENDING".into(),
@@ -305,6 +350,73 @@ mod tests {
             br#"{"code":"CONVERSATION_VERSION","requestId":"r","retryable":false}"#,
         );
         assert!(c.is_api_code("conversation_version"));
+    }
+
+    #[test]
+    fn only_known_codes_end_the_session() {
+        let api = |st: u16, code: &str| {
+            ClientError::from_api(
+                st,
+                format!(r#"{{"code":"{code}","requestId":"r","retryable":false}}"#).as_bytes(),
+            )
+        };
+        for (st, code) in [
+            (401, "session_ended"),
+            (401, "invalid_token"),
+            (401, "refresh_reused"),
+            (403, "user_inactive"),
+            (403, "device_not_allowed"),
+        ] {
+            assert!(api(st, code).ends_session(), "{code}");
+        }
+        for (st, code) in [
+            (403, "address_not_allowed"),
+            (400, "bad_host"),
+            (403, "forbidden"),
+            (401, "x"),
+        ] {
+            assert!(!api(st, code).ends_session(), "{code}");
+        }
+        assert!(ClientError::NotLoggedIn.ends_session());
+        assert!(!ClientError::Network("x".into()).ends_session());
+    }
+
+    #[test]
+    fn app_texts_speak_of_the_institution_server() {
+        let api = |status| ClientError::Api {
+            status,
+            code: "x".into(),
+            request_id: String::new(),
+            retryable: false,
+            field_errors: None,
+        };
+        let mut all: Vec<ClientError> = [400, 401, 403, 404, 409, 410, 413, 422, 429, 500, 503, 507]
+            .map(api)
+            .into();
+        all.extend([
+            ClientError::Network("x".into()),
+            ClientError::Decode("x".into()),
+            ClientError::NotLoggedIn,
+            ClientError::Profile("x".into()),
+            ClientError::KeyStoreUnavailable("x".into()),
+            ClientError::KeyStore("x".into()),
+            ClientError::Tls("x".into()),
+            ClientError::CertExpired,
+            ClientError::TrustRequired(vec![]),
+            ClientError::ForeignDevice { name: "x".into() },
+            ClientError::UnsupportedVersion,
+            ClientError::LocalKeyVersion { wanted: 2, held: 1 },
+            ClientError::EnrollmentUnconfirmed("x".into()),
+            ClientError::ProfileInUse,
+            ClientError::Crypto(guide_crypto::CryptoError::Decrypt),
+            ClientError::State("x".into()),
+            ClientError::NotFound("x".into()),
+            ClientError::Other("x".into()),
+        ]);
+        for e in all {
+            let text = format!("{e} {}", e.suggestion_for(Surface::Gui)).to_lowercase();
+            assert!(!text.contains("edge"), "{text}");
+        }
     }
 
     #[test]

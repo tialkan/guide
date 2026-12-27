@@ -12,16 +12,16 @@ use uuid::Uuid;
 
 use crate::api::{ApiClient, Direction};
 use crate::error::{ClientError, PendingTrust, Result};
-use crate::fsutil::{now_rfc3339, parse_rfc3339};
+use crate::fsutil::now_rfc3339;
 use crate::journal::{Journal, JournalEntry, Stage};
 use crate::keystore::{
-    ITEM_DEVICE_KEYS, ITEM_DEVICE_KEYS_PREVIOUS, ITEM_ENROLLMENT_ID, ITEM_POLL_SECRET, ITEM_REFRESH, ITEM_TLS_CSR_NEXT,
-    ITEM_TLS_KEY, ITEM_TLS_KEY_NEXT, KeyStore,
+    ITEM_DEVICE_KEYS, ITEM_DEVICE_KEYS_PREVIOUS, ITEM_ENROLLMENT_ID, ITEM_LOCAL_STORE, ITEM_POLL_SECRET, ITEM_REFRESH,
+    ITEM_TLS_CSR_NEXT, ITEM_TLS_KEY, ITEM_TLS_KEY_NEXT, KeyStore,
 };
 use crate::localstore::{
-    LocalDirection, LocalRecord, LocalState, LocalStore, SenderTrust, StoredMessage, TransferMeta, later,
+    LocalDirection, LocalRecord, LocalState, LocalStore, ReceiptCheck, SenderTrust, StoredMessage, TransferMeta, later,
 };
-use crate::messaging::{self, Approvals, Me, SyncReport};
+use crate::messaging::{self, Approvals, Me, Peers, SyncReport};
 use crate::profile::{Config, Profile, TrustDecision, TrustStatus, TrustStore};
 use crate::publish;
 use crate::recv::{self, ChunkSource};
@@ -31,12 +31,23 @@ use crate::{backoff, tls, ws};
 mod direct;
 use direct::DirectOutcome;
 
-/// Rows in an unpaged `GET /transfers` reply.
-const LIST_CAP: usize = 200;
+/// States in which a transfer still needs attention.
+const OPEN_STATES: [TransferState; 6] = [
+    TransferState::Preparing,
+    TransferState::Negotiating,
+    TransferState::Direct,
+    TransferState::Uploading,
+    TransferState::Queued,
+    TransferState::Downloading,
+];
+/// New download permits a receive asks for after losing one (a network gap longer than a permit).
+const LEASE_RETRIES: u32 = 3;
+/// Unfinished uploads are tried again after this long while the connection itself stays up.
+const UPLOAD_RETRY: Duration = Duration::from_secs(30);
+/// Delivery and read hints arriving within this time lead to one receipts request per conversation.
+const RECEIPT_GATHER: Duration = Duration::from_secs(1);
 /// A certificate renewal that did not succeed is tried again after this long.
 const RENEWAL_RETRY_SECS: i64 = 24 * 3600;
-/// Messages in one `pending` reply.
-const PENDING_CAP: usize = 500;
 
 /// Progress/lifecycle events for UIs.
 // `DirectPath` carries the evidence by value: boxing it would change the public enum that
@@ -110,7 +121,8 @@ pub enum Progress {
         conversation_id: Uuid,
         message_id: Uuid,
     },
-    /// Delivery or read state of own messages in a conversation changed (`receipts` pulled).
+    /// Delivery or read state of own messages in a conversation changed (`receipts` pulled). The
+    /// change is already in the local store: show [`Guide::conversation_messages`] again, no sync.
     ReceiptsChanged {
         conversation_id: Uuid,
     },
@@ -145,6 +157,15 @@ pub struct SharedFile {
     pub missed: Vec<DirectoryEntry>,
 }
 
+/// A transfer for this device as the inbox shows it.
+#[derive(Debug, Clone)]
+pub struct IncomingTransfer {
+    pub view: TransferView,
+    /// How the sending device stands in the local records, before anything is downloaded. By device
+    /// and person only; [`Guide::incoming_trust`] compares the key itself.
+    pub sender_trust: SenderTrust,
+}
+
 pub struct Guide {
     pub profile: Profile,
     pub config: Config,
@@ -157,7 +178,7 @@ pub struct Guide {
     progress: ProgressSink,
     journal_lock: Mutex<()>,
     failed: std::sync::Mutex<std::collections::HashSet<Uuid>>,
-    local: std::sync::OnceLock<Arc<LocalStore>>,
+    local: std::sync::Mutex<Option<Arc<LocalStore>>>,
     read_setting: std::sync::Mutex<Option<ReadReceiptsSetting>>,
     msg_lock: Mutex<()>,
     clock_offset: i64,
@@ -178,6 +199,85 @@ struct LeaseRenewal(tokio::task::JoinHandle<()>);
 impl Drop for LeaseRenewal {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// A permit kept alive while it is used.
+struct HeldLease {
+    lease: Arc<Mutex<LeaseView>>,
+    lost: Arc<AtomicBool>,
+    _renew: LeaseRenewal,
+}
+
+/// One driver per outgoing transfer in this process, by spool directory: a send, `resume` and
+/// `watch` after a reconnect may all want to upload the same chunks.
+static DRIVERS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Arc<Mutex<()>>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn driver_of(spool: &Path) -> Arc<Mutex<()>> {
+    let mut all = DRIVERS.lock().unwrap_or_else(|p| p.into_inner());
+    all.retain(|_, d| Arc::strong_count(d) > 1);
+    all.entry(spool.to_owned()).or_default().clone()
+}
+
+/// The refresh token in the key store. The edge has already replaced the old one, so a token that
+/// could not be written is kept here and written as soon as the key store works again.
+#[derive(Clone)]
+pub(crate) struct RefreshToken {
+    store: Arc<dyn KeyStore>,
+    unsaved: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl RefreshToken {
+    pub(crate) fn new(store: Arc<dyn KeyStore>) -> Self {
+        Self {
+            store,
+            unsaved: Default::default(),
+        }
+    }
+
+    pub(crate) fn save(&self, token: Option<&str>) {
+        *self.unsaved.lock().unwrap_or_else(|p| p.into_inner()) = token.map(str::to_owned);
+        match token {
+            None => {
+                let _ = self.store.delete(ITEM_REFRESH);
+            }
+            Some(_) if self.flush() => {}
+            Some(_) => {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let me = self.clone();
+                    rt.spawn(async move {
+                        for wait in [1, 5, 30, 120, 300] {
+                            tokio::time::sleep(Duration::from_secs(wait)).await;
+                            if me.flush() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Write what is still unwritten. `false`: the key store refused it again.
+    fn flush(&self) -> bool {
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = unsaved.as_deref() {
+            if self.store.put(ITEM_REFRESH, t.as_bytes()).is_err() {
+                return false;
+            }
+            *unsaved = None;
+        }
+        true
+    }
+
+    pub(crate) fn load(&self) -> Option<String> {
+        self.flush();
+        if let Some(t) = &*self.unsaved.lock().unwrap_or_else(|p| p.into_inner()) {
+            return Some(t.clone());
+        }
+        let b = self.store.get(ITEM_REFRESH).ok().flatten()?;
+        String::from_utf8(b.to_vec()).ok()
     }
 }
 
@@ -287,9 +387,9 @@ impl Guide {
     /// Write config.json after validating the CA file.
     pub fn init(profile: &Profile, edge_url: &str, ca_path: &Path) -> Result<Config> {
         let url =
-            reqwest::Url::parse(edge_url).map_err(|e| ClientError::Profile(format!("edge adresi geçersiz: {e}")))?;
+            reqwest::Url::parse(edge_url).map_err(|e| ClientError::Profile(format!("sunucu adresi geçersiz: {e}")))?;
         if url.scheme() != "https" {
-            return Err(ClientError::Profile("edge adresi https:// ile başlamalı".into()));
+            return Err(ClientError::Profile("sunucu adresi https:// ile başlamalı".into()));
         }
         let ca_abs = ca_path
             .canonicalize()
@@ -353,7 +453,10 @@ impl Guide {
             _ => tls::client_config(&ca, None)?,
         };
         let api = Self::build_api(&config, &store, tls.clone()).await?;
-        let cert_ends = cert.as_deref().and_then(|c| tls::cert_life(c).ok()).map(|l| l.not_after);
+        let cert_ends = cert
+            .as_deref()
+            .and_then(|c| tls::cert_life(c).ok())
+            .map(|l| l.not_after);
         let api = api.with_cert_end(cert_ends);
         Ok(Self {
             profile,
@@ -401,22 +504,11 @@ impl Guide {
         store: &Arc<dyn KeyStore>,
         tls: Arc<rustls::ClientConfig>,
     ) -> Result<ApiClient> {
-        let sink_store = store.clone();
-        let src_store = store.clone();
+        let sink = RefreshToken::new(store.clone());
+        let source = sink.clone();
         let api = ApiClient::new(&config.edge_url, tls.clone())?
-            .with_refresh_sink(Arc::new(move |rt: Option<&str>| {
-                let _ = match rt {
-                    Some(t) => sink_store.put(ITEM_REFRESH, t.as_bytes()),
-                    None => sink_store.delete(ITEM_REFRESH),
-                };
-            }))
-            .with_refresh_source(Arc::new(move || {
-                src_store
-                    .get(ITEM_REFRESH)
-                    .ok()
-                    .flatten()
-                    .and_then(|b| String::from_utf8(b.to_vec()).ok())
-            }));
+            .with_refresh_sink(Arc::new(move |rt: Option<&str>| sink.save(rt)))
+            .with_refresh_source(Arc::new(move || source.load()));
         if let Some(rt) = store.get(ITEM_REFRESH)?
             && let Ok(s) = std::str::from_utf8(&rt)
         {
@@ -544,7 +636,7 @@ impl Guide {
             }
             _ => {
                 return Err(ClientError::Other(
-                    "edge CSR kaydı için yoklama bilgisi döndürmedi".into(),
+                    "kurum sunucusu CSR kaydı için yoklama bilgisi döndürmedi".into(),
                 ));
             }
         }
@@ -941,22 +1033,23 @@ impl Guide {
         if v.size_bytes != size
             || v.chunk_count != chunk_count(size)
             || v.recipient_device_id != to.device_id
+            || v.recipient_user_id != to.user_id
             || v.recipient_key_version != to.key_version
+            || self.config.user_id.is_some_and(|me| v.sender_user_id != me)
         {
-            return Err(ClientError::State("edge yanıtı istekle uyuşmuyor".into()));
+            return Err(ClientError::State("sunucu yanıtı istekle uyuşmuyor".into()));
         }
         if let Err(e) = self.start_spool(v.transfer_id) {
             let _ = self.api.cancel(v.transfer_id, v.version).await;
             return Err(e);
         }
         let _ = self.record_transfer(TransferMeta {
-            transfer_id: v.transfer_id,
-            direction: LocalDirection::Out,
-            file_name: file_name.clone(),
             peer_name: Some(format!("{} ({})", to.display_name, to.device_name)),
             peer_device_id: Some(to.device_id),
             conversation_id: conversation,
-            recorded_at: now_rfc3339(),
+            size_bytes: Some(size),
+            recipient_sign_key: Some(to.sign_public_key.clone()),
+            ..TransferMeta::new(v.transfer_id, LocalDirection::Out, file_name.clone(), now_rfc3339())
         });
         self.emit(Progress::SendStarted {
             transfer_id: v.transfer_id,
@@ -1107,20 +1200,71 @@ impl Guide {
         })
         .await
         .map_err(|e| ClientError::Other(e.to_string()))?;
-        if let Err(e) = sealed {
-            spool::remove_spool(&dir);
-            let _ = self.api.cancel(id, v.version).await;
-            return Err(e);
-        }
+        let env = match sealed {
+            Ok(env) => env,
+            Err(e) => {
+                spool::remove_spool(&dir);
+                let _ = self.api.cancel(id, v.version).await;
+                return Err(e);
+            }
+        };
+        // Kept for the receipt: the spool is gone by the time it arrives.
+        let _ = self.update_transfer(id, |m| m.envelope_hash = Some(env.envelope_hash));
         let _ = std::fs::remove_file(dir.join("sealing.pid"));
         self.drive_upload(id).await
     }
 
     /// Drive a prepared transfer to QUEUED (or terminal) using the local spool. Safe to call
-    /// again after a crash (`guide resume`): uploads only chunks the edge lacks.
+    /// again after a crash (`guide resume`): uploads only chunks the edge lacks. While another call
+    /// drives the same transfer, this one waits and then reports how it ended.
     pub async fn drive_upload(&self, id: Uuid) -> Result<TransferView> {
         let dir = self.profile.send_spool(id);
-        let env = spool::read_envelope(&dir)?;
+        let driver = driver_of(&dir);
+        let waited = driver.try_lock().is_err();
+        let _g = driver.lock().await;
+        if waited && !spool::envelope_path(&dir).exists() {
+            return self.api.get_transfer(id).await;
+        }
+        self.drive(id, &dir).await
+    }
+
+    /// Continue an unfinished transfer in either direction (a retry button).
+    pub async fn resume_transfer(&self, id: Uuid) -> Result<TransferView> {
+        if spool::envelope_path(&self.profile.send_spool(id)).exists() {
+            return self.drive_upload(id).await;
+        }
+        if let Some(r) = self.resume_receive(id).await {
+            r?;
+        }
+        self.api.get_transfer(id).await
+    }
+
+    /// Next to `watch`, ended with it: finish the uploads a lost connection interrupted. Not a job
+    /// of the event pump, which runs one at a time and must not wait for a long upload.
+    async fn resume_uploads(&self, online: &tokio::sync::Notify) -> std::convert::Infallible {
+        let mut again = false;
+        loop {
+            if again {
+                let _ = tokio::time::timeout(UPLOAD_RETRY, online.notified()).await;
+            } else {
+                online.notified().await;
+            }
+            again = false;
+            for (id, dir) in self.send_spools() {
+                let driver = driver_of(&dir);
+                // Being sealed or uploaded by the send itself.
+                let Ok(_g) = driver.try_lock() else { continue };
+                if sealing_alive(&dir) || !spool::envelope_path(&dir).exists() {
+                    continue;
+                }
+                again |= self.drive(id, &dir).await.is_err_and(|e| e.is_retryable());
+            }
+        }
+    }
+
+    /// The caller holds the driver lock of the transfer.
+    async fn drive(&self, id: Uuid, dir: &Path) -> Result<TransferView> {
+        let env = spool::read_envelope(dir)?;
         let mut preparing_polls = 0;
         let mut direct_tried = false;
         let (mut direct_done, mut direct_wait) = (false, 0u32);
@@ -1145,7 +1289,9 @@ impl Guide {
                     }
                     preparing_polls += 1;
                     if preparing_polls > 30 {
-                        return Err(ClientError::State("edge aktarımı hazırlıkta bekletiyor".into()));
+                        return Err(ClientError::State(
+                            "kurum sunucusu aktarımı hazırlıkta bekletiyor".into(),
+                        ));
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -1166,7 +1312,7 @@ impl Guide {
                         None
                     } else if self.p2p.is_some() && v.state == TransferState::Negotiating {
                         direct_tried = true;
-                        Some(self.attempt_direct(&v, &env, &dir).await)
+                        Some(self.attempt_direct(&v, &env, dir).await)
                     } else {
                         None
                     };
@@ -1210,7 +1356,7 @@ impl Guide {
                     let n = v.chunk_count;
                     let base = have.len() as u64;
                     for (k, i) in (1..=n).filter(|i| !have.contains(i)).enumerate() {
-                        let b = spool::read_chunk(&dir, &env, i)?;
+                        let b = spool::read_chunk(dir, &env, i)?;
                         self.api.put_chunk(id, i, b).await?;
                         let done = base + k as u64 + 1;
                         self.emit(Progress::Uploading {
@@ -1229,11 +1375,11 @@ impl Guide {
                     }
                 }
                 TransferState::Queued | TransferState::Downloading | TransferState::Delivered => {
-                    spool::remove_spool(&dir);
+                    spool::remove_spool(dir);
                     return Ok(v);
                 }
                 s => {
-                    spool::remove_spool(&dir);
+                    spool::remove_spool(dir);
                     return Err(ClientError::State(format!(
                         "aktarım {} ({})",
                         s.as_str(),
@@ -1254,41 +1400,82 @@ impl Guide {
 
     // ------------------------------------------------------------ receive
 
-    pub async fn inbox(&self) -> Result<Vec<TransferView>> {
-        let me = self.config.device_id;
-        let mut all = self.api.list_transfers(Some(Direction::Incoming)).await?;
-        if all.len() >= LIST_CAP {
-            // The unpaged list is capped; older transfers still waiting for this device follow.
-            let mut cursor = None;
+    /// The newest transfers, and behind them every older one that is still open.
+    async fn transfers(&self, dir: Direction) -> Result<Vec<TransferView>> {
+        let newest = self
+            .api
+            .list_transfers_page(Some(dir), None, None, MAX_PAGE_LIMIT)
+            .await?;
+        let mut all = newest.items;
+        if newest.next_cursor.is_none() {
+            return Ok(all);
+        }
+        for state in OPEN_STATES {
+            let mut cursor: Option<String> = None;
             loop {
                 let page = self
                     .api
-                    .list_transfers_page(
-                        Some(Direction::Incoming),
-                        Some(TransferState::Queued),
-                        cursor.as_deref(),
-                        200,
-                    )
+                    .list_transfers_page(Some(dir), Some(state), cursor.as_deref(), MAX_PAGE_LIMIT)
                     .await?;
                 for t in page.items {
                     if !all.iter().any(|a| a.transfer_id == t.transfer_id) {
                         all.push(t);
                     }
                 }
-                match page.next_cursor {
-                    Some(c) => cursor = Some(c),
-                    None => break,
+                if page.next_cursor.is_none() || page.next_cursor == cursor {
+                    break;
                 }
+                cursor = page.next_cursor;
             }
         }
+        Ok(all)
+    }
+
+    pub async fn inbox(&self) -> Result<Vec<TransferView>> {
+        let me = self.config.device_id;
+        let mut all = self.transfers(Direction::Incoming).await?;
+        all.retain(|t| me.is_none_or(|d| t.recipient_device_id == d));
+        Ok(all)
+    }
+
+    /// [`Guide::inbox`] with the standing of each sending device, for a warning before the user
+    /// accepts.
+    pub async fn incoming(&self) -> Result<Vec<IncomingTransfer>> {
+        let store = TrustStore::load(&self.profile.trust_path())?;
+        let trust = |v: &TransferView| match store.devices.get(&v.sender_device_id) {
+            None => SenderTrust::New,
+            Some(t) if t.user_id == v.sender_user_id && t.key_version == v.sender_key_version => SenderTrust::Known,
+            Some(_) => SenderTrust::Changed,
+        };
+        let all = self.inbox().await?.into_iter();
         Ok(all
-            .into_iter()
-            .filter(|t| me.is_none_or(|d| t.recipient_device_id == d))
+            .map(|view| IncomingTransfer {
+                sender_trust: trust(&view),
+                view,
+            })
             .collect())
     }
 
+    /// The sender of a waiting transfer, compared key by key before anything is downloaded. `None`:
+    /// confirmed. Otherwise what the user has to decide; the answer goes to
+    /// [`Guide::receive_approved`] as `(entry.device_id, entry.fingerprint)`.
+    pub async fn incoming_trust(&self, id: Uuid) -> Result<Option<PendingTrust>> {
+        let v = self.api.get_transfer(id).await?;
+        Self::check_open(&v, self.my_device()?)?;
+        let mut entry = self
+            .sender_entry(v.sender_device_id, v.sender_user_id, v.sender_key_version)
+            .await?;
+        let store = TrustStore::load(&self.profile.trust_path())?;
+        let status = store.compare(entry.device_id, entry.user_id, &entry.fingerprint);
+        if status == TrustStatus::Known {
+            return Ok(None);
+        }
+        self.name_sender(&mut entry).await;
+        Ok(Some(store.pending(entry, status)))
+    }
+
     pub async fn outbox(&self) -> Result<Vec<TransferView>> {
-        self.api.list_transfers(Some(Direction::Outgoing)).await
+        self.transfers(Direction::Outgoing).await
     }
 
     pub async fn status(&self, id: Uuid) -> Result<TransferView> {
@@ -1297,6 +1484,55 @@ impl Guide {
 
     pub fn journal(&self) -> Result<Journal> {
         Journal::load(&self.profile.journal_path())
+    }
+
+    /// The received files, unfinished ones included: the journal entries with the name, path and
+    /// hash of delivered files filled in from the encrypted store, which is where they are kept.
+    pub fn received(&self) -> Result<Vec<JournalEntry>> {
+        let mut all: Vec<JournalEntry> = self.journal()?.entries.into_values().collect();
+        if all.iter().any(|e| e.file_name.is_none())
+            && let Ok(st) = self.local_state()
+        {
+            for e in &mut all {
+                recall(e, st.transfers.get(&e.transfer_id));
+            }
+        }
+        Ok(all)
+    }
+
+    /// Move the details of a delivered file from the plain journal to the encrypted store.
+    /// The journal keeps them when the store cannot take them.
+    fn retire(&self, e: &mut JournalEntry) {
+        let Some(name) = e.file_name.clone() else { return };
+        let stored = self.update_transfer_or(
+            e.transfer_id,
+            || TransferMeta::new(e.transfer_id, LocalDirection::In, name, e.updated_at.clone()),
+            |m| {
+                m.saved_path = e.final_path.clone();
+                m.file_hash = e.file_hash.clone();
+                m.size_bytes = Some(e.size_bytes);
+            },
+        );
+        if stored.is_ok() {
+            (e.file_name, e.temp_path, e.final_path, e.file_hash) = (None, None, None, None);
+            e.dest_dir = PathBuf::new();
+        }
+    }
+
+    /// Journals written up to v0.1.1 name every file ever received.
+    async fn retire_delivered(&self) {
+        let _g = self.journal_lock.lock().await;
+        let Ok(mut journal) = self.journal() else { return };
+        let mut changed = false;
+        for e in journal.entries.values_mut() {
+            if e.stage == Stage::ReceiptSent && e.file_name.is_some() {
+                self.retire(e);
+                changed |= e.file_name.is_none();
+            }
+        }
+        if changed {
+            let _ = journal.save();
+        }
     }
 
     pub async fn reject(&self, id: Uuid) -> Result<TransferView> {
@@ -1312,11 +1548,8 @@ impl Guide {
         if v.state.is_terminal() {
             return Err(ClientError::State(format!("aktarım {}", v.state.as_str())));
         }
-        if let Some(exp) = parse_rfc3339(&v.expires_at)
-            && time::OffsetDateTime::now_utc() >= exp
-        {
-            return Err(ClientError::State("aktarımın süresi doldu".into()));
-        }
+        // Expiry is the edge's decision (its answer is EXPIRED or 410): this device's clock may be
+        // off by more than the lifetime of the transfer.
         Ok(())
     }
 
@@ -1351,53 +1584,68 @@ impl Guide {
         self.download(&mut journal, id, dest_dir, link, approvals).await
     }
 
-    /// The sender's signing key, compared with the trust store like the key of a message: a
-    /// first-seen device passes marked `New`, a changed one needs the user's approval for exactly
-    /// this fingerprint. `trust.json` is only written on an approval.
-    async fn check_sender(&self, h: &Header, approvals: &Approvals) -> Result<(String, SenderTrust)> {
-        let (device, version) = (h.sender_device_id, h.sender_key_version);
+    /// The key a sending device published under `version`, as a directory entry without names.
+    async fn sender_entry(&self, device: Uuid, user: Uuid, version: u32) -> Result<DirectoryEntry> {
         let keys = self.api.device_keys(device, version).await?;
         let fingerprint = guide_crypto::key_fingerprint(&keys.sign_public_key, &keys.wrap_public_key)?;
         if keys.fingerprint.as_deref().is_some_and(|f| f != fingerprint) {
             return Err(ClientError::Crypto(guide_crypto::CryptoError::Key));
         }
+        Ok(DirectoryEntry {
+            user_id: user,
+            display_name: String::new(),
+            device_id: device,
+            device_name: String::new(),
+            key_version: version,
+            sign_public_key: keys.sign_public_key,
+            wrap_public_key: keys.wrap_public_key,
+            fingerprint,
+        })
+    }
+
+    async fn name_sender(&self, e: &mut DirectoryEntry) {
+        let listed = self.api.directory().await.unwrap_or_default();
+        let listed = listed
+            .into_iter()
+            .find(|l| l.device_id == e.device_id && l.user_id == e.user_id);
+        (e.display_name, e.device_name) = listed.map_or_else(
+            || ("Gönderen".into(), "dizinde olmayan cihaz".into()),
+            |l| (l.display_name, l.device_name),
+        );
+    }
+
+    /// The sender's signing key, compared with the trust store like the key of a message: a
+    /// first-seen device passes marked `New`, a changed one needs the user's approval for exactly
+    /// this fingerprint. `trust.json` is only written on an approval.
+    async fn check_sender(&self, h: &Header, approvals: &Approvals) -> Result<(String, SenderTrust)> {
+        let mut entry = self
+            .sender_entry(h.sender_device_id, h.sender_user_id, h.sender_key_version)
+            .await?;
         let path = self.profile.trust_path();
         let mut store = TrustStore::load(&path)?;
-        let trust = messaging::sender_trust(&store, self.my_device()?, device, &fingerprint);
-        if trust == SenderTrust::Known {
-            return Ok((keys.sign_public_key, trust));
-        }
-        if approvals.iter().any(|(d, f)| *d == device && *f == fingerprint) {
-            // A file sealed under an older key must not take the place of a newer confirmed one.
-            if store.devices.get(&device).is_none_or(|t| t.key_version <= version) {
-                store.confirm(device, h.sender_user_id, version, fingerprint);
-                store.save(&path)?;
+        let status = store.compare(entry.device_id, entry.user_id, &entry.fingerprint);
+        let approved = approvals
+            .iter()
+            .any(|(d, f)| *d == entry.device_id && *f == entry.fingerprint);
+        match status {
+            TrustStatus::Known => {}
+            _ if approved => {
+                // A file sealed under an older key must not take the place of a newer confirmed one.
+                let held = store.devices.get(&entry.device_id);
+                if held.is_none_or(|t| t.key_version <= entry.key_version) {
+                    self.name_sender(&mut entry).await;
+                    store.confirm(&entry);
+                    store.save(&path)?;
+                }
+                return Ok((entry.sign_public_key, SenderTrust::Known));
             }
-            return Ok((keys.sign_public_key, SenderTrust::Known));
+            TrustStatus::New => {}
+            TrustStatus::Changed => {
+                self.name_sender(&mut entry).await;
+                return Err(ClientError::SenderKeyChanged(Box::new(store.pending(entry, status))));
+            }
         }
-        if trust == SenderTrust::New {
-            return Ok((keys.sign_public_key, trust));
-        }
-        let listed = self.api.directory().await.unwrap_or_default();
-        let listed = listed.into_iter().find(|e| e.device_id == device);
-        let (display_name, device_name) = listed.map_or_else(
-            || ("Gönderen".into(), "dizinde olmayan cihaz".into()),
-            |e| (e.display_name, e.device_name),
-        );
-        Err(ClientError::SenderKeyChanged(Box::new(PendingTrust {
-            entry: DirectoryEntry {
-                user_id: h.sender_user_id,
-                display_name,
-                device_id: device,
-                device_name,
-                key_version: version,
-                sign_public_key: keys.sign_public_key,
-                wrap_public_key: keys.wrap_public_key,
-                fingerprint,
-            },
-            status: TrustStatus::Changed,
-            stored: store.devices.get(&device).map(|t| t.fingerprint.clone()),
-        })))
+        Ok((entry.sign_public_key, status.into()))
     }
 
     /// Forget a receive that can no longer complete: entry, unpublished plaintext, sealed prefix.
@@ -1427,7 +1675,6 @@ impl Guide {
         link: Option<&mut crate::p2p::Link>,
         approvals: &Approvals,
     ) -> Result<ReceiveOutcome> {
-        let dest = publish::check_dest_dir(dest_dir)?;
         let me = self.my_device()?;
         let keys = self.keys()?;
         let found: Result<(Envelope, TransferView)> = async {
@@ -1443,7 +1690,13 @@ impl Guide {
             }
             r => r?,
         };
+        // Only now: a closed transfer is cleaned up even when the folder is gone, and an open one
+        // keeps its progress until the folder is back.
+        let dest = publish::check_dest_dir(dest_dir)?;
         let h = &env.body.header;
+        if h.protocol != PROTOCOL_VERSION {
+            return Err(ClientError::UnsupportedVersion);
+        }
         if h.transfer_id != id
             || h.size_bytes != v.size_bytes
             || h.chunk_count != v.chunk_count
@@ -1452,12 +1705,19 @@ impl Guide {
             || h.sender_key_version != v.sender_key_version
             || h.recipient_user_id != v.recipient_user_id
             || h.recipient_key_version != v.recipient_key_version
-            || h.recipient_key_version != self.config.key_version
             || h.expires_at != v.expires_at
         {
-            let e = ClientError::Crypto(guide_crypto::CryptoError::Header("edge kaydıyla uyuşmuyor"));
+            let e = ClientError::Crypto(guide_crypto::CryptoError::Header("sunucu kaydıyla uyuşmuyor"));
             self.report_integrity(id, &e).await;
             return Err(e);
+        }
+        // The envelope is what the edge announced: it is this device that holds another key. That
+        // says nothing about the file, so the transfer stays open.
+        if h.recipient_key_version != self.config.key_version {
+            return Err(ClientError::LocalKeyVersion {
+                wanted: h.recipient_key_version,
+                held: self.config.key_version,
+            });
         }
         let (sender_key, trust) = match self.check_sender(h, approvals).await {
             // The user decides on the transfer itself, not on a half-finished receive.
@@ -1516,9 +1776,7 @@ impl Guide {
             )
             .await?;
         journal.put(entry.clone())?;
-        let lease = Arc::new(Mutex::new(lease));
-        let lost = Arc::new(AtomicBool::new(false));
-        let renew = self.spawn_lease_renewal(id, kind, lease.clone(), lost.clone());
+        let mut held = self.hold_lease(id, kind, lease);
         let prog = self.progress.clone();
         let progress = |d, t| {
             prog(&Progress::Downloading {
@@ -1529,14 +1787,49 @@ impl Guide {
         };
         let opened = match link {
             None => {
-                let mut src = EdgeChunks {
-                    api: &self.api,
-                    id,
-                    lease: lease.clone(),
-                    lost: lost.clone(),
-                };
-                recv::open_verify_resumable(&env, &sender_key, &keys, me, &mut src, &dest, Some(&sidecar), progress)
-                    .await
+                let mut again = 0;
+                loop {
+                    let mut src = EdgeChunks {
+                        api: &self.api,
+                        id,
+                        lease: held.lease.clone(),
+                        lost: held.lost.clone(),
+                    };
+                    let r = recv::open_verify_resumable(
+                        &env,
+                        &sender_key,
+                        &keys,
+                        me,
+                        &mut src,
+                        &dest,
+                        Some(&sidecar),
+                        progress,
+                    )
+                    .await;
+                    // A gap longer than the permit: ask for a new one and go on behind the chunks
+                    // that are already here.
+                    let cut = |e: &ClientError| {
+                        held.lost.load(Ordering::SeqCst)
+                            || e.is_api_code("lease_lost")
+                            || e.is_api_code("lease_required")
+                            || matches!(e, ClientError::Network(_))
+                    };
+                    match r {
+                        Err(e) if again < LEASE_RETRIES && !matches!(e, ClientError::Crypto(_)) && cut(&e) => {
+                            again += 1;
+                            match self.lease_again(id, me).await {
+                                Ok(l) => held = self.hold_lease(id, kind, l),
+                                // Closed in the meantime.
+                                Err(e) if e.is_permanent_transfer_error() || matches!(e, ClientError::State(_)) => {
+                                    self.forget_receive(journal, id)?;
+                                    return Err(e);
+                                }
+                                Err(_) => break Err(e),
+                            }
+                        }
+                        r => break r,
+                    }
+                }
             }
             Some(link) => {
                 let stall = self
@@ -1544,7 +1837,8 @@ impl Guide {
                     .as_ref()
                     .map(|c| c.stall)
                     .unwrap_or(Duration::from_secs(guide_contracts::DIRECT_STALL_SECS));
-                let mut src = crate::p2p::DirectChunks::new(link, stall, id, v.size_bytes, v.chunk_count, lost.clone());
+                let mut src =
+                    crate::p2p::DirectChunks::new(link, stall, id, v.size_bytes, v.chunk_count, held.lost.clone());
                 let r = recv::open_verify_resumable(
                     &env,
                     &sender_key,
@@ -1568,7 +1862,7 @@ impl Guide {
         let (tmp, manifest) = match opened {
             Ok(o) => (o.temp, o.manifest),
             Err(e) => {
-                drop(renew);
+                drop(held);
                 if matches!(e, ClientError::Crypto(_)) {
                     // Edge-supplied data failed verification: forget progress, tell the edge.
                     journal.entries.remove(&id);
@@ -1585,13 +1879,9 @@ impl Guide {
             }
         };
         let _ = self.record_transfer(TransferMeta {
-            transfer_id: id,
-            direction: LocalDirection::In,
-            file_name: manifest.file_name.clone(),
-            peer_name: None,
             peer_device_id: Some(h.sender_device_id),
-            conversation_id: None,
-            recorded_at: now_rfc3339(),
+            size_bytes: Some(v.size_bytes),
+            ..TransferMeta::new(id, LocalDirection::In, manifest.file_name.clone(), now_rfc3339())
         });
         entry.stage = Stage::Verified;
         entry.file_name = Some(manifest.file_name.clone());
@@ -1601,7 +1891,7 @@ impl Guide {
         let _ = std::fs::remove_dir_all(&sidecar);
 
         let out = self.publish_and_receipt(journal, entry, &keys, &env, trust).await;
-        drop(renew);
+        drop(held);
         out
     }
 
@@ -1672,6 +1962,7 @@ impl Guide {
         match self.api.post_receipt(id, &r).await {
             Ok(_) => {
                 entry.stage = Stage::ReceiptSent;
+                self.retire(&mut entry);
                 journal.put(entry.clone())?;
                 self.emit(Progress::ReceiptSent { transfer_id: id });
                 Ok(ReceiveOutcome {
@@ -1709,10 +2000,13 @@ impl Guide {
     async fn resume_saved(
         &self,
         journal: &mut Journal,
-        entry: JournalEntry,
+        mut entry: JournalEntry,
         approvals: &Approvals,
     ) -> Result<Option<ReceiveOutcome>> {
         let id = entry.transfer_id;
+        if entry.file_name.is_none() && entry.stage == Stage::ReceiptSent {
+            recall(&mut entry, self.local_state()?.transfers.get(&id));
+        }
         let hash = entry.file_hash.clone().unwrap_or_default();
         match entry.stage {
             Stage::Downloading => Ok(None),
@@ -1798,6 +2092,7 @@ impl Guide {
     /// Resume all unfinished receive journal entries and sender spools.
     pub async fn resume(&self) -> Vec<(Uuid, Result<String>)> {
         let mut out = vec![];
+        self.retire_delivered().await;
         if let Ok(j) = self.journal() {
             for e in j.pending() {
                 let id = e.transfer_id;
@@ -1826,6 +2121,8 @@ impl Guide {
     ) -> LeaseRenewal {
         let api = self.api.clone();
         LeaseRenewal(tokio::spawn(async move {
+            let life = Duration::from_secs(LEASE_SECS);
+            let mut ends = tokio::time::Instant::now() + life;
             loop {
                 tokio::time::sleep(Duration::from_secs(LEASE_RENEW_SECS)).await;
                 let cur = lease.lock().await.clone();
@@ -1834,39 +2131,92 @@ impl Guide {
                     expected_version: cur.version,
                     lease_id: Some(cur.lease_id),
                 };
-                match api.lease(id, &req).await {
-                    Ok(l) => *lease.lock().await = l,
-                    Err(_) => {
-                        lost.store(true, Ordering::SeqCst);
-                        return;
+                // The permit is valid until its end, so a network error is no reason to stop yet.
+                let renewed = loop {
+                    let asked = tokio::time::Instant::now();
+                    match tokio::time::timeout_at(ends, api.lease(id, &req)).await {
+                        Ok(Ok(l)) => break Some((l, asked + life)),
+                        Ok(Err(e)) if e.is_retryable() => tokio::time::sleep(Duration::from_secs(1)).await,
+                        _ => break None,
                     }
-                }
+                };
+                let Some((l, end)) = renewed else {
+                    lost.store(true, Ordering::SeqCst);
+                    return;
+                };
+                *lease.lock().await = l;
+                ends = end;
             }
         }))
+    }
+
+    fn hold_lease(&self, id: Uuid, kind: LeaseKind, lease: LeaseView) -> HeldLease {
+        let lease = Arc::new(Mutex::new(lease));
+        let lost = Arc::new(AtomicBool::new(false));
+        HeldLease {
+            _renew: self.spawn_lease_renewal(id, kind, lease.clone(), lost.clone()),
+            lease,
+            lost,
+        }
+    }
+
+    /// A new download permit in place of a lost one. The version is read again each time (the edge
+    /// raises it when it takes the transfer back to the queue), and the old permit may still have
+    /// some seconds to run.
+    async fn lease_again(&self, id: Uuid, me: Uuid) -> Result<LeaseView> {
+        for _ in 0..5 {
+            let v = self.api.get_transfer(id).await?;
+            Self::check_open(&v, me)?;
+            let req = LeaseRequest {
+                kind: LeaseKind::Download,
+                expected_version: v.version,
+                lease_id: None,
+            };
+            match self.api.lease(id, &req).await {
+                Err(e) if e.status() == Some(409) => tokio::time::sleep(Duration::from_secs(LEASE_RENEW_SECS)).await,
+                r => return r,
+            }
+        }
+        Err(ClientError::Network("indirme izni yenilenemedi".into()))
     }
 
     // ------------------------------------------------------------ realtime
 
     /// Stay online: presence.ready, listen for hints, re-read state, optionally auto-receive.
     /// Returns only on session revocation or a non-retryable error.
+    /// Uploads interrupted by a lost connection go on beside it.
     pub async fn watch(&self, auto_accept: Option<&Path>) -> Result<()> {
+        let online = tokio::sync::Notify::new();
+        tokio::select! {
+            r = self.watch_events(auto_accept, &online) => r,
+            never = self.resume_uploads(&online) => match never {},
+        }
+    }
+
+    async fn watch_events(&self, auto_accept: Option<&Path>, online: &tokio::sync::Notify) -> Result<()> {
         let mut attempt = 0u32;
         loop {
+            let mut restarting = false;
             let res: Result<()> = async {
                 let token = self.api.access_token().await?;
                 let mut conn = match ws::connect(&self.config.edge_url, self.tls.clone(), &token).await {
                     Err(e) if e.status() == Some(401) => {
                         let t = self.api.refresh_now(&token).await?;
-                        ws::connect(&self.config.edge_url, self.tls.clone(), &t).await?
+                        ws::connect(&self.config.edge_url, self.tls.clone(), &t).await
                     }
-                    r => r?,
-                };
+                    r => r,
+                }
+                .map_err(|e| self.api.explain(e))?;
                 ws::send_event(&mut conn, &ws::presence_ready()).await?;
                 attempt = 0;
                 let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<EventEnvelope>();
                 let port = self.hub.attach(out_tx);
                 // Events may have been missed: reconcile from the API first.
                 let mut queue = self.backlog(auto_accept).await;
+                online.notify_one();
+                // Conversations whose delivery or read state changed, gathered for a moment.
+                let mut receipts = std::collections::BTreeSet::new();
+                let mut receipts_at = tokio::time::Instant::now();
                 let (mut sink, mut stream) = futures_util::StreamExt::split(conn);
                 let mut alive = ws::Liveness::new();
                 // At most one receive runs next to the event pump: a direct one needs the pump for
@@ -1890,9 +2240,15 @@ impl Guide {
                             }
                         }
                         _ = async { job.as_mut().expect("guarded").run.as_mut().await }, if job.is_some() => job = None,
+                        _ = tokio::time::sleep_until(receipts_at), if !receipts.is_empty() => {
+                            for conv in std::mem::take(&mut receipts) {
+                                let _ = alongside(&mut job, self.refresh_receipts(conv)).await;
+                            }
+                            alive.seen();
+                        }
                         ok = alive.tick() => {
                             if !ok || sink.send(Message::Ping(Default::default())).await.is_err() {
-                                break Err(ClientError::Network("edge bağlantısı yanıt vermiyor".into()));
+                                break Err(ClientError::Network("sunucu bağlantısı yanıt vermiyor".into()));
                             }
                         }
                         m = stream.next() => {
@@ -1917,6 +2273,23 @@ impl Guide {
                                     }
                                 }
                                 continue;
+                            }
+                            // The edge goes down or restarts: the session itself is untouched.
+                            if ev.kind == events::SESSION_REVOKED
+                                && ev.payload.get("reason").and_then(|r| r.as_str()) == Some("SHUTDOWN")
+                            {
+                                restarting = true;
+                                break Err(ClientError::Network("kurum sunucusu yeniden başlıyor".into()));
+                            }
+                            if matches!(
+                                ev.kind.as_str(),
+                                message_events::MESSAGE_DELIVERED | message_events::MESSAGE_READ
+                            ) && let Some(conv) = conversation_of(&ev)
+                            {
+                                if receipts.is_empty() {
+                                    receipts_at = tokio::time::Instant::now() + RECEIPT_GATHER;
+                                }
+                                receipts.insert(conv);
                             }
                             let next = alongside(&mut job, self.handle_event(ev, auto_accept.is_some())).await;
                             // Nothing was read meanwhile; that is not the peer's silence.
@@ -1943,7 +2316,10 @@ impl Guide {
                 Err(e) if !(e.is_retryable() || matches!(e, ClientError::Network(_))) => return Err(e),
                 _ => {}
             }
-            let d = backoff::delay(attempt);
+            let mut d = backoff::delay(attempt);
+            if restarting {
+                d += backoff::spread(Duration::from_secs(5));
+            }
             self.emit(Progress::Reconnecting {
                 attempt,
                 delay_ms: d.as_millis() as u64,
@@ -1965,29 +2341,13 @@ impl Guide {
             message_events::MESSAGE_NEW => {
                 let _ = self.sync_messages().await;
             }
-            message_events::MESSAGE_DELIVERED | message_events::MESSAGE_READ => {
-                if ev.kind == message_events::MESSAGE_DELIVERED {
-                    let _ = self.sync_messages().await;
-                }
-                if let Some(conv) = ev
-                    .payload
-                    .get("conversationId")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                {
-                    let _ = self.refresh_receipts(conv).await;
-                }
-            }
             events::POLICY_CHANGED => {
                 *self.read_setting.lock().unwrap_or_else(|p| p.into_inner()) = None;
             }
             message_events::CONVERSATION_CHANGED => {
-                let conversation_id = ev
-                    .payload
-                    .get("conversationId")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok());
-                self.emit(Progress::ConversationChanged { conversation_id });
+                self.emit(Progress::ConversationChanged {
+                    conversation_id: conversation_of(&ev),
+                });
             }
             events::TRANSFER_AVAILABLE | events::TRANSFER_CHANGED => {
                 if let Some(id) = ev.transfer_id
@@ -1998,6 +2358,9 @@ impl Guide {
                         state: v.state,
                         route: v.route,
                     });
+                    if self.config.device_id == Some(v.sender_device_id) {
+                        self.verify_receipts(std::slice::from_ref(&v)).await;
+                    }
                     if auto && self.config.device_id == Some(v.recipient_device_id) && v.state == TransferState::Queued
                     {
                         return Ok(Some(id));
@@ -2011,11 +2374,13 @@ impl Guide {
     }
 
     /// After (re)connect: pull messages, then list journaled receives to finish and queued items.
-    /// Uploads are left to the explicit `resume` command; sends given up offline are cancelled.
+    /// Uploads go on in `resume_uploads`; sends given up offline are cancelled.
     async fn backlog(&self, auto_accept: Option<&Path>) -> std::collections::VecDeque<Work> {
         let _ = self.sync_messages().await;
         let _ = self.close_cut_shares().await;
         let _ = self.close_unprepared().await;
+        self.retire_delivered().await;
+        self.verify_waiting_receipts().await;
         let mut work: std::collections::VecDeque<Work> = self
             .journal()
             .map(|j| j.pending().iter().map(|e| Work::Resume(e.transfer_id)).collect())
@@ -2064,7 +2429,10 @@ impl Guide {
     }
 
     fn report_failure(&self, id: Uuid, e: &ClientError) {
-        if matches!(e, ClientError::Crypto(_)) {
+        if matches!(
+            e,
+            ClientError::Crypto(_) | ClientError::UnsupportedVersion | ClientError::LocalKeyVersion { .. }
+        ) {
             self.failed.lock().unwrap().insert(id);
         }
         self.emit(Progress::ReceiveFailed {
@@ -2072,6 +2440,23 @@ impl Guide {
             code: e.code(),
             suggestion: e.suggestion_for(crate::error::Surface::Gui),
         });
+    }
+}
+
+fn conversation_of(ev: &EventEnvelope) -> Option<Uuid> {
+    ev.payload.get("conversationId")?.as_str()?.parse().ok()
+}
+
+/// Fill the details of a delivered file, which only the encrypted store keeps.
+fn recall(e: &mut JournalEntry, meta: Option<&TransferMeta>) {
+    let Some(m) = meta.filter(|_| e.file_name.is_none()) else {
+        return;
+    };
+    e.file_name = Some(m.file_name.clone());
+    e.final_path = m.saved_path.clone();
+    e.file_hash = m.file_hash.clone();
+    if let Some(dir) = m.saved_path.as_deref().and_then(Path::parent) {
+        e.dest_dir = dir.to_owned();
     }
 }
 
@@ -2129,11 +2514,47 @@ impl ChunkSource for EdgeChunks<'_> {
 impl Guide {
     /// The encrypted local store (key in the KeyStore), opened on first use.
     pub fn local_store(&self) -> Result<Arc<LocalStore>> {
-        if let Some(s) = self.local.get() {
+        let mut open = self.local.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = &*open {
             return Ok(s.clone());
         }
         let s = Arc::new(LocalStore::open(self.profile.local_store_path(), &*self.store)?);
-        Ok(self.local.get_or_init(|| s).clone())
+        *open = Some(s.clone());
+        Ok(s)
+    }
+
+    /// Erase the message history and transfer records of this device. The key goes first: whatever
+    /// a failure (or the storage hardware) leaves of the files is unreadable from then on. Confirmed
+    /// devices stay unless `forget_devices`. Nothing changes on the edge, and unfinished transfers
+    /// cannot be continued afterwards.
+    pub async fn wipe_local_messages(&self, forget_devices: bool) -> Result<()> {
+        let _journal = self.journal_lock.lock().await;
+        let _messages = self.msg_lock.lock().await;
+        let mut open = self.local.lock().unwrap_or_else(|p| p.into_inner());
+        self.store.delete(ITEM_LOCAL_STORE)?;
+        *open = None;
+        let mut files = vec![
+            self.profile.local_store_path(),
+            self.profile.cursors_path(),
+            self.profile.journal_path(),
+        ];
+        if forget_devices {
+            files.extend([self.profile.trust_path(), self.profile.peers_path()]);
+        }
+        for path in files {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        std::fs::remove_dir_all(self.profile.tmp_dir())?;
+        Ok(crate::fsutil::private_dir(&self.profile.tmp_dir())?)
+    }
+
+    /// Messages that arrived but could not be verified on this device. They are never shown or
+    /// acknowledged; a UI tells the user how many there are.
+    pub fn failed_message_count(&self) -> Result<usize> {
+        Ok(self.local_state()?.failed.len())
     }
 
     pub fn local_state(&self) -> Result<LocalState> {
@@ -2142,6 +2563,74 @@ impl Guide {
 
     fn record_transfer(&self, m: TransferMeta) -> Result<()> {
         self.local_store()?.append(&[LocalRecord::Transfer(m)])
+    }
+
+    /// Change the stored record of a transfer; without one nothing happens.
+    fn update_transfer(&self, id: Uuid, change: impl FnOnce(&mut TransferMeta)) -> Result<()> {
+        match self.local_state()?.transfers.remove(&id) {
+            Some(mut m) => {
+                change(&mut m);
+                self.record_transfer(m)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn update_transfer_or(
+        &self,
+        id: Uuid,
+        new: impl FnOnce() -> TransferMeta,
+        change: impl FnOnce(&mut TransferMeta),
+    ) -> Result<()> {
+        let mut m = self.local_state()?.transfers.remove(&id).unwrap_or_else(new);
+        change(&mut m);
+        self.record_transfer(m)
+    }
+
+    /// Check the receipts of delivered transfers this device sent, once each, against what it
+    /// sealed: "delivered" is the edge's word until the recipient's signature confirms it. The
+    /// result is in [`TransferMeta::receipt`]; it stays `None` for transfers sent by a version that
+    /// kept nothing to compare with, and while the receipt cannot be fetched.
+    pub async fn verify_receipts(&self, sent: &[TransferView]) {
+        if !sent.iter().any(|v| v.state == TransferState::Delivered) {
+            return;
+        }
+        let Ok(st) = self.local_state() else { return };
+        for v in sent.iter().filter(|v| v.state == TransferState::Delivered) {
+            let Some(m) = st.transfers.get(&v.transfer_id) else {
+                continue;
+            };
+            let (None, Some(hash), Some(key), Some(device)) =
+                (m.receipt, &m.envelope_hash, &m.recipient_sign_key, m.peer_device_id)
+            else {
+                continue;
+            };
+            let Ok(r) = self.api.get_receipt(v.transfer_id).await else {
+                continue;
+            };
+            let ok = guide_crypto::verify_receipt(&r.receipt, key, v.transfer_id, hash, device).is_ok();
+            let check = if ok {
+                ReceiptCheck::Verified
+            } else {
+                ReceiptCheck::Invalid
+            };
+            let _ = self.record_transfer(TransferMeta {
+                receipt: Some(check),
+                ..m.clone()
+            });
+        }
+    }
+
+    /// Receipts of transfers that were delivered while this device was away.
+    async fn verify_waiting_receipts(&self) {
+        let waiting = self.local_state().is_ok_and(|st| {
+            st.transfers
+                .values()
+                .any(|m| m.receipt.is_none() && m.envelope_hash.is_some())
+        });
+        if waiting && let Ok(sent) = self.outbox().await {
+            self.verify_receipts(&sent).await;
+        }
     }
 
     /// Best-effort `reject {reason: INTEGRITY_FAILED}`; never masks the original error.
@@ -2165,6 +2654,15 @@ impl Guide {
             .ok_or_else(|| ClientError::Profile("kullanıcı kimliği bilinmiyor; önce giriş yapın".into()))
     }
 
+    fn me<'a>(&self, keys: &'a DeviceKeys) -> Result<Me<'a>> {
+        Ok(Me {
+            user_id: self.my_user()?,
+            device_id: self.my_device()?,
+            key_version: self.config.key_version,
+            keys,
+        })
+    }
+
     /// Conversations with locally tracked unread counts, newest activity first.
     pub async fn conversations(&self) -> Result<Vec<ChatSummary>> {
         let list = self.api.conversations().await?;
@@ -2182,6 +2680,15 @@ impl Guide {
                 LocalRecord::Conversation(v)
             })
             .collect();
+        // Before the new list replaces the stored one, which may show an earlier membership.
+        if let Ok(me) = self.my_user() {
+            let _ = self.note_peers(|p| {
+                list.iter().fold(false, |changed, v| {
+                    let first = st.conversations.get(&v.conversation_id).unwrap_or(v);
+                    p.note(first, me) | p.note(v, me) | changed
+                })
+            });
+        }
         if let Ok(l) = self.local_store() {
             let _ = l.append(&changed);
         }
@@ -2206,14 +2713,28 @@ impl Guide {
         Ok(out)
     }
 
+    /// Change `peers.json`; `change` says whether there is anything to write.
+    fn note_peers(&self, change: impl FnOnce(&mut Peers) -> bool) -> Result<()> {
+        let path = self.profile.peers_path();
+        let mut peers = Peers::load(&path)?;
+        if change(&mut peers) {
+            peers.save(&path)?;
+        }
+        Ok(())
+    }
+
     pub async fn create_direct(&self, user_id: Uuid) -> Result<ConversationView> {
-        self.api
+        let v = self
+            .api
             .create_conversation(&CreateConversationRequest {
                 kind: ConversationKind::Direct,
                 member_user_ids: vec![user_id],
                 title: None,
             })
-            .await
+            .await?;
+        // The user chose this person: that, not the edge's answer, is who the chat is with.
+        self.note_peers(|p| p.chosen(v.conversation_id, user_id))?;
+        Ok(v)
     }
 
     pub async fn create_group(&self, title: &str, members: Vec<Uuid>) -> Result<ConversationView> {
@@ -2259,7 +2780,12 @@ impl Guide {
             };
             match self.api.update_members(id, &req).await {
                 Err(e) if attempt == 0 && e.status() == Some(409) => continue,
-                r => return r,
+                r => {
+                    let v = r?;
+                    // Adding someone here is the user's approval of them.
+                    let _ = self.note_peers(|p| p.joined(id, &add));
+                    return Ok(v);
+                }
             }
         }
         unreachable!()
@@ -2304,12 +2830,7 @@ impl Guide {
         approvals: &Approvals,
     ) -> Result<StoredMessage> {
         let keys = self.keys()?;
-        let me = Me {
-            user_id: self.my_user()?,
-            device_id: self.my_device()?,
-            key_version: self.config.key_version,
-            keys: &keys,
-        };
+        let me = self.me(&keys)?;
         let plain = MessagePlain {
             text: text.to_owned(),
             reply_to,
@@ -2329,6 +2850,7 @@ impl Guide {
             transfer_ids: plain.transfer_ids,
             outgoing: true,
             sender_trust: SenderTrust::Known,
+            sender_fingerprint: Some(keys.fingerprint()),
             delivered_devices: v.delivered_devices,
             recipient_devices: v.recipient_devices,
             read_users: 0,
@@ -2355,21 +2877,9 @@ impl Guide {
     /// Check a conversation's device set for fingerprints that need confirmation, without sending.
     pub async fn conversation_trust(&self, conv: Uuid) -> Result<Vec<PendingTrust>> {
         let keys = self.keys()?;
-        let me = Me {
-            user_id: self.my_user()?,
-            device_id: self.my_device()?,
-            key_version: self.config.key_version,
-            keys: &keys,
-        };
+        let me = self.me(&keys)?;
         let devs = self.api.conversation_devices(conv).await?;
-        let tmp = self
-            .profile
-            .tmp_dir()
-            .join(format!("trust-probe-{}.json", Uuid::new_v4()));
-        let _ = std::fs::copy(self.profile.trust_path(), &tmp);
-        let r = messaging::check_devices(&tmp, &devs.devices, &me, &[]);
-        let _ = std::fs::remove_file(&tmp);
-        match r {
+        match messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, &[], false).await {
             Ok(()) => Ok(vec![]),
             Err(ClientError::TrustRequired(p)) => Ok(p),
             Err(e) => Err(e),
@@ -2398,7 +2908,7 @@ impl Guide {
             keys: &keys,
         };
         let devs = self.api.conversation_devices(conv).await?;
-        messaging::check_devices(&self.profile.trust_path(), &devs.devices, &me, approvals)?;
+        messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, approvals, true).await?;
         let targets: Vec<&DirectoryEntry> = devs.devices.iter().filter(|d| d.device_id != my_device).collect();
         let (mut created, mut missed) = (vec![], vec![]);
         let mut failure: Option<ClientError> = None;
@@ -2479,26 +2989,8 @@ impl Guide {
     pub async fn sync_messages(&self) -> Result<SyncReport> {
         let _g = self.msg_lock.lock().await;
         let keys = self.keys()?;
-        let mut r = SyncReport::default();
-        loop {
-            let views = self.api.pending_messages().await?;
-            let full = views.len() >= PENDING_CAP;
-            let pass = messaging::ingest(
-                &*self.api,
-                &*self.local_store()?,
-                &self.profile.trust_path(),
-                &keys,
-                self.my_device()?,
-                views,
-            )
-            .await?;
-            // A full page of nothing new (e.g. unverifiable messages) must not loop.
-            let more = full && !pass.new_messages.is_empty();
-            r.merge(pass);
-            if !more {
-                break;
-            }
-        }
+        let local = self.local_store()?;
+        let r = messaging::sync_pending(&*self.api, &local, &self.profile.trust_path(), &self.me(&keys)?).await?;
         if !r.new_messages.is_empty() || !r.failed.is_empty() {
             self.emit(Progress::MessagesSynced {
                 new: r.new_messages.clone(),
@@ -2517,8 +3009,7 @@ impl Guide {
             &*self.api,
             &*self.local_store()?,
             &self.profile.trust_path(),
-            &keys,
-            self.my_device()?,
+            &self.me(&keys)?,
             conv,
         )
         .await?;
@@ -2535,9 +3026,16 @@ impl Guide {
         Ok(r)
     }
 
-    /// Local messages of a conversation, oldest first.
+    /// Local messages of a conversation, oldest first, with the senders as they stand now
+    /// ([`messaging::current_trust`]).
     pub fn conversation_messages(&self, conv: Uuid) -> Result<Vec<StoredMessage>> {
-        Ok(self.local_state()?.conversation(conv).into_iter().cloned().collect())
+        let trust = TrustStore::load(&self.profile.trust_path())?;
+        let st = self.local_state()?;
+        let shown = st.conversation(conv).into_iter().map(|m| StoredMessage {
+            sender_trust: messaging::current_trust(&trust, m),
+            ..m.clone()
+        });
+        Ok(shown.collect())
     }
 
     /// Organisation policy and own preference for read receipts (cached; refreshed on `policy.changed`).
@@ -2637,3 +3135,6 @@ impl Guide {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

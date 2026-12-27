@@ -13,7 +13,7 @@ use crate::profile::{Profile, TrustDecision, TrustStore};
 use crate::recv::{self, ChunkSource};
 use crate::{publish, spool};
 
-fn key(name: &str) -> DeviceKeys {
+pub(crate) fn key(name: &str) -> DeviceKeys {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../guide-crypto/tests/vectors/test_keys.json");
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
     let seed: [u8; 32] = unb64(v[name]["signSeed"].as_str().unwrap())
@@ -23,7 +23,7 @@ fn key(name: &str) -> DeviceKeys {
     DeviceKeys::from_parts(&seed, &unb64(v[name]["wrapPkcs8"].as_str().unwrap()).unwrap()).unwrap()
 }
 
-fn tdir(tag: &str) -> PathBuf {
+pub(crate) fn tdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("guide-client-{tag}-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -79,15 +79,15 @@ impl ChunkSource for SpoolSource {
     }
 }
 
-struct Fixture {
-    root: PathBuf,
-    spool: PathBuf,
-    dest: PathBuf,
-    env: Envelope,
-    rdev: Uuid,
+pub(crate) struct Fixture {
+    pub(crate) root: PathBuf,
+    pub(crate) spool: PathBuf,
+    pub(crate) dest: PathBuf,
+    pub(crate) env: Envelope,
+    pub(crate) rdev: Uuid,
 }
 
-fn seal_fixture(size: usize, name: &str) -> (Fixture, Vec<u8>) {
+pub(crate) fn seal_fixture(size: usize, name: &str) -> (Fixture, Vec<u8>) {
     let root = tdir("rt");
     let src = root.join("src.bin");
     let plain = data(size);

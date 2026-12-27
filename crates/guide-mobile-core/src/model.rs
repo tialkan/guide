@@ -603,6 +603,9 @@ mod tests {
             },
             status: TrustStatus::Changed,
             stored: Some("eski".into()),
+            stored_name: None,
+            known_devices_of_user: 0,
+            new_member: false,
         };
         let e = CoreError::from(ClientError::SenderKeyChanged(Box::new(pending)));
         let CoreError::TrustRequired { pending } = e else {
