@@ -673,7 +673,12 @@ pub mod message_api {
     /// recipient set differs from ConversationDevices; 422 on hash/signature failure; 403 if sender device ≠ session device.
     /// GET ?after=&limit= → MessagePage (only messages wrapped to the caller's device, oldest first).
     pub const MESSAGES: &str = "/conversations/{id}/messages";
-    /// GET → Vec<MessageView>: undelivered messages for the caller's device across conversations.
+    /// GET → Vec<MessageView>: undelivered messages for the caller's device across conversations,
+    /// oldest first, at most 500. With `?after=<receivedAt ms>_<messageId>` (the last message the
+    /// client handled) the answer starts behind that message and may also be cut by its size: page
+    /// until the answer is empty. `after=0_00000000-0000-0000-0000-000000000000` starts from the
+    /// first message under the same rule. An older edge ignores the parameter and repeats its
+    /// first page.
     pub const PENDING: &str = "/messages/pending";
     /// POST AckMessagesRequest → 204. Marks delivery for the caller's device (idempotent).
     pub const ACK: &str = "/messages/ack";
@@ -784,6 +789,9 @@ pub struct DeviceView {
     pub created_at: i64,
     pub approved_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// End of the device certificate, when the edge knows it. Older edges never send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_not_after: Option<i64>,
 }
 
 /// `PATCH /admin/devices/{id}`: `{"action":"approve","keyFingerprint":"…"}` (fingerprint required,
@@ -843,7 +851,7 @@ pub struct SettingsView {
     /// Retention in days (F-06, `docs/security/retention.md`): defaults pending the organisation's decision.
     #[serde(default = "default_retention_days")]
     pub audit_retention_days: i64,
-    #[serde(default = "default_retention_days")]
+    #[serde(default = "default_disposal_retention_days")]
     pub disposal_retention_days: i64,
     #[serde(default = "default_retention_days")]
     pub receipt_retention_days: i64,
@@ -864,6 +872,10 @@ fn default_retention_days() -> i64 {
     DEFAULT_RETENTION_DAYS
 }
 
+fn default_disposal_retention_days() -> i64 {
+    DEFAULT_DISPOSAL_RETENTION_DAYS
+}
+
 fn default_true() -> bool {
     true
 }
@@ -874,9 +886,11 @@ fn default_directory_scope() -> String {
 
 /// Three years (Yönetmelik m.7/3 note in `docs/security/retention.md`).
 pub const DEFAULT_RETENTION_DAYS: i64 = 1095;
+/// Three calendar years with a leap day in them: disposal records are never kept for less.
+pub const DEFAULT_DISPOSAL_RETENTION_DAYS: i64 = 1096;
 /// Lower bounds the edge enforces: audit and disposal evidence never below three years.
 pub const MIN_AUDIT_RETENTION_DAYS: i64 = 1095;
-pub const MIN_DISPOSAL_RETENTION_DAYS: i64 = 1095;
+pub const MIN_DISPOSAL_RETENTION_DAYS: i64 = 1096;
 pub const MIN_RECEIPT_RETENTION_DAYS: i64 = 365;
 pub const MAX_RETENTION_DAYS: i64 = 3650;
 
@@ -982,6 +996,69 @@ mod tests {
         assert!(serde_json::from_str::<CreateTransferRequest>(ok).is_ok());
         let bad = r#"{"recipientDeviceId":"85191ad6-8ca7-4616-ba27-e0130cd7a959","sizeBytes":1,"recipientKeyVersion":1,"fileName":"x"}"#;
         assert!(serde_json::from_str::<CreateTransferRequest>(bad).is_err());
+    }
+
+    /// The bodies as v0.1.1 declares them.
+    #[derive(Debug, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OldDeviceView {
+        id: String,
+        user_id: String,
+        username: String,
+        name: String,
+        status: String,
+        cert_fingerprint: String,
+        key_version: i64,
+        key_fingerprint: String,
+        created_at: i64,
+        approved_at: Option<i64>,
+        revoked_at: Option<i64>,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OldLdapTestResult {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
+        elapsed_ms: u64,
+    }
+
+    #[test]
+    fn new_response_fields_are_optional_in_both_directions() {
+        let device = DeviceView {
+            id: "d".into(),
+            user_id: "u".into(),
+            username: "ayse".into(),
+            name: "mac".into(),
+            status: "ACTIVE".into(),
+            cert_fingerprint: "c".into(),
+            key_version: 1,
+            key_fingerprint: "k".into(),
+            created_at: 1,
+            approved_at: Some(2),
+            revoked_at: None,
+            cert_not_after: Some(3),
+        };
+        let old: OldDeviceView = serde_json::from_value(serde_json::to_value(&device).unwrap()).unwrap();
+        let back: DeviceView = serde_json::from_value(serde_json::to_value(&old).unwrap()).unwrap();
+        assert_eq!(
+            back,
+            DeviceView {
+                cert_not_after: None,
+                ..device
+            }
+        );
+        let test = LdapTestResult {
+            ok: true,
+            error_code: None,
+            elapsed_ms: 5,
+            group_found: Some(true),
+            member_count: Some(12),
+        };
+        let old: OldLdapTestResult = serde_json::from_value(serde_json::to_value(&test).unwrap()).unwrap();
+        let back: LdapTestResult = serde_json::from_value(serde_json::to_value(&old).unwrap()).unwrap();
+        assert_eq!((back.ok, back.group_found, back.member_count), (true, None, None));
     }
 }
 
@@ -1096,6 +1173,12 @@ pub struct LdapTestResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     pub elapsed_ms: u64,
+    /// Whether the configured user group exists in the directory; absent when not looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_found: Option<bool>,
+    /// Direct members of that group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_count: Option<u32>,
 }
 
 /// `POST /admin/ldap/sync`.

@@ -75,6 +75,25 @@ pub fn acquire(data_dir: &Path, node_id: &str) -> Result<NodeLock, String> {
     Ok(NodeLock { file, path })
 }
 
+/// Held while `backup:create` keeps its plain copy in `<data_dir>/tmp`; beside that directory, not
+/// in it, because the directory is empty between two backups.
+pub const BACKUP_LOCK_FILE: &str = "backup.lock";
+
+/// The backup lock, or `None` while another backup holds it. Released on drop and process exit.
+pub fn try_backup_lock(data_dir: &Path) -> std::io::Result<Option<File>> {
+    std::fs::create_dir_all(data_dir)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(data_dir.join(BACKUP_LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 static HELD: OnceLock<NodeLock> = OnceLock::new();
 
 /// Boot hook: when this process is the `guide-edge` binary running a writer command, take the

@@ -4,14 +4,20 @@
 <div class="page-head"><div><h1>Genel bakış</h1><p class="lead">Düğüm {{ node_id }}{% if measured %} · Son ölçüm {{ measured }}{% endif %}</p></div>
 <div class="actions"><a class="btn secondary" href="/admin">{{ icon("refresh") }}Yenile</a></div></div>
 {% if failed %}{% include "panel::partials.failed" %}{% else %}
+{% if alerts %}<div class="notice {{ alert_tone }}" role="alert"><strong>{{ icon("warning") }}İlgilenmeniz gereken konular</strong><ul class="steps">{% for a in alerts %}<li>{{ a.label }}: {{ a.state }}{% if a.detail %} · {{ a.detail }}{% endif %}</li>{% endfor %}</ul></div>{% endif %}
 <dl class="stats">
 {% for s in stats %}<div class="stat"><dt>{% if s.icon %}{{ icon(s.icon) }}{% endif %}{{ s.label }}</dt><dd>{{ s.value }}{% if s.small %} <small>{{ s.small }}</small>{% endif %}</dd></div>
 {% endfor %}</dl>
 <section class="panel" aria-labelledby="hazir"><h2 id="hazir">Hazır olma {% if ready %}{{ tag("ok", "Hazır", "health-ready") }}{% else %}{{ tag("err", "Hazır değil", "status-failed") }}{% endif %}</h2>
 <ul class="checks">{% for c in checks %}<li>{% if c.ok %}{{ tag("ok", c.label, "accept") }}{% else %}{{ tag("err", c.label, "reject") }}{% endif %}</li>{% endfor %}</ul></section>
+<section class="panel" aria-labelledby="bakim"><h2 id="bakim">Sertifikalar, yedek ve dizin</h2>
+<div class="table-wrap"><table><thead><tr><th scope="col">Konu</th><th scope="col">Durum</th><th scope="col">Ayrıntı</th></tr></thead><tbody>
+{% for r in upkeep %}<tr><th scope="row">{{ r.label }}</th><td>{{ tag(r.tone, r.state) }}</td><td>{{ r.detail or "—" }}</td></tr>
+{% endfor %}</tbody></table></div>
+<p class="meta">Yenileme ve yedek adımları <code>docs/ops</code> belgelerindedir.</p></section>
 <section class="panel" aria-labelledby="mesaj"><h2 id="mesaj">Mesajlaşma (yalnız toplu sayılar)</h2>
 <dl class="stats">{% for s in messaging %}<div class="stat"><dt>{% if s.icon %}{{ icon(s.icon) }}{% endif %}{{ s.label }}</dt><dd>{{ s.value }}{% if s.small %} <small>{{ s.small }}</small>{% endif %}</dd></div>{% endfor %}</dl>
-<p class="meta">Yönetici mesaj içeriğini, konuşma adını ve katılımcıları göremez (ADR 0003).</p></section>
+<p class="meta">Yönetici mesaj içeriğini, sohbet adını ve katılımcıları göremez (ADR 0003).</p></section>
 <section class="panel" aria-labelledby="son"><h2 id="son">Son aktarımlar</h2>
 {% if recent %}{% with rows = recent %}{% include "panel::partials.transfer_rows" %}{% endwith %}
 <p class="meta"><a href="/admin/transfers">Tüm aktarımlar</a> · İşlem kimlikleri maskelidir; dosya adı ve içerik gösterilmez.</p>

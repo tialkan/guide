@@ -1,7 +1,7 @@
 {% extends "panel::layouts.panel" %}
 {% block title %}Servis anahtarları{% endblock %}
 {% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
-<div class="page-head"><div><h1>Servis anahtarları</h1><p class="lead">Yalnız <code>metrics:read</code> · sertifikaya bağlı, süreli, iptal edilebilir</p></div></div>
+<div class="page-head"><div><h1>Servis anahtarları</h1><p class="lead">Yalnız <code>metrics:read</code> · sertifikaya bağlı, süreli, kapatılabilir</p></div></div>
 {% if failed %}{% include "panel::partials.failed" %}{% else %}
 {% if created %}
 <section class="panel" aria-labelledby="yeni-anahtar"><h2 id="yeni-anahtar">{{ icon("service-key") }}Yeni anahtar</h2>
@@ -12,7 +12,7 @@
 {% if items %}
 <div class="table-wrap"><table><thead><tr><th scope="col">Ad</th><th scope="col">Kapsam</th><th scope="col">Sertifika izi</th><th scope="col">Oluşturma</th><th scope="col">Bitiş</th><th scope="col">Durum</th><th scope="col">İşlem</th></tr></thead><tbody>
 {% for k in items %}<tr><td>{{ k.name }}</td><td class="mono">{{ k.scope }}</td><td class="mono">{{ k.cert }}</td><td>{{ k.created }}</td><td>{{ k.expires }}</td><td>{{ tag(k.tone, k.status_label) }}</td>
-<td>{% if k.active %}<form method="POST" action="/admin/service-keys/{{ k.id }}/revoke">{{ csrf_field() }}<button type="submit" class="danger">{{ icon("cancel") }}İptal et</button></form>{% else %}—{% endif %}</td></tr>
+<td>{% if k.active %}<form method="POST" action="/admin/service-keys/{{ k.id }}/revoke">{{ csrf_field() }}<button type="submit" class="danger" aria-label="Anahtarı kapat: {{ k.name }}">{{ icon("reject") }}Anahtarı kapat</button></form>{% else %}—{% endif %}</td></tr>
 {% endfor %}</tbody></table></div>
 {% else %}{{ empty("Henüz servis anahtarı yok.") }}{% endif %}</section>
 <section class="panel" aria-labelledby="olustur"><h2 id="olustur">Yeni anahtar oluştur</h2>

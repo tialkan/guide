@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use laravel::http::{IntoResponse, Request, Response};
@@ -68,7 +69,22 @@ fn human_ttl(secs: i64) -> String {
     }
 }
 
-async fn render(status: StatusCode, notice: Option<&str>, form: Option<Value>) -> laravel::Result<Response> {
+async fn render(status: StatusCode, notice: Option<&str>) -> laravel::Result<Response> {
+    page(status, notice, None, None).await
+}
+
+/// The form as it was sent, with the field that is wrong marked.
+async fn refused(invalid: Invalid, form: Value) -> laravel::Result<Response> {
+    let text = invalid.text.clone();
+    page(StatusCode::UNPROCESSABLE_ENTITY, Some(&text), Some(form), Some(invalid)).await
+}
+
+async fn page(
+    status: StatusCode,
+    notice: Option<&str>,
+    form: Option<Value>,
+    invalid: Option<Invalid>,
+) -> laravel::Result<Response> {
     let current = match settings::current().await {
         Ok(current) => current,
         Err(_) => {
@@ -89,13 +105,13 @@ async fn render(status: StatusCode, notice: Option<&str>, form: Option<Value>) -
     let ldap = ldap_view().await;
     let page = view(
         "panel::admin.settings",
-        data! { section => "settings", failed => false, summary, form, notice, ldap, confirm => Option::<Value>::None },
+        data! { section => "settings", failed => false, summary, form, notice, invalid, ldap, confirm => Option::<Value>::None },
     );
     Ok((status, page).into_response())
 }
 
 pub async fn index() -> laravel::Result<Response> {
-    render(StatusCode::OK, None, None).await
+    render(StatusCode::OK, None).await
 }
 
 struct Plan {
@@ -104,37 +120,62 @@ struct Plan {
     lockout: bool,
 }
 
-fn plan(form: &SettingsForm, current: &Settings, ip: Option<IpAddr>) -> Result<Plan, &'static str> {
-    let ttl = number(&form.ttl_minutes).ok_or("invalid_ttl")?;
-    let user_quota = number(&form.user_quota_gb).ok_or("invalid_quota")?;
-    let node_quota = number(&form.node_quota_gb).ok_or("invalid_quota")?;
-    let message_days = number(&form.message_ttl_days).ok_or("invalid_message_ttl")?;
-    let cidrs: Vec<String> = form
-        .cidrs
-        .as_deref()
-        .unwrap_or("")
-        .split(['\n', ','])
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(String::from)
-        .collect();
-    let p2p_cidrs: Vec<String> = form
-        .p2p_cidrs
-        .as_deref()
-        .unwrap_or("")
-        .split(['\n', ','])
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(String::from)
-        .collect();
-    if p2p_cidrs.iter().any(|c| c.parse::<ipnet::IpNet>().is_err()) {
-        return Err("invalid_cidr");
+/// What is wrong in the form and the field it is in ("" when it is not one field).
+#[derive(serde::Serialize)]
+struct Invalid {
+    field: &'static str,
+    text: String,
+}
+
+fn invalid(code: &str) -> Invalid {
+    Invalid {
+        field: match code {
+            "invalid_ttl" => "ttl_minutes",
+            "invalid_message_ttl" => "message_ttl_days",
+            "p2p_cidr_outside_allowed" => "p2p_cidrs",
+            _ => "",
+        },
+        text: super::message(code).into(),
     }
-    let nets: Vec<ipnet::IpNet> = cidrs
-        .iter()
-        .map(|c| c.parse())
-        .collect::<Result<_, _>>()
-        .map_err(|_| "invalid_cidr")?;
+}
+
+/// One network per line (or separated by commas); the first bad entry is named with its line.
+fn networks(
+    text: &Option<String>,
+    field: &'static str,
+    label: &str,
+) -> Result<(Vec<String>, Vec<ipnet::IpNet>), Invalid> {
+    let (mut list, mut nets) = (Vec::new(), Vec::new());
+    for (i, line) in text.as_deref().unwrap_or("").split('\n').enumerate() {
+        for entry in line.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            let net = entry.parse().map_err(|_| Invalid {
+                field,
+                text: format!(
+                    "{label}, {}. satır geçersiz: {}. Örnek: 10.10.0.0/16",
+                    i + 1,
+                    entry.chars().take(64).collect::<String>()
+                ),
+            })?;
+            list.push(entry.to_string());
+            nets.push(net);
+        }
+    }
+    Ok((list, nets))
+}
+
+fn plan(form: &SettingsForm, current: &Settings, ip: Option<IpAddr>) -> Result<Plan, Invalid> {
+    let ttl = number(&form.ttl_minutes).ok_or_else(|| invalid("invalid_ttl"))?;
+    let quota = |text: &Option<String>, field, label: &str| {
+        number(text).filter(|gb| *gb >= 0.0).ok_or_else(|| Invalid {
+            field,
+            text: format!("{label} sıfır ya da daha büyük bir sayı olmalı. Örnek: 5 ya da 2,5"),
+        })
+    };
+    let user_quota = quota(&form.user_quota_gb, "user_quota_gb", "Kullanıcı kotası")?;
+    let node_quota = quota(&form.node_quota_gb, "node_quota_gb", "Düğüm kotası")?;
+    let message_days = number(&form.message_ttl_days).ok_or_else(|| invalid("invalid_message_ttl"))?;
+    let (cidrs, nets) = networks(&form.cidrs, "cidrs", "İzinli ağlar")?;
+    let (p2p_cidrs, _) = networks(&form.p2p_cidrs, "p2p_cidrs", "P2P ağları")?;
     // A field whose text is what the form showed is left alone, so display rounding
     // (minutes, 0.1 GB, days) never rewrites a value the administrator did not touch.
     let shown = form_of(current);
@@ -180,7 +221,7 @@ fn plan(form: &SettingsForm, current: &Settings, ip: Option<IpAddr>) -> Result<P
         read_receipts_enabled: match form.read_receipts.as_deref() {
             Some("on") => Some(true),
             Some("off") => Some(false),
-            Some(_) => return Err("invalid_read_receipts"),
+            Some(_) => return Err(invalid("invalid_read_receipts")),
             None => None,
         },
     };
@@ -267,12 +308,12 @@ pub async fn update(request: Request) -> laravel::Result<Response> {
     });
     let current = settings::current().await?;
     if form.version != Some(current.version) {
-        return render(StatusCode::CONFLICT, Some(super::message("version_conflict")), None).await;
+        return render(StatusCode::CONFLICT, Some(super::message("version_conflict"))).await;
     }
     let ip = request.extension::<PeerInfo>().map(|p| p.ip);
     let plan = match plan(&form, &current, ip) {
         Ok(plan) => plan,
-        Err(code) => return render(StatusCode::UNPROCESSABLE_ENTITY, Some(super::message(code)), Some(echo)).await,
+        Err(invalid) => return refused(invalid, echo).await,
     };
     if plan.changes.is_empty() {
         return back_ok(&request, "/admin/settings", "Değişiklik yok; ayarlar aynı kaldı.");
@@ -297,30 +338,25 @@ pub async fn update(request: Request) -> laravel::Result<Response> {
             ),
         ),
         Err(error) if error.status == StatusCode::CONFLICT => {
-            render(StatusCode::CONFLICT, Some(super::message("version_conflict")), None).await
+            render(StatusCode::CONFLICT, Some(super::message("version_conflict"))).await
         }
-        Err(error) => {
-            render(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Some(super::message(error.code)),
-                Some(echo),
-            )
-            .await
-        }
+        Err(error) => refused(invalid(error.code), echo).await,
     }
 }
 
 /// LDAP card (services::ldap): state, host, last sync; the bind password is never shown.
-pub async fn ldap_view() -> Option<Value> {
+pub async fn ldap_view() -> Value {
     let status = ldap::status().await;
     let configured = status.enabled;
     let (state, tone) = match (configured, status.last_error_code.as_deref()) {
         (false, _) if ldap::config().is_err() => ("Hatalı yapılandırma", "err"),
         (false, _) => ("Yapılandırılmadı", "mute"),
+        // The pass itself succeeded.
+        (true, Some("ldap_mass_disable")) => ("Denetleyin", "warn"),
         (true, Some(_)) => ("Hata", "err"),
         (true, None) => ("Etkin", "ok"),
     };
-    Some(json!({
+    json!({
         "configured": configured, "state": state, "tone": tone,
         "server": match (&status.url_host, &status.mode) {
             (Some(host), Some(mode)) => format!("{host} ({mode})"),
@@ -329,11 +365,11 @@ pub async fn ldap_view() -> Option<Value> {
         },
         "last_sync": status.last_sync_at.as_deref().map(|at| super::local_iso(at, false)).unwrap_or_else(|| "Henüz eşitlenmedi".into()),
         "last_result": match &status.last_error_code {
+            Some(code) if code == "ldap_mass_disable" => ldap_message(code),
             Some(code) => format!("Başarısız ({})", ldap_message(code)),
             None => format!("{} dizin kullanıcısı", int(status.ldap_users)),
         },
-        "result": Option::<Value>::None,
-    }))
+    })
 }
 
 fn ldap_message(code: &str) -> String {
@@ -353,16 +389,32 @@ fn ldap_message(code: &str) -> String {
         }
         "ldap_search_failed" => "dizin araması başarısız".into(),
         "ldap_sync_empty" => "grup üye listesi boş geldi; hiçbir hesap değiştirilmedi".into(),
+        "ldap_sync_running" => "bir eşitleme zaten sürüyor; bitmesini bekleyin".into(),
+        "ldap_mass_disable" => "Çok sayıda hesap kapatıldı. Dizindeki GUIDE grubunu denetleyin; gruba dönen kişilerin hesabı yeniden açılır.".into(),
         other => format!("kod: {other}"),
     }
 }
 
 pub async fn test_ldap(request: Request) -> laravel::Result<Response> {
     match ldap::test_connection().await {
+        // `ok` with a code: the connection works, but nobody could sign in.
+        Ok(result) if result.ok && result.error_code.is_some() => super::back_msg(
+            &request,
+            "/admin/settings",
+            if result.group_found == Some(true) {
+                "Dizine bağlanıldı, ama GUIDE grubunda etkin üye yok. Kimse dizin hesabıyla giriş yapamaz."
+            } else {
+                "Dizine bağlanıldı, ama GUIDE grubu bulunamadı. Grup adını ve servis hesabının okuma iznini denetleyin."
+            },
+        ),
         Ok(result) if result.ok => back_ok(
             &request,
             "/admin/settings",
-            format!("Dizin bağlantısı başarılı ({} ms).", int(result.elapsed_ms as i64)),
+            format!(
+                "Dizin bağlantısı başarılı ({} ms). GUIDE grubunda {} etkin üye var.",
+                int(result.elapsed_ms as i64),
+                int(result.member_count.unwrap_or(0).into())
+            ),
         ),
         Ok(result) => super::back_msg(
             &request,
@@ -380,8 +432,19 @@ pub async fn test_ldap(request: Request) -> laravel::Result<Response> {
     }
 }
 
+/// How long the page waits for a small directory before it leaves the pass to the background.
+const SYNC_WAIT: Duration = Duration::from_secs(1);
+
+/// The pass is a task of its own (`ldap::sync`), so letting go of it does not stop it.
 pub async fn sync_ldap(request: Request) -> laravel::Result<Response> {
-    match ldap::sync().await {
+    let Ok(result) = tokio::time::timeout(SYNC_WAIT, ldap::sync()).await else {
+        return back_ok(
+            &request,
+            "/admin/settings",
+            "Eşitleme başladı ve arka planda sürüyor. Sonucu görmek için bu sayfayı biraz sonra yenileyin.",
+        );
+    };
+    match result {
         Ok(report) => back_ok(
             &request,
             "/admin/settings",

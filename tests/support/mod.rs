@@ -85,7 +85,7 @@ impl Node {
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let router = app.clone().into_router();
-        let task = tokio::spawn(async move {
+        let task = laravel::task::spawn(async move {
             app::edge::serve(router, listener, config, async {
                 let _ = stopped.await;
             })
@@ -115,6 +115,97 @@ impl Node {
             config,
             token: None,
         }
+    }
+}
+
+/// `guide-edge` as its own process, without the environment of the test run.
+pub fn edge_command(dir: &std::path::Path, envs: &[(&str, &str)], args: &[&str]) -> std::process::Command {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_guide-edge"));
+    command
+        .args(args)
+        .env_clear()
+        .current_dir(dir)
+        .env("APP_ENV", "local")
+        .env("LOG_CHANNEL", "stderr")
+        .env(
+            "DATABASE_URL",
+            format!(
+                "sqlite://{}/guide.sqlite?mode=rwc&journal_mode=wal&synchronous=full&busy_timeout=5000",
+                dir.display()
+            ),
+        )
+        .env("GUIDE_DATA_DIR", dir)
+        .env("GUIDE_NODE_ID", "test-node")
+        .env("GUIDE_MIN_FREE_PERCENT", "0")
+        .envs(envs.iter().copied());
+    command
+}
+
+/// A running `guide-edge serve` on the data directory of the current test node.
+pub struct EdgeProcess {
+    pub addr: SocketAddr,
+    child: std::process::Child,
+}
+
+impl EdgeProcess {
+    pub async fn start(pki: &Pki) -> EdgeProcess {
+        let dir = app::services::support::data_dir();
+        let (cert, key) = pki.ca.issue_server(guide_pki::DEFAULT_SERVER_NAMES).unwrap();
+        for (name, pem) in [
+            ("server.crt", &cert),
+            ("server.key", &key),
+            ("ca.crt", &pki.ca.cert_pem),
+        ] {
+            guide_pki::write_file(&dir.join("pki").join(name), pem.as_bytes(), 0o600).unwrap();
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let child = edge_command(&dir, &[], &["serve", "--listen", &addr.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut edge = EdgeProcess { addr, child };
+        for _ in 0..600 {
+            if TcpStream::connect(addr).await.is_ok() {
+                return edge;
+            }
+            assert!(edge.child.try_wait().unwrap().is_none(), "serve exited");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("serve does not listen");
+    }
+
+    /// The member's client, pointed at this process.
+    pub fn move_here(&self, member: &mut Member) {
+        member.client.addr = self.addr;
+    }
+
+    pub fn terminate(&self) {
+        // SAFETY: signals the child this struct started and still owns.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) }, 0);
+    }
+
+    pub async fn wait(&mut self) -> std::process::ExitStatus {
+        for _ in 0..300 {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("serve does not stop");
+    }
+}
+
+impl Drop for EdgeProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

@@ -22,12 +22,20 @@
 <td><div class="row-actions">
   {% if not u.ldap %}  <form method="POST" action="/admin/users/{{ u.id }}/roles">{{ csrf_field() }}
     <select id="role-{{ u.id }}" name="role" aria-label="{{ u.username }} rolü"><option value="user" {% if u.role_key == "user" %}selected{% endif %}>Kullanıcı</option><option value="admin" {% if u.role_key == "admin" %}selected{% endif %}>Yönetici</option><option value="both" {% if u.role_key == "both" %}selected{% endif %}>Kullanıcı + Yönetici</option></select>
-    <button type="submit" class="secondary">{{ icon("user-admin") }}Rolü kaydet</button></form>{% endif %}
+    <button type="submit" class="secondary" aria-label="Rolü kaydet: {{ u.username }}">{{ icon("user-admin") }}Rolü kaydet</button></form>{% endif %}
   <form method="POST" action="/admin/users/{{ u.id }}/status">{{ csrf_field() }}
-    {% if u.status == "ACTIVE" %}<input type="hidden" name="status" value="LOCKED"><button type="submit" class="danger">{{ icon("user-locked") }}Kilitle</button>
-    {% else %}<input type="hidden" name="status" value="ACTIVE"><button type="submit" class="secondary">{{ icon("accept") }}Kilidi aç</button>{% endif %}</form>
-  <form method="POST" action="/admin/users/{{ u.id }}/sessions">{{ csrf_field() }}<button type="submit" class="secondary">{{ icon("logout") }}Oturumları kapat</button></form>
-</div>{% if u.ldap %}<p class="hint">Ad, rol ve parola dizinden eşitlenir; burada düzenlenemez.</p>{% endif %}</td>
+    {% if u.status == "ACTIVE" %}<input type="hidden" name="status" value="LOCKED"><button type="submit" class="danger" aria-label="Kilitle: {{ u.username }}">{{ icon("user-locked") }}Kilitle</button>
+    {% else %}<input type="hidden" name="status" value="ACTIVE"><button type="submit" class="secondary" aria-label="Kilidi aç: {{ u.username }}">{{ icon("accept") }}Kilidi aç</button>{% endif %}</form>
+  {% if u.by_directory %}<form method="POST" action="/admin/users/{{ u.id }}/status">{{ csrf_field() }}
+    <input type="hidden" name="status" value="LOCKED"><button type="submit" class="danger" aria-label="Kilitle: {{ u.username }}">{{ icon("user-locked") }}Kilitle</button></form>{% endif %}
+  <form method="POST" action="/admin/users/{{ u.id }}/sessions">{{ csrf_field() }}<button type="submit" class="secondary" aria-label="Oturumları kapat: {{ u.username }}">{{ icon("logout") }}Oturumları kapat</button></form>
+  {% if not u.ldap %}<details class="reset"><summary aria-label="Parolayı sıfırla: {{ u.username }}">Parolayı sıfırla</summary>
+  <form method="POST" action="/admin/users/{{ u.id }}/password">{{ csrf_field() }}
+    <label for="pw-{{ u.id }}">Yeni parola (en az 10 karakter)</label><input id="pw-{{ u.id }}" name="password" type="password" required minlength="10" autocomplete="new-password">
+    <button type="submit" class="danger" aria-label="Parolayı değiştir: {{ u.username }}">{{ icon("key") }}Parolayı değiştir</button></form>
+  <p class="hint">{% if u.me %}Bu oturum da kapanır; yeni parolayla yeniden girersiniz.{% else %}Kullanıcının bütün oturumları kapanır.{% endif %}</p></details>{% endif %}
+</div>{% if u.ldap %}<p class="hint">Parola kurum dizininde yönetilir. Ad ve rol de dizinden gelir; burada değiştirilemez.</p>{% endif %}
+{% if u.by_directory %}<p class="hint">Bu hesabı kurum dizini kapattı. Kişi dizinde GUIDE grubuna dönerse hesap kendiliğinden açılır. Kapalı kalması için kilitleyin.</p>{% endif %}</td>
 </tr>{% endfor %}</tbody></table></div>
 {% else %}{% if q or status %}{{ empty("Aramayla eşleşen kullanıcı yok.") }}{% else %}{{ empty("Henüz kullanıcı yok.") }}{% endif %}{% endif %}
 

@@ -1,0 +1,21 @@
+{#- Beklenmeyen hata sayfalarının kabuğu. Oturum ve paylaşılan panel verisi olmadan da çizilir. -#}
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>{% block title %}Hata{% endblock %} · GUIDE</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header class="masthead"><div class="wrap"><a class="brand" href="/admin">{% include "panel::partials.logo" %}<b>GUIDE</b><span>Kurum İçi Güvenli Dosya Paylaşımı</span></a></div></header>
+  <main id="icerik" class="auth">
+    <section class="panel" aria-labelledby="baslik">
+      {% block content %}{% endblock %}
+      <p class="meta">Durum kodu {{ status }}</p>
+    </section>
+  </main>
+</body>
+</html>

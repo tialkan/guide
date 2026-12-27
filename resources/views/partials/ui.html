@@ -5,3 +5,6 @@
 <span class="tag {{ tone }}">{{ icon(name or fallback[tone] or "info") }}{{ label }}</span>
 {%- endmacro %}
 {% macro empty(text) %}<div class="empty"><span class="empty-art" aria-hidden="true"></span><p>{{ text }}</p></div>{% endmacro %}
+{#- Geçersiz alan: alanda işaret, altında sorunun metni. -#}
+{% macro mark(invalid, field) %}{% if invalid and invalid.field == field %} aria-invalid="true" aria-describedby="{{ field }}-sorun"{% endif %}{% endmacro %}
+{% macro problem(invalid, field) %}{% if invalid and invalid.field == field %}<p class="field-error" id="{{ field }}-sorun">{{ invalid.text }}</p>{% endif %}{% endmacro %}

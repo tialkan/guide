@@ -45,6 +45,7 @@ pub fn message(code: &str) -> &'static str {
     match code {
         "invalid_credentials" => "Kullanıcı adı veya parola hatalı.",
         "rate_limited" => "Çok fazla deneme. 15 dakika sonra tekrar deneyin.",
+        "busy" => "Sunucu şu an yoğun. Birkaç saniye sonra yeniden deneyin.",
         "device_not_allowed" => "Bu tarayıcı sertifikası bu kullanıcıya ait değil.",
         "user_inactive" => "Hesap kilitli veya devre dışı.",
         "address_not_allowed" => "Bu ağdan erişim izni yok.",
@@ -69,13 +70,16 @@ pub fn message(code: &str) -> &'static str {
         "invalid_ttl" => "Aktarım süresi 5 dakika ile 7 gün arasında olmalıdır.",
         "invalid_message_ttl" => "Mesaj süresi 1 ile 365 gün arasında olmalıdır.",
         "invalid_read_receipts" => "Okundu bilgisi Açık ya da Kapalı olmalıdır.",
-        "invalid_quota" => "Kota negatif olamaz.",
+        "invalid_quota" => "Kota sıfır ya da daha büyük bir sayı olmalı.",
         "invalid_cidr" => "Geçersiz ağ (CIDR) girişi. Örnek: 10.10.0.0/16",
         "p2p_cidr_outside_allowed" => "P2P ağları izinli ağların içinde olmalı (yalnız daraltabilir).",
         "ldap_managed" => {
-            "Bu hesap kurum dizininden (LDAP) yönetilir: rolü, adı ve parolası dizinden eşitlenir, burada değiştirilemez."
+            "Bu hesap kurum dizininden (LDAP) yönetilir: rolü, adı ve parolası dizinden gelir, burada değiştirilemez."
         }
         "issuing_ca_unavailable" => "Sertifika veren CA yapılandırılmamış; cihaz sertifikası üretilemez.",
+        "issuing_ca_expired" => {
+            "Sertifika veren CA'nın süresi doldu; yeni cihaz onaylanamaz. Önce CA'yı yenileyin (docs/ops/operations.md)."
+        }
         "issuing_ca_incomplete" => {
             "Sertifika veren CA yapılandırması eksik; sertifika ve anahtar birlikte verilmelidir."
         }
@@ -86,6 +90,19 @@ pub fn message(code: &str) -> &'static str {
         "not_found" => "Kayıt bulunamadı.",
         _ => "İşlem kaydedilemedi. Lütfen tekrar deneyin.",
     }
+}
+
+/// Second step of an action that cannot be undone, as on the settings page: the first POST only
+/// shows what will happen (`panel::admin.revoke_confirm`), the POST from that page carries this.
+#[laravel::input]
+#[derive(Default)]
+struct ConfirmForm {
+    confirm: Option<String>,
+}
+
+fn confirmed(request: &Request) -> laravel::Result<bool> {
+    let form: ConfirmForm = request.parse()?;
+    Ok(form.confirm.as_deref() == Some("1"))
 }
 
 // ---------------------------------------------------------------- tr-TR formatting

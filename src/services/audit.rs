@@ -123,24 +123,40 @@ fn checkpoint_bytes(seq: i64, head: &str) -> laravel::Result<Vec<u8>> {
 }
 
 /// Sign the current head with the separate audit key and store it in the DB and as a file
-/// under `<data_dir>/checkpoints/` (meant to be copied off-node by the operator).
+/// under `<data_dir>/checkpoints/` (meant to be copied off-node by the operator). Head, signature
+/// and row belong to one write transaction: `serve` and `audit:checkpoint` run side by side, and
+/// checkpoints must never go back. An unchanged head keeps its checkpoint.
 pub async fn checkpoint() -> laravel::Result<Option<i64>> {
-    let Some(head) = db::query!("SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1")
-        .select_one_as::<Head>()
-        .await?
-    else {
+    let key = audit_key()?;
+    let key_id = audit_public_key()?;
+    let signed = super::support::tx(async |_| {
+        let Some(head) = db::query!("SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1")
+            .select_one_as::<Head>()
+            .await?
+        else {
+            return Ok(None);
+        };
+        let last = db::query!("SELECT MAX(seq) FROM checkpoints")
+            .scalar::<Option<i64>>()
+            .await?
+            .flatten();
+        let signature = b64(&key.sign(&checkpoint_bytes(head.seq, &head.hash)?).to_bytes());
+        let at = now_ms();
+        if last.is_none_or(|seq| seq < head.seq) {
+            db::query!(
+                "INSERT INTO checkpoints (seq, head_hash, signature, key_id, created_at)
+                 VALUES ({head.seq}, {head.hash}, {signature}, {key_id}, {at})"
+            )
+            .insert()
+            .await?;
+        }
+        Ok(Some((head, signature, at)))
+    })
+    .await
+    .map_err(laravel::Error::from)?;
+    let Some((head, signature, at)) = signed else {
         return Ok(None);
     };
-    let key = audit_key()?;
-    let signature = b64(&key.sign(&checkpoint_bytes(head.seq, &head.hash)?).to_bytes());
-    let key_id = audit_public_key()?;
-    let at = now_ms();
-    db::query!(
-        "INSERT INTO checkpoints (seq, head_hash, signature, key_id, created_at)
-         VALUES ({head.seq}, {head.hash}, {signature}, {key_id}, {at})"
-    )
-    .insert()
-    .await?;
     let file = super::support::data_dir()
         .join("checkpoints")
         .join(format!("{:012}.json", head.seq));
@@ -176,6 +192,7 @@ struct Row {
 
 #[derive(db::FromRow)]
 struct Checkpoint {
+    id: i64,
     seq: i64,
     head_hash: String,
     signature: String,
@@ -201,22 +218,38 @@ const VERIFY_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
 static VERIFIED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Verified>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The result of a verification at most 60 s old, without running one.
-pub fn verified_recently() -> Option<Verified> {
-    VERIFIED
-        .lock()
-        .unwrap()
-        .get(&super::support::data_dir())
-        .filter(|v| v.finished.elapsed() < VERIFY_REUSE)
-        .cloned()
+/// The last finished verification of this process, however old, without running one.
+pub fn last_verified() -> Option<Verified> {
+    VERIFIED.lock().unwrap().get(&super::support::data_dir()).cloned()
 }
 
-/// F-16: the audit API and the panel show the chain state without re-hashing the whole log on
-/// every page: one full `verify` serves both for 60 s, also while new events arrive.
-pub async fn verify_cached() -> laravel::Result<Verified> {
-    if let Some(verified) = verified_recently() {
-        return Ok(verified);
+/// The result of a verification at most 60 s old, without running one.
+pub fn verified_recently() -> Option<Verified> {
+    last_verified().filter(|v| v.finished.elapsed() < VERIFY_REUSE)
+}
+
+/// Keep the result shown by the audit API at most a day old.
+pub fn verify_daily() {
+    if last_verified().is_none_or(|v| v.finished.elapsed() >= VERIFY_REUSE * 60 * 24) {
+        verify_in_background();
     }
+}
+
+type Running = std::sync::Arc<tokio::sync::Mutex<()>>;
+
+/// Held while the chain of a data directory is being verified: one run at a time.
+fn running() -> Running {
+    static RUNNING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Running>>> =
+        std::sync::LazyLock::new(Default::default);
+    RUNNING
+        .lock()
+        .unwrap()
+        .entry(super::support::data_dir())
+        .or_default()
+        .clone()
+}
+
+async fn verify_and_keep() -> laravel::Result<Verified> {
     let report = verify(None).await?;
     let verified = Verified {
         finished: std::time::Instant::now(),
@@ -230,137 +263,255 @@ pub async fn verify_cached() -> laravel::Result<Verified> {
     Ok(verified)
 }
 
+/// Start a verification in the background and return at once; `last_verified` shows its result.
+/// Does nothing while one is running.
+pub fn verify_in_background() {
+    let Ok(guard) = running().try_lock_owned() else { return };
+    laravel::task::spawn(async move {
+        let _guard = guard;
+        match verify_and_keep().await {
+            Ok(v) if v.report.ok() => {}
+            Ok(v) => {
+                tracing::error!(target: "guide::audit", problems = v.report.problems.len(), "audit chain verification found problems")
+            }
+            Err(error) => {
+                tracing::error!(target: "guide::audit", error = %error, "audit chain verification failed")
+            }
+        }
+    });
+}
+
+/// F-16: the audit API and the panel show the chain state without re-hashing the whole log on
+/// every page: one full `verify` serves both for 60 s, also while new events arrive. A second caller
+/// waits for the running one, and a caller that gives up does not stop it.
+pub async fn verify_cached() -> laravel::Result<Verified> {
+    if let Some(verified) = verified_recently() {
+        return Ok(verified);
+    }
+    laravel::task::spawn(async {
+        let running = running();
+        let _guard = running.lock().await;
+        match verified_recently() {
+            Some(verified) => Ok(verified),
+            None => verify_and_keep().await,
+        }
+    })
+    .await
+    .map_err(|e| laravel::Error::from(std::io::Error::other(e.to_string())))?
+}
+
+/// Rows read at a time: the log grows for years, and between two pages the node's only database
+/// connection is free for requests.
+const VERIFY_PAGE: i64 = 10_000;
+
 /// As `verify`, against any number of externally kept checkpoints (`--checkpoint-dir`).
 /// A chain whose oldest rows were archived (F-06) starts at a signed period record: its first
 /// row must follow the period's last sequence number and link to the period's last hash.
 pub async fn verify_all(external: Vec<Value>) -> laravel::Result<VerifyReport> {
-    // Checkpoints, then events, then periods: whatever is written between these reads, a
-    // checkpoint's event is in the log or in a period that is read after it.
-    let checkpoints = db::query!("SELECT seq, head_hash, signature, key_id FROM checkpoints ORDER BY id")
+    loop {
+        let closed = last_closed().await?;
+        let report = verify_pages(&external).await?;
+        // A period closed under the scan took rows away before they were read: start again.
+        if last_closed().await? == closed {
+            return Ok(report);
+        }
+    }
+}
+
+async fn last_closed() -> laravel::Result<i64> {
+    Ok(db::query!("SELECT COALESCE(MAX(last_seq), 0) FROM audit_periods")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0))
+}
+
+/// Hashing and signature checks grow with the log: not on an async thread.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> laravel::Result<T> + Send + 'static) -> laravel::Result<T> {
+    laravel::task::spawn_blocking(work)
+        .await
+        .map_err(|e| laravel::Error::from(std::io::Error::other(e.to_string())))?
+}
+
+async fn verify_pages(external: &[Value]) -> laravel::Result<VerifyReport> {
+    let trusted = audit_public_key()?;
+    // Checkpoints before events: the event of a stored checkpoint is then in the log or in a period.
+    let mut signed = Signed::default();
+    let mut after = 0;
+    loop {
+        let page = db::query!(
+            "SELECT id, seq, head_hash, signature, key_id FROM checkpoints WHERE id > {after} ORDER BY id LIMIT {VERIFY_PAGE}"
+        )
         .select_as::<Checkpoint>()
         .await?;
-    let rows = db::query!("SELECT seq, event, prev_hash, hash FROM audit_events ORDER BY seq")
-        .select_as::<Row>()
-        .await?;
+        let Some(last) = page.last() else { break };
+        after = last.id;
+        let trusted = trusted.clone();
+        signed = blocking(move || signed.add(page, &trusted, true)).await?;
+    }
+    let external = external
+        .iter()
+        .map(|value| Checkpoint {
+            id: 0,
+            seq: value["seq"].as_i64().unwrap_or(0),
+            head_hash: value["headHash"].as_str().unwrap_or_default().into(),
+            signature: value["signature"].as_str().unwrap_or_default().into(),
+            key_id: value["keyId"].as_str().unwrap_or_default().into(),
+        })
+        .collect();
+    let key = trusted.clone();
+    signed = blocking(move || signed.add(external, &key, false)).await?;
+
     let periods = db::query!(
         "SELECT first_seq, last_seq, last_hash, archive_sha256, signature, key_id FROM audit_periods ORDER BY id"
     )
     .select_as::<Period>()
     .await?;
-    let trusted = audit_public_key()?;
-    // Hashing and signature checks grow with the log: not on an async thread.
-    laravel::task::spawn_blocking(move || check_chain(rows, checkpoints, periods, external, &trusted))
-        .await
-        .map_err(|e| laravel::Error::from(std::io::Error::other(e.to_string())))?
+    let mut chain = Chain::start(&periods, &trusted, signed.heads.iter().map(|(seq, _)| *seq).collect())?;
+    let mut after = chain.report.archived_to.unwrap_or(0);
+    loop {
+        // Rows the archive covers may still be present (see `close_period`); they are not read.
+        let page = db::query!(
+            "SELECT seq, event, prev_hash, hash FROM audit_events WHERE seq > {after} ORDER BY seq LIMIT {VERIFY_PAGE}"
+        )
+        .select_as::<Row>()
+        .await?;
+        let Some(last) = page.last() else { break };
+        after = last.seq;
+        chain = blocking(move || chain.add(page)).await?;
+    }
+    Ok(chain.finish(signed))
 }
 
-fn check_chain(
-    rows: Vec<Row>,
-    mut checkpoints: Vec<Checkpoint>,
-    periods: Vec<Period>,
-    external: Vec<Value>,
-    trusted: &str,
-) -> laravel::Result<VerifyReport> {
-    let mut report = VerifyReport {
-        events: rows.len() as i64,
-        ..Default::default()
-    };
-    let mut archived_to = 0;
-    for period in &periods {
-        if period.key_id != trusted || !period_signature_ok(period)? {
-            report.problems.push(format!(
-                "period {}..{}: signature invalid",
-                period.first_seq, period.last_seq
-            ));
-        } else if period.first_seq != archived_to + 1 {
-            report.problems.push(format!(
-                "period {}..{}: does not follow the previous period",
-                period.first_seq, period.last_seq
-            ));
-        } else {
-            archived_to = period.last_seq;
-        }
-    }
-    let mut prev = [0u8; 32];
-    let mut expected_seq = 1;
-    if archived_to > 0 {
-        let anchor = periods
-            .iter()
-            .rev()
-            .find(|p| p.last_seq == archived_to)
-            .expect("anchor period");
-        prev = decode_hash(&anchor.last_hash)?;
-        expected_seq = archived_to + 1;
-        report.archived_to = Some(archived_to);
-    }
-    // Rows the archive covers may still be present (deletion runs after the period is signed).
-    let rows: Vec<Row> = rows.into_iter().filter(|row| row.seq > archived_to).collect();
-    let mut hashes = std::collections::HashMap::new();
-    for row in &rows {
-        if row.seq != expected_seq {
-            report
-                .problems
-                .push(format!("sequence gap: expected {expected_seq}, found {}", row.seq));
-            expected_seq = row.seq;
-        }
-        if row.prev_hash != b64(&prev) {
-            report
-                .problems
-                .push(format!("seq {}: previous hash does not match", row.seq));
-        }
-        let event: Value = serde_json::from_str(&row.event).unwrap_or(Value::Null);
-        if event.get("seq").and_then(Value::as_i64) != Some(row.seq) {
-            report
-                .problems
-                .push(format!("seq {}: event body sequence mismatch", row.seq));
-        }
-        let computed = guide_crypto::audit_next_hash(&prev, &event)?;
-        if b64(&computed) != row.hash {
-            report
-                .problems
-                .push(format!("seq {}: event modified (hash mismatch)", row.seq));
-        }
-        prev = decode_hash(&row.hash).unwrap_or(computed);
-        hashes.insert(row.seq, row.hash.clone());
-        expected_seq += 1;
-    }
-    report.head_hash = rows.last().map(|row| row.hash.clone());
+/// The checkpoints: verified one by one, of which only sequence number and hash are kept.
+#[derive(Default)]
+struct Signed {
+    heads: Vec<(i64, String)>,
+    max_seq: Option<i64>,
+    last_seq: i64,
+    problems: Vec<String>,
+}
 
-    // Every stored checkpoint is checked, so deleting or rewriting older ones is noticed too.
-    if checkpoints.windows(2).any(|w| w[1].seq < w[0].seq) {
-        report.problems.push("checkpoints out of order".into());
-    }
-    for value in external {
-        checkpoints.push(Checkpoint {
-            seq: value["seq"].as_i64().unwrap_or(0),
-            head_hash: value["headHash"].as_str().unwrap_or_default().into(),
-            signature: value["signature"].as_str().unwrap_or_default().into(),
-            key_id: value["keyId"].as_str().unwrap_or_default().into(),
-        });
-    }
-    for checkpoint in &checkpoints {
-        report.checkpoint_seq = Some(report.checkpoint_seq.unwrap_or(0).max(checkpoint.seq));
-        if checkpoint.key_id != trusted || !signature_ok(checkpoint)? {
-            report
-                .problems
-                .push(format!("checkpoint {}: signature invalid", checkpoint.seq));
-            continue;
+impl Signed {
+    fn add(mut self, page: Vec<Checkpoint>, trusted: &str, stored: bool) -> laravel::Result<Self> {
+        for checkpoint in page {
+            // Every stored checkpoint is checked, so deleting or rewriting older ones is noticed too.
+            if stored && checkpoint.seq < self.last_seq && !self.problems.iter().any(|p| p == OUT_OF_ORDER) {
+                self.problems.push(OUT_OF_ORDER.into());
+            }
+            if stored {
+                self.last_seq = checkpoint.seq;
+            }
+            self.max_seq = self.max_seq.max(Some(checkpoint.seq));
+            if checkpoint.key_id != trusted || !signature_ok(&checkpoint)? {
+                self.problems
+                    .push(format!("checkpoint {}: signature invalid", checkpoint.seq));
+            } else {
+                self.heads.push((checkpoint.seq, checkpoint.head_hash));
+            }
         }
-        match hashes.get(&checkpoint.seq) {
-            // Covered by a signed, archived period: its rows live in the archive file.
-            None if checkpoint.seq <= archived_to => {}
-            None => report.problems.push(format!(
-                "truncated: checkpoint covers seq {} but log ends at {}",
-                checkpoint.seq,
-                rows.last().map_or(0, |row| row.seq)
-            )),
-            Some(hash) if *hash != checkpoint.head_hash => report
-                .problems
-                .push(format!("checkpoint {}: head hash differs", checkpoint.seq)),
-            _ => {}
-        }
+        Ok(self)
     }
-    Ok(report)
+}
+
+const OUT_OF_ORDER: &str = "checkpoints out of order";
+
+/// The walk along the chain, page by page: it keeps the previous hash and those of the rows a
+/// checkpoint names.
+struct Chain {
+    report: VerifyReport,
+    prev: [u8; 32],
+    expected_seq: i64,
+    last_seq: i64,
+    wanted: std::collections::HashSet<i64>,
+    found: std::collections::HashMap<i64, String>,
+}
+
+impl Chain {
+    fn start(periods: &[Period], trusted: &str, wanted: std::collections::HashSet<i64>) -> laravel::Result<Self> {
+        let mut chain = Self {
+            report: VerifyReport::default(),
+            prev: [0; 32],
+            expected_seq: 1,
+            last_seq: 0,
+            wanted,
+            found: Default::default(),
+        };
+        let mut anchor: Option<&Period> = None;
+        for period in periods {
+            if period.key_id != trusted || !period_signature_ok(period)? {
+                chain.report.problems.push(format!(
+                    "period {}..{}: signature invalid",
+                    period.first_seq, period.last_seq
+                ));
+            } else if period.first_seq != anchor.map_or(0, |a| a.last_seq) + 1 {
+                chain.report.problems.push(format!(
+                    "period {}..{}: does not follow the previous period",
+                    period.first_seq, period.last_seq
+                ));
+            } else {
+                anchor = Some(period);
+            }
+        }
+        if let Some(anchor) = anchor {
+            chain.prev = decode_hash(&anchor.last_hash)?;
+            chain.expected_seq = anchor.last_seq + 1;
+            chain.report.archived_to = Some(anchor.last_seq);
+        }
+        Ok(chain)
+    }
+
+    fn add(mut self, page: Vec<Row>) -> laravel::Result<Self> {
+        let problems = &mut self.report.problems;
+        for row in page {
+            if row.seq != self.expected_seq {
+                problems.push(format!(
+                    "sequence gap: expected {}, found {}",
+                    self.expected_seq, row.seq
+                ));
+            }
+            if row.prev_hash != b64(&self.prev) {
+                problems.push(format!("seq {}: previous hash does not match", row.seq));
+            }
+            let event: Value = serde_json::from_str(&row.event).unwrap_or(Value::Null);
+            if event.get("seq").and_then(Value::as_i64) != Some(row.seq) {
+                problems.push(format!("seq {}: event body sequence mismatch", row.seq));
+            }
+            let computed = guide_crypto::audit_next_hash(&self.prev, &event)?;
+            if b64(&computed) != row.hash {
+                problems.push(format!("seq {}: event modified (hash mismatch)", row.seq));
+            }
+            self.prev = decode_hash(&row.hash).unwrap_or(computed);
+            self.expected_seq = row.seq + 1;
+            self.last_seq = row.seq;
+            self.report.events += 1;
+            if self.wanted.contains(&row.seq) {
+                self.found.insert(row.seq, row.hash.clone());
+            }
+            self.report.head_hash = Some(row.hash);
+        }
+        Ok(self)
+    }
+
+    fn finish(self, signed: Signed) -> VerifyReport {
+        let mut report = self.report;
+        report.checkpoint_seq = signed.max_seq;
+        report.problems.extend(signed.problems);
+        for (seq, head_hash) in signed.heads {
+            match self.found.get(&seq) {
+                // Covered by a signed, archived period: its rows live in the archive file.
+                None if seq <= report.archived_to.unwrap_or(0) => {}
+                None => report.problems.push(format!(
+                    "truncated: checkpoint covers seq {seq} but log ends at {}",
+                    self.last_seq
+                )),
+                Some(hash) if *hash != head_hash => {
+                    report.problems.push(format!("checkpoint {seq}: head hash differs"))
+                }
+                _ => {}
+            }
+        }
+        report
+    }
 }
 
 #[derive(db::FromRow)]
@@ -413,16 +564,20 @@ fn verify_with_key(key_id: &str, signature: &str, bytes: &[u8]) -> bool {
 
 const MIN_PERIOD_MS: i64 = 86_400_000;
 
-/// F-06: close the audit period of every event older than `cutoff_ms`. Order: a closing event
-/// and a checkpoint are appended, the rows are written to a fsynced archive file under
-/// `<data_dir>/audit-archive/`, the period is signed and stored, and only then are the rows
-/// deleted (the delete trigger admits only rows a period covers). The newest row is never
-/// archived, so new events keep linking to the chain.
+/// F-06: close the audit period of every event older than `cutoff_ms`. Order: the rows are read and
+/// must be complete, a closing event and a checkpoint are appended, the rows are written to a
+/// fsynced archive file under `<data_dir>/audit-archive/`, and one transaction then stores the signed
+/// period and deletes the rows (the delete trigger admits only rows a period covers). The newest row
+/// is never archived, so new events keep linking to the chain.
 pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>> {
-    let Some(oldest) = db::query!("SELECT seq FROM audit_events ORDER BY seq LIMIT 1")
-        .scalar::<i64>()
-        .await?
-    else {
+    let closed = last_closed().await?;
+    // Earlier versions deleted in a second step; rows left behind by an interruption are archived.
+    if closed > 0 && oldest_seq().await?.is_some_and(|seq| seq <= closed) {
+        db::query!("DELETE FROM audit_events WHERE seq <= {closed}")
+            .delete()
+            .await?;
+    }
+    let Some(oldest) = oldest_seq().await? else {
         return Ok(None);
     };
     // Close at most about one period per day: the oldest row must be a full day past the cutoff,
@@ -434,6 +589,12 @@ pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>>
     if oldest_at >= cutoff_ms - MIN_PERIOD_MS {
         return Ok(None);
     }
+    let first = closed + 1;
+    if oldest != first {
+        // Rows are missing at the start of the log. Signing a period over the gap would hide it.
+        tracing::error!(target: "guide::audit", expected = first, found = oldest, "audit period not closed: the log has a gap");
+        return Ok(None);
+    }
     let Some(last) = db::query!("SELECT MAX(seq) FROM audit_events WHERE at < {cutoff_ms}")
         .scalar::<Option<i64>>()
         .await?
@@ -441,19 +602,27 @@ pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>>
     else {
         return Ok(None);
     };
-    let reason = format!("seq {oldest}..{last}");
+    let rows = db::query!(
+        "SELECT seq, event, prev_hash, hash FROM audit_events WHERE seq BETWEEN {first} AND {last} ORDER BY seq"
+    )
+    .select_as::<Row>()
+    .await?;
+    if rows.len() as i64 != last - first + 1 {
+        // Another process closed this period and took the rows away: its archive file has the same
+        // name and is their only copy. Otherwise rows are missing, and an archive would hide it.
+        if last_closed().await? == closed {
+            tracing::error!(target: "guide::audit", first, last, found = rows.len(), "audit period not closed: the log has a gap");
+        }
+        return Ok(None);
+    }
+    let reason = format!("seq {first}..{last}");
     super::support::tx(async |_| {
         append(Event::new("audit.period.close").actor("system").reason(reason.as_str())).await?;
         Ok(())
     })
     .await
-    .map_err(|e| laravel::Error::from(std::io::Error::other(e.code)))?;
+    .map_err(laravel::Error::from)?;
     checkpoint().await?;
-    let rows = db::query!(
-        "SELECT seq, event, prev_hash, hash FROM audit_events WHERE seq BETWEEN {oldest} AND {last} ORDER BY seq"
-    )
-    .select_as::<Row>()
-    .await?;
     let mut archive = String::new();
     for row in &rows {
         archive.push_str(
@@ -465,26 +634,37 @@ pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>>
     let digest = super::support::sha256_b64(archive.as_bytes());
     let file = super::support::data_dir()
         .join("audit-archive")
-        .join(format!("period-{oldest:012}-{last:012}.jsonl"));
+        .join(format!("period-{first:012}-{last:012}.jsonl"));
     guide_pki::write_file(&file, archive.as_bytes(), 0o600)?;
     let key = audit_key()?;
-    let signature = b64(&key.sign(&period_bytes(oldest, last, &last_hash, &digest)?).to_bytes());
+    let signature = b64(&key.sign(&period_bytes(first, last, &last_hash, &digest)?).to_bytes());
     let key_id = audit_public_key()?;
     let at = now_ms();
-    let first = db::query!("SELECT COALESCE(MAX(last_seq), 0) + 1 FROM audit_periods")
-        .scalar::<i64>()
-        .await?
-        .unwrap_or(1);
-    db::query!(
-        "INSERT INTO audit_periods (first_seq, last_seq, last_hash, archive_sha256, signature, key_id, closed_at)
-         VALUES ({first}, {last}, {last_hash}, {digest}, {signature}, {key_id}, {at})"
-    )
-    .insert()
-    .await?;
-    db::query!("DELETE FROM audit_events WHERE seq <= {last}")
-        .delete()
+    let stored = super::support::tx(async |_| {
+        // `guide:cleanup` beside `serve`: the other process may have closed this period.
+        if last_closed().await? != closed {
+            return Ok(false);
+        }
+        db::query!(
+            "INSERT INTO audit_periods (first_seq, last_seq, last_hash, archive_sha256, signature, key_id, closed_at)
+             VALUES ({first}, {last}, {last_hash}, {digest}, {signature}, {key_id}, {at})"
+        )
+        .insert()
         .await?;
-    Ok(Some((oldest, last)))
+        db::query!("DELETE FROM audit_events WHERE seq <= {last}")
+            .delete()
+            .await?;
+        Ok(true)
+    })
+    .await
+    .map_err(laravel::Error::from)?;
+    Ok(stored.then_some((first, last)))
+}
+
+async fn oldest_seq() -> laravel::Result<Option<i64>> {
+    db::query!("SELECT seq FROM audit_events ORDER BY seq LIMIT 1")
+        .scalar::<i64>()
+        .await
 }
 
 /// F-07: copy a fresh signed checkpoint to `dir` (an off-node mount). The directory must exist

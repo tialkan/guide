@@ -3,6 +3,11 @@
 //! wrapped to exactly the conversation's current active device set.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
 
 use guide_contracts::{
     AckMessagesRequest, ConversationDevices, ConversationKind, ConversationReceipts, ConversationView,
@@ -16,11 +21,19 @@ use uuid::Uuid;
 
 use super::audit::{self, Event};
 use super::auth::Principal;
-use super::support::{ApiErr, ApiResult, fail, iso, new_id, now_ms, parse_json, tx};
+use super::support::{ApiErr, ApiResult, data_dir, fail, iso, new_id, now_ms, parse_json, tx};
 
 pub const PAGE_LIMIT: u64 = 100;
 pub const PENDING_LIMIT: i64 = 500;
+/// With `after`, one answer carries at most this much message JSON (but always one message).
+pub const PENDING_BYTES: usize = 8 * 1024 * 1024;
+const PENDING_STEP: i64 = 50;
 pub const MAX_ACK_IDS: usize = 500;
+/// Stored message bytes one sender may have waiting for delivery, apart from the file quota: 507
+/// `message_quota_exceeded`. Wide, so a recipient who is offline for weeks blocks nobody.
+pub const MESSAGE_QUOTA_BYTES: i64 = 500_000_000;
+/// New messages one device may post per minute (429 `rate_limited`); repeats are not counted.
+pub const MESSAGES_PER_MINUTE: u32 = 300;
 pub const RECEIPTS_LIMIT: i64 = 200;
 
 // ---------------------------------------------------------------- rows
@@ -95,6 +108,12 @@ async fn is_member(conversation: &str, user: &str) -> laravel::Result<bool> {
     .await?
     .unwrap_or(0)
         > 0)
+}
+
+async fn role_of(conversation: &str, user: &str) -> laravel::Result<Option<String>> {
+    db::query!("SELECT role FROM conversation_members WHERE conversation_id = {conversation} AND user_id = {user}")
+        .scalar::<String>()
+        .await
 }
 
 /// The conversation, visible to members only. Anyone else (an administrator included) gets the
@@ -218,7 +237,7 @@ fn clean_title(title: Option<&str>) -> ApiResult<Option<String>> {
 
 /// Active users with the USER role among `ids` that `me` may reach (F-14); any other id is
 /// refused as a whole.
-async fn eligible_users(me: &str, ids: &[Uuid]) -> ApiResult<Vec<String>> {
+async fn eligible_users(me: &str, ids: &BTreeSet<Uuid>) -> ApiResult<Vec<String>> {
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let id = id.to_string();
@@ -239,9 +258,7 @@ async fn eligible_users(me: &str, ids: &[Uuid]) -> ApiResult<Vec<String>> {
 pub async fn create(p: &Principal, raw: &[u8]) -> ApiResult<(bool, ConversationView)> {
     let (me, device) = caller(p)?;
     let input: CreateConversationRequest = parse_json(raw)?;
-    let mut others: Vec<Uuid> = input.member_user_ids.clone();
-    others.sort();
-    others.dedup();
+    let others: BTreeSet<Uuid> = input.member_user_ids.iter().copied().collect();
     if others.iter().any(|u| u.to_string() == me) {
         return Err(ApiErr::bad_request("invalid_members").field("memberUserIds", "caller is added by the server"));
     }
@@ -413,16 +430,27 @@ pub async fn devices(p: &Principal, id: &str) -> ApiResult<ConversationDevices> 
 pub async fn update_members(p: &Principal, id: &str, raw: &[u8]) -> ApiResult<ConversationView> {
     let (me, device) = caller(p)?;
     let input: UpdateMembersRequest = parse_json(raw)?;
+    // Every id costs a lookup: no list longer than a full group, and only for the owner.
+    let add: BTreeSet<Uuid> = input.add_user_ids.iter().copied().collect();
+    let remove: BTreeSet<Uuid> = input.remove_user_ids.iter().copied().collect();
+    for (ids, field) in [(&add, "addUserIds"), (&remove, "removeUserIds")] {
+        if ids.len() > MAX_GROUP_MEMBERS {
+            return Err(ApiErr::bad_request("invalid_members").field(field, "at most 64 users"));
+        }
+    }
     let row = visible(p, id).await?;
     if row.kind != "GROUP" {
         return Err(ApiErr::conflict("not_group"));
+    }
+    if role_of(&row.id, &me).await?.as_deref() != Some("OWNER") {
+        return Err(ApiErr::forbidden("owner_required"));
     }
     let title = match &input.title {
         Some(t) => Some(clean_title(Some(t))?),
         None => None,
     };
-    let add = eligible_users(&me, &input.add_user_ids).await?;
-    let remove: Vec<String> = input.remove_user_ids.iter().map(Uuid::to_string).collect();
+    let add = eligible_users(&me, &add).await?;
+    let remove: Vec<String> = remove.iter().map(Uuid::to_string).collect();
     if remove.contains(&me) {
         return Err(ApiErr::bad_request("invalid_members").field("removeUserIds", "use /leave"));
     }
@@ -434,9 +462,8 @@ pub async fn update_members(p: &Principal, id: &str, raw: &[u8]) -> ApiResult<Co
         if current.version as u64 != input.expected_version {
             return fail(ApiErr::conflict("version_conflict"));
         }
-        let role = db::query!("SELECT role FROM conversation_members WHERE conversation_id = {conversation} AND user_id = {me}")
-            .scalar::<String>()
-            .await?;
+        // Again under the write lock: ownership may have passed on since.
+        let role = role_of(&conversation, &me).await?;
         if role.as_deref() != Some("OWNER") {
             return fail(ApiErr::forbidden("owner_required"));
         }
@@ -522,9 +549,16 @@ pub async fn leave(p: &Principal, id: &str) -> ApiResult<()> {
 
 // ---------------------------------------------------------------- messages
 
-/// `None` when the ciphertext is gone or unreadable.
+/// `None` when the ciphertext is gone or unreadable. An unreadable record is never acknowledged on
+/// the reader's behalf; its id goes to the log.
 fn message_view(row: MessageRow) -> Option<MessageView> {
-    let sealed = serde_json::from_str::<SealedMessage>(&row.body?).ok()?;
+    let sealed = match serde_json::from_str::<SealedMessage>(&row.body?) {
+        Ok(sealed) => sealed,
+        Err(error) => {
+            tracing::error!(message = %row.id, line = error.line(), column = error.column(), "stored message cannot be decoded");
+            return None;
+        }
+    };
     Some(MessageView {
         message_id: row.id.parse().unwrap_or_default(),
         conversation_id: row.conversation_id.parse().unwrap_or_default(),
@@ -547,6 +581,27 @@ async fn load_message(id: &str) -> laravel::Result<Option<MessageRow>> {
     )
     .select_one_as::<MessageRow>()
     .await
+}
+
+type Window = (Instant, u32);
+
+/// Messages posted per (data directory, device) in the running minute.
+static POSTED: LazyLock<Mutex<HashMap<(PathBuf, String), Window>>> = LazyLock::new(Default::default);
+
+fn within_rate(device: &str) -> bool {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let mut posted = POSTED.lock().unwrap();
+    if posted.len() > 4096 {
+        posted.retain(|_, (since, _)| since.elapsed() < MINUTE);
+    }
+    let (since, count) = posted
+        .entry((data_dir(), device.to_string()))
+        .or_insert((Instant::now(), 0));
+    if since.elapsed() >= MINUTE {
+        (*since, *count) = (Instant::now(), 0);
+    }
+    *count += 1;
+    *count <= MESSAGES_PER_MINUTE
 }
 
 /// POST /conversations/{id}/messages. Returns (created, view).
@@ -576,6 +631,9 @@ pub async fn store(p: &Principal, id: &str, raw: &[u8]) -> ApiResult<(bool, Mess
             return Ok((false, view));
         }
         return Err(ApiErr::conflict("message_exists"));
+    }
+    if !within_rate(&device) {
+        return Err(ApiErr::rate_limited());
     }
     let current_key = db::query!("SELECT current_key_version FROM devices WHERE id = {device}")
         .scalar::<i64>()
@@ -616,6 +674,18 @@ pub async fn store(p: &Principal, id: &str, raw: &[u8]) -> ApiResult<(bool, Mess
         if expected != wrapped_set {
             return fail(ApiErr::conflict("recipients_mismatch"));
         }
+        let waiting = db::query!(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM messages WHERE sender_user_id = {me} AND body IS NOT NULL"
+        )
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+        if waiting + size > MESSAGE_QUOTA_BYTES {
+            return fail(
+                ApiErr::new(StatusCode::INSUFFICIENT_STORAGE, "message_quota_exceeded").field("quota", "exceeded"),
+            );
+        }
+        crate::transfers::check_free_disk(crate::transfers::reserved_bytes().await?, size).await?;
         db::query!(
             "INSERT INTO messages (id, conversation_id, sender_user_id, sender_device_id, conversation_version, message_hash, body, size_bytes, received_at, expires_at)
              VALUES ({message_id}, {conversation}, {me}, {device}, {conversation_version}, {hash}, {body}, {size}, {now}, {expires})"
@@ -699,22 +769,56 @@ pub async fn page(p: &Principal, id: &str, query: PageQuery) -> ApiResult<Messag
 }
 
 /// GET /messages/pending: undelivered messages for the caller's device, across conversations
-/// the caller still belongs to.
-pub async fn pending(p: &Principal) -> ApiResult<Vec<MessageView>> {
+/// the caller still belongs to. Without `after` one page of up to [`PENDING_LIMIT`]. With it, the
+/// messages behind that cursor, cut at [`PENDING_BYTES`]; only an empty answer means the end.
+pub async fn pending(p: &Principal, after: Option<&str>) -> ApiResult<Vec<MessageView>> {
     let (me, device) = caller(p)?;
+    let (mut cursor, limit) = match after {
+        Some(cursor) => (parse_cursor(cursor)?, PENDING_STEP),
+        None => ((-1, String::new()), PENDING_LIMIT),
+    };
+    let mut out = Vec::new();
+    let mut bytes = 0;
+    loop {
+        let rows = pending_rows(&me, &device, &cursor, limit).await?;
+        let end = (rows.len() as i64) < limit;
+        for row in rows {
+            let size = row.body.as_ref().map_or(0, String::len);
+            if after.is_some() && !out.is_empty() && bytes + size > PENDING_BYTES {
+                return Ok(out);
+            }
+            cursor = (row.received_at, row.id.clone());
+            if let Some(view) = message_view(row) {
+                bytes += size;
+                out.push(view);
+            }
+        }
+        // Records that cannot be decoded must not look like the end: read on until something can.
+        if end || out.len() as i64 >= PENDING_LIMIT || (after.is_none() && !out.is_empty()) {
+            return Ok(out);
+        }
+    }
+}
+
+async fn pending_rows(
+    me: &str,
+    device: &str,
+    (after_at, after_id): &(i64, String),
+    limit: i64,
+) -> laravel::Result<Vec<MessageRow>> {
     let now = now_ms();
-    let rows = db::query!(
+    db::query!(
         "SELECT m.id, m.conversation_id, m.sender_user_id, m.sender_device_id, m.body, m.received_at, m.expires_at,
                 (SELECT COUNT(*) FROM message_deliveries x WHERE x.message_id = m.id AND x.acked_at IS NOT NULL) AS delivered,
                 (SELECT COUNT(*) FROM message_deliveries x WHERE x.message_id = m.id) AS devices
          FROM messages m JOIN message_deliveries d ON d.message_id = m.id AND d.device_id = {device}
          JOIN conversation_members c ON c.conversation_id = m.conversation_id AND c.user_id = {me}
          WHERE d.acked_at IS NULL AND m.body IS NOT NULL AND m.expires_at > {now}
-         ORDER BY m.received_at, m.id LIMIT {PENDING_LIMIT}"
+           AND (m.received_at > {after_at} OR (m.received_at = {after_at} AND m.id > {after_id}))
+         ORDER BY m.received_at, m.id LIMIT {limit}"
     )
     .select_as::<MessageRow>()
-    .await?;
-    Ok(rows.into_iter().filter_map(message_view).collect())
+    .await
 }
 
 /// POST /messages/ack: idempotent delivery marks for the caller's device; senders get a hint.
@@ -878,16 +982,30 @@ pub async fn receipts(p: &Principal, id: &str) -> ApiResult<ConversationReceipts
 
 /// Read rows live as long as their message's TTL, not its ciphertext: a body purged after full
 /// delivery still shows its read state until `expires_at`.
+///
+/// A pass looks only at messages that expired since the previous one (with a day to spare): message
+/// rows stay for good, and no read can be added to an expired message. The first pass of a process
+/// looks at all of them.
 pub async fn purge_expired_reads() -> ApiResult<u64> {
+    static DONE_TO: LazyLock<Mutex<HashMap<PathBuf, i64>>> = LazyLock::new(Default::default);
     let now = now_ms();
-    tx(async |_| {
-        db::query!(
-            "DELETE FROM message_reads WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id = message_reads.message_id AND m.expires_at <= {now})"
+    let from = DONE_TO
+        .lock()
+        .unwrap()
+        .get(&data_dir())
+        .map_or(0, |done| done.min(&now) - 86_400_000);
+    let removed = tx(async |_| {
+        let removed = db::query!(
+            "DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE expires_at > {from} AND expires_at <= {now})"
         )
         .delete()
-        .await
+        .await?;
+        super::retention::count_purged("message_reads", removed).await?;
+        Ok(removed)
     })
-    .await
+    .await?;
+    DONE_TO.lock().unwrap().insert(data_dir(), now);
+    Ok(removed)
 }
 
 // ---------------------------------------------------------------- retention

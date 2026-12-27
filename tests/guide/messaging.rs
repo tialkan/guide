@@ -660,3 +660,169 @@ async fn m06_admin_cannot_read_content(app: Application) {
     );
     assert!(!text.contains("Gizli-Başlık-XYZ") && !text.contains(&sealed.body.ciphertext));
 }
+
+/// Stored bodies count against the sender's own quota, which has its own 507 code. An acknowledged
+/// message gives its bytes back, and a repeat of a stored message is answered whatever the quota.
+#[laravel::test(app = node)]
+async fn the_message_quota_is_507_and_an_ack_releases_it(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let (_, direct) = conversation(&alice, "DIRECT", &[&bob], None).await;
+    let set = devices(&alice, direct.conversation_id).await;
+    let write = |text: &str| seal(&alice, direct.conversation_id, set.version, &set, text);
+    let first = write("bir");
+    post(&alice, &first).await.expect(201);
+    // As if the waiting messages were that large.
+    let full = app::services::messaging::MESSAGE_QUOTA_BYTES;
+    laravel::db::query!("UPDATE messages SET size_bytes = {full}")
+        .update()
+        .await
+        .unwrap();
+    let second = write("iki");
+    let refused = post(&alice, &second).await;
+    refused.expect(507);
+    assert_eq!(refused.code(), "message_quota_exceeded");
+    post(&alice, &first).await.expect(200);
+    post(&bob, &seal(&bob, direct.conversation_id, set.version, &set, "bob"))
+        .await
+        .expect(201);
+
+    ack(&bob, &[first.body.header.message_id]).await;
+    app::transfers::cleanup::run_once().await.unwrap();
+    post(&alice, &second).await.expect(201);
+}
+
+/// Messages keep the same free disk floor as files, after everything the queue has promised.
+#[laravel::test]
+async fn messages_respect_the_free_disk_floor() {
+    let app = app::testing::node_with(&app::testing::fresh_dir(), &[("GUIDE_MIN_FREE_PERCENT", "1")]);
+    app.scope(async || {
+        let world = World::new(&app).await;
+        let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+        let (_, direct) = conversation(&alice, "DIRECT", &[&bob], None).await;
+        let set = devices(&alice, direct.conversation_id).await;
+        let t = crate::transfers::create(&alice, &bob, 10).await;
+        // More than any disk holds.
+        let (id, bytes) = (t.transfer_id.to_string(), i64::MAX / 4);
+        laravel::db::query!(
+            "INSERT INTO reservations (transfer_id, user_id, bytes, created_at) VALUES ({id}, {alice.user_id}, {bytes}, 1)"
+        )
+        .insert()
+        .await
+        .unwrap();
+        let refused = post(&alice, &seal(&alice, direct.conversation_id, set.version, &set, "a")).await;
+        refused.expect(507);
+        assert_eq!(refused.code(), "insufficient_storage");
+    })
+    .await;
+}
+
+/// One device cannot post without end; a repeat of a stored message costs nothing.
+#[laravel::test(app = node)]
+async fn posting_is_limited_per_device_and_minute(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let (_, direct) = conversation(&alice, "DIRECT", &[&bob], None).await;
+    let set = devices(&alice, direct.conversation_id).await;
+    let first = seal(&alice, direct.conversation_id, set.version, &set, "ilk");
+    post(&alice, &first).await.expect(201);
+    let stale = seal(&alice, direct.conversation_id, set.version + 1, &set, "eski sürüm");
+    for _ in 1..app::services::messaging::MESSAGES_PER_MINUTE {
+        post(&alice, &stale).await.expect(409);
+    }
+    let refused = post(
+        &alice,
+        &seal(&alice, direct.conversation_id, set.version, &set, "fazla"),
+    )
+    .await;
+    refused.expect(429);
+    assert_eq!(refused.code(), "rate_limited");
+    post(&alice, &first).await.expect(200);
+    post(&bob, &seal(&bob, direct.conversation_id, set.version, &set, "bob"))
+        .await
+        .expect(201);
+}
+
+/// The member list is bounded and the owner checked before a single id is looked up.
+#[laravel::test(app = node)]
+async fn member_changes_are_bounded_and_owner_first(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let carol = world.member("carol").await;
+    let (_, group) = conversation(&alice, "GROUP", &[&bob], Some("grup")).await;
+    let path = format!("/api/v1/conversations/{}/members", group.conversation_id);
+    let change = |add: Vec<String>| json!({"expectedVersion": group.version, "addUserIds": add, "removeUserIds": []});
+    let strangers: Vec<String> = (0..65).map(|_| Uuid::new_v4().to_string()).collect();
+    let long = alice.client.patch(&path, change(strangers.clone())).await;
+    long.expect(400);
+    assert_eq!(long.code(), "invalid_members");
+    // An unknown id would answer 404: the member who is not the owner never gets that far.
+    let other = bob.client.patch(&path, change(strangers[..1].to_vec())).await;
+    other.expect(403);
+    assert_eq!(other.code(), "owner_required");
+    let twice = vec![carol.user_id.clone(); 65];
+    alice.client.patch(&path, change(twice)).await.expect(200);
+}
+
+/// `after` pages through the waiting messages without acknowledging any; without it the answer is
+/// the one older clients know. A record that cannot be decoded neither blocks nor ends the queue.
+#[laravel::test(app = node)]
+async fn pending_pages_with_an_optional_cursor(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let (_, direct) = conversation(&alice, "DIRECT", &[&bob], None).await;
+    let set = devices(&alice, direct.conversation_id).await;
+    let mut ids = Vec::new();
+    for n in 0..60 {
+        let message = seal(&alice, direct.conversation_id, set.version, &set, &format!("ileti {n}"));
+        post(&alice, &message).await.expect(201);
+        ids.push(message.body.header.message_id);
+        // Distinct times, so the order of arrival is the order of the ids above.
+        let (id, at) = (ids[n].to_string(), 1_000 + n as i64);
+        laravel::db::query!("UPDATE messages SET received_at = {at} WHERE id = {id}")
+            .update()
+            .await
+            .unwrap();
+    }
+    // The first 55 are unreadable: more than one internal step.
+    laravel::db::query!("UPDATE messages SET body = '{{}}' WHERE received_at < 1055")
+        .update()
+        .await
+        .unwrap();
+    let get = async |query: &str| -> Vec<Uuid> {
+        let response = bob.client.get(&format!("/api/v1/messages/pending{query}")).await;
+        response.expect(200);
+        let views: Vec<MessageView> = serde_json::from_slice(&response.body).unwrap();
+        views.iter().map(|v| v.message_id).collect()
+    };
+    assert_eq!(get("").await, ids[55..]);
+    assert_eq!(
+        get("?after=0_00000000-0000-0000-0000-000000000000").await,
+        ids[55..],
+        "unreadable records are not the end"
+    );
+    assert_eq!(get(&format!("?after=1057_{}", ids[57])).await, ids[58..]);
+    assert!(get(&format!("?after=1059_{}", ids[59])).await.is_empty());
+    bob.client.get("/api/v1/messages/pending?after=x").await.expect(400);
+
+    // Large bodies are cut by size, never to nothing.
+    let limit = app::services::messaging::PENDING_BYTES;
+    let big = seal(&alice, direct.conversation_id, set.version, &set, "büyük");
+    let mut text = serde_json::to_string(&big).unwrap();
+    text.push_str(&" ".repeat(250_000));
+    laravel::db::query!("UPDATE messages SET body = {text}")
+        .update()
+        .await
+        .unwrap();
+    let page = get("?after=0_00000000-0000-0000-0000-000000000000").await;
+    assert_eq!(page.len(), limit / text.len());
+    assert_eq!(get("").await.len(), 60);
+
+    let delivered = laravel::db::query!(
+        "SELECT COUNT(*) FROM message_deliveries WHERE device_id = {bob.device_id} AND acked_at IS NOT NULL"
+    )
+    .scalar::<i64>()
+    .await
+    .unwrap();
+    assert_eq!(delivered, Some(0), "reading the queue delivers nothing");
+}

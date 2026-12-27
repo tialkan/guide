@@ -16,6 +16,7 @@ use laravel::db;
 use laravel::http::{IntoResponse, Next, Redirect, Request, Response, StatusCode, middleware};
 use laravel::prelude::*;
 
+use super::audit_refusal;
 use crate::services::auth::{self, PeerInfo};
 use crate::services::support::now_ms;
 
@@ -53,31 +54,36 @@ pub async fn panel_guard(request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     let mut response = match gate(&request).await {
-        Some(refusal) => refusal,
+        Some((status, reason)) => {
+            if status == StatusCode::FORBIDDEN {
+                audit_refusal(status, &format!("panel_{reason}")).await;
+            }
+            refusal(status, reason, None)
+        }
         None => next.run(request).await,
     };
     harden(&mut response);
     response
 }
 
-/// `None`: let the request through.
-async fn gate(request: &Request) -> Option<Response> {
+/// `None`: let the request through; otherwise the status and reason of the refusal page.
+async fn gate(request: &Request) -> Option<(StatusCode, &'static str)> {
     let Some(peer) = request.extension::<PeerInfo>().cloned() else {
-        return Some(refusal(StatusCode::FORBIDDEN, "certificate", None));
+        return Some((StatusCode::FORBIDDEN, "certificate"));
     };
     if auth::check_cidr(peer.ip).await.is_err() {
-        return Some(refusal(StatusCode::FORBIDDEN, "network", None));
+        return Some((StatusCode::FORBIDDEN, "network"));
     }
     let Some(fingerprint) = peer.cert_fingerprint.as_deref() else {
-        return Some(refusal(StatusCode::FORBIDDEN, "certificate", None));
+        return Some((StatusCode::FORBIDDEN, "certificate"));
     };
     match admin_for_certificate(fingerprint).await {
         Ok(Some(_)) => {}
-        Ok(None) => return Some(refusal(StatusCode::FORBIDDEN, "certificate_unknown", None)),
-        Err(_) => return Some(refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable", None)),
+        Ok(None) => return Some((StatusCode::FORBIDDEN, "certificate_unknown")),
+        Err(_) => return Some((StatusCode::SERVICE_UNAVAILABLE, "unavailable")),
     }
     if !is_safe(request.method()) && !same_origin(request) {
-        return Some(refusal(StatusCode::FORBIDDEN, "origin", None));
+        return Some((StatusCode::FORBIDDEN, "origin"));
     }
     None
 }
@@ -144,6 +150,7 @@ pub async fn panel_session(mut request: Request, next: Next) -> laravel::Result<
         let expected = session.token();
         let given = field.token.unwrap_or_default();
         if expected.is_empty() || !constant_eq(given.as_bytes(), expected.as_bytes()) {
+            audit_refusal(StatusCode::FORBIDDEN, "panel_csrf").await;
             return Ok(refusal(StatusCode::FORBIDDEN, "csrf", None));
         }
     }

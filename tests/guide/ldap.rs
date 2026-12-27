@@ -36,7 +36,7 @@ struct Entry {
 }
 
 #[derive(Default)]
-struct Directory {
+pub struct Directory {
     entries: Vec<Entry>,
     /// Filters received, for the injection test.
     filters: Vec<LdapFilter>,
@@ -50,6 +50,8 @@ struct Directory {
     /// Fail the page that starts at this entry, after sending its entries.
     fail_page_at: Option<usize>,
     pages: usize,
+    /// Answer searches only after this long.
+    pub search_delay: Option<Duration>,
 }
 
 impl Directory {
@@ -68,7 +70,7 @@ impl Directory {
         });
     }
 
-    fn set(&mut self, username: &str, attr: &str, values: &[&str]) {
+    pub fn set(&mut self, username: &str, attr: &str, values: &[&str]) {
         let entry = self
             .entries
             .iter_mut()
@@ -129,10 +131,10 @@ fn done(code: LdapResultCode) -> LdapResult {
 }
 
 /// A minimal LDAPv3 server: simple bind, search (base/subtree), unbind. ldaps only.
-struct TestLdap {
+pub struct TestLdap {
     port: u16,
     ca_pem: String,
-    dir: Arc<Mutex<Directory>>,
+    pub dir: Arc<Mutex<Directory>>,
 }
 
 impl TestLdap {
@@ -199,6 +201,10 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 ) {
     while let Some(Ok(msg)) = framed.next().await {
         let mut done_controls = Vec::new();
+        let delay = dir.lock().unwrap().search_delay;
+        if let (LdapOp::SearchRequest(_), Some(delay)) = (&msg.op, delay) {
+            tokio::time::sleep(delay).await;
+        }
         let replies: Vec<LdapOp> = match msg.op {
             LdapOp::BindRequest(bind) => {
                 let LdapBindCred::Simple(password) = bind.cred else {
@@ -306,7 +312,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 }
 
 /// World + directory: alice (GUIDE user), bob (no GUIDE group), carol (GUIDE admin).
-async fn setup(app: &Application) -> (World, TestLdap) {
+pub async fn setup(app: &Application) -> (World, TestLdap) {
     let world = World::new(app).await;
     let directory = TestLdap::start().await;
     {
@@ -320,7 +326,7 @@ async fn setup(app: &Application) -> (World, TestLdap) {
     (world, directory)
 }
 
-async fn user_id(name: &str) -> Option<String> {
+pub async fn user_id(name: &str) -> Option<String> {
     laravel::db::query!("SELECT id FROM users WHERE username = {name}")
         .scalar::<String>()
         .await
@@ -867,4 +873,320 @@ async fn the_api_does_not_change_the_role_of_a_directory_account(app: Applicatio
         )
         .await
         .expect(200);
+}
+
+async fn status_of(id: &str) -> (String, String) {
+    let user = app::services::auth::find_user(id).await.unwrap().unwrap();
+    (user.status, user.username)
+}
+
+/// Somebody who leaves the GUIDE group and comes back signs in again with the same device; an
+/// account an administrator closed stays closed, whatever the directory says.
+#[laravel::test(app = node)]
+async fn a_returning_person_is_reopened_but_an_administrators_lock_stays(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let (alice, _) = directory_member(&world).await;
+    let credentials = json!({"username": "alice", "password": PASSWORD});
+    let login = async || alice.client.post("/api/v1/auth/login", credentials.clone()).await;
+    let group = |groups: &[&str]| directory.dir.lock().unwrap().set("alice", "memberOf", groups);
+
+    // Back at the next sync.
+    group(&[]);
+    assert_eq!(ldap::sync().await.unwrap().disabled, 1);
+    login().await.expect(401);
+    group(&[USERS]);
+    ldap::sync().await.unwrap();
+    assert_eq!(audit_count("ldap.user.reopen").await, 1);
+    login().await.expect(200);
+
+    // Back at sign-in, before any sync.
+    group(&[]);
+    ldap::sync().await.unwrap();
+    group(&[USERS]);
+    login().await.expect(200);
+    assert_eq!(audit_count("ldap.user.reopen").await, 2);
+
+    // Closed by an administrator, also while the directory had closed it already.
+    for (closed_first, status) in [(false, "LOCKED"), (true, "DISABLED")] {
+        if closed_first {
+            group(&[]);
+            ldap::sync().await.unwrap();
+        }
+        let path = format!("/api/v1/admin/users/{}", alice.user_id);
+        world.admin.patch(&path, json!({"status": status})).await.expect(200);
+        group(&[USERS]);
+        ldap::sync().await.unwrap();
+        login().await.expect(403);
+        assert_eq!(status_of(&alice.user_id).await.0, status);
+        world.admin.patch(&path, json!({"status": "ACTIVE"})).await.expect(200);
+        login().await.expect(200);
+    }
+
+    // Closed before the reason was recorded: nobody knows by whom, so it stays closed.
+    laravel::db::query!("UPDATE users SET status = 'DISABLED', disabled_by = NULL WHERE id = {alice.user_id}")
+        .update()
+        .await
+        .unwrap();
+    ldap::sync().await.unwrap();
+    login().await.expect(403);
+}
+
+/// A new login name in the directory is the same person: the refresh finds them by identity and
+/// the local name follows; a name already in use is left alone.
+#[laravel::test(app = node)]
+async fn a_renamed_person_keeps_the_session_and_gets_the_new_name(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let (alice, refresh) = directory_member(&world).await;
+    directory
+        .dir
+        .lock()
+        .unwrap()
+        .set("alice", "sAMAccountName", &["alice.yeni"]);
+    alice
+        .client
+        .post("/api/v1/auth/refresh", json!({"refreshToken": refresh}))
+        .await
+        .expect(200);
+    assert_eq!(
+        status_of(&alice.user_id).await,
+        ("ACTIVE".to_string(), "alice".to_string())
+    );
+    ldap::sync().await.unwrap();
+    assert_eq!(status_of(&alice.user_id).await.1, "alice.yeni");
+    assert_eq!(audit_count("ldap.user.rename").await, 1);
+
+    directory
+        .dir
+        .lock()
+        .unwrap()
+        .set("alice.yeni", "sAMAccountName", &["admin"]);
+    ldap::sync().await.unwrap();
+    ldap::sync().await.unwrap();
+    assert_eq!(
+        status_of(&alice.user_id).await.1,
+        "alice.yeni",
+        "the local admin keeps the name"
+    );
+    assert_eq!(audit_count("ldap.user.rename").await, 2, "reported once");
+}
+
+/// The pass goes on when the request that started it ends (30 s limit), and a second one does not
+/// start beside it.
+#[laravel::test(app = node)]
+async fn a_slow_directory_is_synced_after_the_request_has_ended(app: Application) {
+    let (world, directory) = setup(&app).await;
+    app::testing::set_limits(app::testing::Limits {
+        ldap: Some(Duration::from_secs(50)),
+        ..Default::default()
+    });
+    directory.dir.lock().unwrap().search_delay = Some(Duration::from_secs(35));
+    let (response, second) = tokio::join!(world.admin.post("/api/v1/admin/ldap/sync", json!({})), async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        world.admin.post("/api/v1/admin/ldap/sync", json!({})).await
+    });
+    assert_ne!(response.status, 200, "the request does not wait for 35 seconds");
+    second.expect(409);
+    assert_eq!(second.code(), "ldap_sync_running");
+    assert!(user_id("alice").await.is_none());
+    for _ in 0..200 {
+        if world.admin.get("/api/v1/admin/ldap").await.json()["lastSyncAt"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(user_id("alice").await.is_some(), "the sync went on");
+    directory.dir.lock().unwrap().search_delay = None;
+    ldap::sync().await.unwrap();
+}
+
+/// Closing many accounts at once is carried out, but not silently.
+#[laravel::test(app = node)]
+async fn a_mass_disable_is_reported(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let names: Vec<String> = (0..6).map(|n| format!("uye{n}")).collect();
+    for name in &names {
+        directory.dir.lock().unwrap().add(name, PASSWORD, &[USERS]);
+    }
+    ldap::sync().await.unwrap();
+    for name in &names {
+        directory.dir.lock().unwrap().set(name, "memberOf", &[]);
+    }
+    assert_eq!(ldap::sync().await.unwrap().disabled, 6);
+    assert_eq!(audit_count("ldap.sync.mass_disable").await, 1);
+    let code = async || world.admin.get("/api/v1/admin/ldap").await.json()["lastErrorCode"].clone();
+    assert_eq!(code().await, "ldap_mass_disable");
+    ldap::sync().await.unwrap();
+    assert_eq!(code().await, json!(null));
+}
+
+/// The connection test shows what a sync would see.
+#[laravel::test(app = node)]
+async fn the_connection_test_counts_the_group_and_warns_when_it_is_empty(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let test = async || world.admin.post("/api/v1/admin/ldap/test", json!({})).await.json();
+    let full = test().await;
+    assert_eq!(full["groupFound"], true);
+    assert_eq!(full["memberCount"], 2);
+    assert!(full.get("errorCode").is_none());
+
+    for name in ["alice", "carol"] {
+        directory.dir.lock().unwrap().set(name, "memberOf", &[]);
+    }
+    let missing = test().await;
+    assert_eq!(missing["ok"], true, "the connection itself works");
+    assert_eq!(missing["groupFound"], false);
+    assert_eq!(missing["memberCount"], 0);
+    assert_eq!(missing["errorCode"], "ldap_group_empty");
+
+    directory.dir.lock().unwrap().entries.push(Entry {
+        dn: USERS.into(),
+        password: String::new(),
+        attrs: HashMap::from([("objectClass".into(), vec!["group".into()])]),
+    });
+    let empty = test().await;
+    assert_eq!(empty["groupFound"], true);
+    assert_eq!(empty["errorCode"], "ldap_group_empty");
+}
+
+/// Without a valid code an enrollment never reaches the directory, and with one the password is
+/// tried only on the code's owner.
+#[laravel::test(app = node)]
+async fn enrollment_binds_only_for_the_owner_of_a_valid_code(app: Application) {
+    let (world, directory) = setup(&app).await;
+    ldap::sync().await.unwrap();
+    let alice = user_id("alice").await.unwrap();
+    let identity = world.pki.identity("laptop");
+    let seen = || {
+        let dir = directory.dir.lock().unwrap();
+        (dir.binds.len(), dir.filters.len())
+    };
+    let before = seen();
+    for (code, name) in [("AAAABBBBCCCC", "alice"), ("AAAABBBBCCCC", "nobody"), ("", "alice")] {
+        let refused = crate::identity::try_enroll(&world, &identity, code, name, PASSWORD).await;
+        refused.expect(403);
+        assert_eq!(refused.code(), "invalid_code");
+    }
+    assert_eq!(seen(), before, "no connection to the directory");
+
+    let code = crate::identity::enrollment_code(&world, &alice).await;
+    let user_binds = || {
+        let dir = directory.dir.lock().unwrap();
+        dir.binds.iter().filter(|dn| *dn != SERVICE_DN).count()
+    };
+    // bob is known only to the directory; carol has a record of her own.
+    for name in ["bob", "carol"] {
+        let refused = crate::identity::try_enroll(&world, &identity, &code, name, PASSWORD).await;
+        refused.expect(403);
+        assert_eq!(refused.code(), "invalid_code");
+    }
+    assert_eq!(user_binds(), 0, "nobody else's password is tried");
+    // The directory ignores case, and so does the code.
+    crate::identity::try_enroll(&world, &identity, &code, "Alice", PASSWORD)
+        .await
+        .expect(202);
+}
+
+/// Every spelling of a name leads to the same account, so they share its attempts.
+#[laravel::test(app = node)]
+async fn spellings_the_directory_equates_share_one_limit(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let anyone = world.node.client(Some(&world.admin_identity));
+    let attempt = async |name: &str| {
+        anyone
+            .post(
+                "/api/v1/auth/login",
+                json!({"username": name, "password": "wrong password!"}),
+            )
+            .await
+    };
+    for name in ["alice", "ALICE", "Alice", "aLICE", "alicE"] {
+        attempt(name).await.expect(401);
+    }
+    attempt("ALIce").await.expect(429);
+    // A second login attribute value: another counter by name, the same account in the directory.
+    directory
+        .dir
+        .lock()
+        .unwrap()
+        .set("alice", "sAMAccountName", &["alice", "alice.dizin"]);
+    let binds = || {
+        directory
+            .dir
+            .lock()
+            .unwrap()
+            .binds
+            .iter()
+            .filter(|dn| dn.starts_with("cn=alice,"))
+            .count()
+    };
+    let before = binds();
+    assert_eq!(before, 5);
+    attempt("alice.dizin").await.expect(401);
+    assert_eq!(binds(), before, "refused before the bind");
+}
+
+/// The configured filter decides who may sign in; on OpenLDAP it is the only sign of a closed
+/// account. Finding the person by identity must not go around it, at refresh or at sync.
+#[laravel::test(app = node)]
+async fn an_account_the_filter_excludes_is_closed_and_stays_closed(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let mut settings = directory.settings(&app::services::support::data_dir().join("ldap-test"));
+    settings.user_filter = Some("(&(sAMAccountName={username})(accountStatus=active))".into());
+    ldap::save_settings("console", settings).await.unwrap();
+    let state = |name: &str, value: &str| directory.dir.lock().unwrap().set(name, "accountStatus", &[value]);
+    state("alice", "active");
+    state("carol", "active");
+    let (alice, refresh) = directory_member(&world).await;
+    // Renamed and still active: found by identity.
+    directory
+        .dir
+        .lock()
+        .unwrap()
+        .set("alice", "sAMAccountName", &["alice.yeni"]);
+    let refreshed = alice
+        .client
+        .post("/api/v1/auth/refresh", json!({"refreshToken": refresh}))
+        .await;
+    refreshed.expect(200);
+    let refresh = refreshed.json()["refreshToken"].clone();
+
+    state("alice.yeni", "closed");
+    alice
+        .client
+        .post("/api/v1/auth/refresh", json!({"refreshToken": refresh}))
+        .await
+        .expect(401);
+    assert_eq!(status_of(&alice.user_id).await.0, "DISABLED");
+    // Still a member of the group, but nobody who could sign in.
+    ldap::sync().await.unwrap();
+    assert_eq!(status_of(&alice.user_id).await.0, "DISABLED");
+
+    state("alice.yeni", "active");
+    ldap::sync().await.unwrap();
+    assert_eq!(status_of(&alice.user_id).await.0, "ACTIVE");
+}
+
+/// An account converted before its owner was in the GUIDE group is closed by the sync. When the
+/// person joins, the first contact links and opens it.
+#[laravel::test(app = node)]
+async fn a_converted_account_opens_when_its_owner_joins(app: Application) {
+    let (world, directory) = setup(&app).await;
+    for (name, by_sync) in [("dave", true), ("erin", false)] {
+        let id = world.user(name).await;
+        ldap::convert_to_ldap("console", &id).await.unwrap();
+        ldap::sync().await.unwrap();
+        assert_eq!(status_of(&id).await.0, "DISABLED");
+        directory.dir.lock().unwrap().add(name, PASSWORD, &[USERS]);
+        if by_sync {
+            ldap::sync().await.unwrap();
+        } else {
+            // The password is right; only this certificate is not theirs.
+            let anyone = world.node.client(Some(&world.admin_identity));
+            let login = anyone
+                .post("/api/v1/auth/login", json!({"username": name, "password": PASSWORD}))
+                .await;
+            assert_eq!(login.code(), "device_not_allowed");
+        }
+        assert_eq!(status_of(&id).await.0, "ACTIVE", "{name}");
+    }
 }

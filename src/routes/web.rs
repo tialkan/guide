@@ -18,6 +18,7 @@ pub fn routes(route: &mut Router) {
         route.post("/users", users::store);
         route.post("/users/{user}/roles", users::update_roles);
         route.post("/users/{user}/status", users::update_status);
+        route.post("/users/{user}/password", users::update_password);
         route.post("/users/{user}/sessions", users::destroy_sessions);
 
         route.get("/devices", devices::index);

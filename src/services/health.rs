@@ -1,10 +1,14 @@
 //! Readiness, dashboard aggregates, metrics and the masked audit view.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+
 use laravel::db;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::support::{ApiResult, iso, now_ms};
+use super::support::{ApiResult, data_dir, iso, now_ms};
 use crate::transfers::{cleanup, store};
 
 pub async fn ready() -> (bool, Value) {
@@ -18,7 +22,7 @@ pub async fn ready() -> (bool, Value) {
     let floor = crate::config::guide::Guide::current().min_free_percent();
     let disk = store::disk_space().map(|(total, free)| free >= total / 100 * floor);
     let now = now_ms();
-    let clock = now > 1_735_689_600_000;
+    let clock = now > 1_735_689_600_000 && !crate::transfers::clock::paused();
     let last = cleanup::last_run();
     // `serve --no-cleanup`: the start-up reconcile pass sets `last_run`, but no worker follows.
     let worker = cleanup::enabled() && last > 0 && now - last <= 3 * cleanup::INTERVAL_SECS as i64 * 1000;
@@ -123,6 +127,89 @@ fn system_sensors() -> (Value, Value, Value) {
     (cpu, memory.unwrap_or(json!("unavailable")), temperature)
 }
 
+/// A certificate this node depends on.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CertificateEnd {
+    pub name: &'static str,
+    /// Unix ms; `None` while it is not known (an administrator who has not signed in since).
+    pub not_after: Option<i64>,
+    /// Whole days left, negative once expired.
+    pub days_left: Option<i64>,
+}
+
+/// Ends of the server certificate, the client CA, the issuing CA with its root, and of the first
+/// administrator browser certificate to expire.
+pub async fn certificate_ends() -> ApiResult<Vec<CertificateEnd>> {
+    let now = now_ms();
+    let end = |name, not_after: Option<i64>| CertificateEnd {
+        name,
+        not_after,
+        days_left: not_after.map(|at| (at - now).div_euclid(DAY_MS)),
+    };
+    let first = |pem: &str| guide_pki::cert_info_pem(pem).ok().map(|info| info.not_after * 1000);
+    let mut out = Vec::new();
+    let (server, _, client_ca) = crate::config::guide::Guide::current().tls_paths();
+    for (name, path) in [("server", server), ("clientCa", client_ca)] {
+        if let Ok(pem) = std::fs::read_to_string(path) {
+            out.push(end(name, first(&pem)));
+        }
+    }
+    if let Ok(Some(ca)) = super::pki_issuing::load() {
+        out.push(end("issuingCa", ca.not_after().ok().map(|s| s * 1000)));
+        out.push(end("issuingRoot", ca.root_pem().ok().and_then(|pem| first(&pem))));
+    }
+    let admins = db::query!(
+        "SELECT admin_cert_not_after FROM users WHERE status = 'ACTIVE' AND roles LIKE '%\"ADMIN\"%'
+           AND admin_cert_fingerprint IS NOT NULL ORDER BY admin_cert_not_after IS NULL, admin_cert_not_after LIMIT 1"
+    )
+    .scalar::<Option<i64>>()
+    .await?;
+    if let Some(admin) = admins {
+        out.push(end("adminBrowser", admin));
+    }
+    Ok(out)
+}
+
+const DAY_MS: i64 = 86_400_000;
+const WARN_DAYS: [i64; 4] = [7, 30, 60, 90];
+
+/// Last check (day number) and the step each certificate was last warned at.
+type Warned = HashMap<PathBuf, (i64, HashMap<&'static str, i64>)>;
+static WARNED: LazyLock<Mutex<Warned>> = LazyLock::new(Default::default);
+
+/// Once a day (called by every cleanup pass): log a warning when a certificate reaches 90, 60, 30
+/// or 7 days, and daily from 7 on. Returns the names warned about.
+pub async fn check_expiries() -> ApiResult<Vec<&'static str>> {
+    let today = now_ms() / DAY_MS;
+    let node = data_dir();
+    if WARNED.lock().unwrap().get(&node).is_some_and(|(day, _)| *day == today) {
+        return Ok(Vec::new());
+    }
+    let ends = certificate_ends().await?;
+    let mut warned = WARNED.lock().unwrap();
+    let (day, steps) = warned.entry(node).or_default();
+    *day = today;
+    let mut out = Vec::new();
+    for CertificateEnd { name, days_left, .. } in ends {
+        let Some(days) = days_left else { continue };
+        let Some(step) = WARN_DAYS.into_iter().find(|step| days <= *step) else {
+            steps.remove(name);
+            continue;
+        };
+        if step > 7 && steps.insert(name, step) == Some(step) {
+            continue;
+        }
+        if days < 0 {
+            tracing::error!(certificate = name, "Sertifikanın süresi doldu.");
+        } else {
+            tracing::warn!(certificate = name, days, "Sertifikanın süresi doluyor.");
+        }
+        out.push(name);
+    }
+    Ok(out)
+}
+
 /// Aggregate-only metrics for the `metrics:read` service key.
 pub async fn metrics() -> ApiResult<Value> {
     let states = db::query!("SELECT state, COUNT(*) AS n FROM transfers GROUP BY state")
@@ -133,9 +220,20 @@ pub async fn metrics() -> ApiResult<Value> {
         by_state.insert(row.try_get::<String>("state")?, json!(row.try_get::<i64>("n")?));
     }
     let dashboard = dashboard().await?;
-    Ok(
-        json!({"transfersByState": by_state, "queue": dashboard["queue"], "routes": dashboard["routes"], "disk": dashboard["disk"]}),
-    )
+    let ldap = super::ldap::status().await;
+    Ok(json!({
+        "transfersByState": by_state,
+        "queue": dashboard["queue"],
+        "routes": dashboard["routes"],
+        "disk": dashboard["disk"],
+        "certificates": certificate_ends().await?,
+        "lastBackupAt": super::backup::last_success().await?.map(iso),
+        "ldap": {
+            "enabled": ldap.enabled,
+            "lastSyncAt": ldap.last_sync_at,
+            "lastErrorCode": ldap.last_error_code,
+        },
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -154,7 +252,8 @@ fn mask(value: &Value) -> Value {
         .map_or(Value::Null, |s| json!(format!("{}…", &s[..s.len().min(8)])))
 }
 
-/// Read-only, masked, cursor-paged audit view for administrators.
+/// Read-only, masked, cursor-paged audit view for administrators. `chain` is the last finished
+/// verification (`ok` null before the first one); a request never starts one.
 pub async fn audit(filter: AuditFilter) -> ApiResult<Value> {
     let after = filter.after.unwrap_or(0);
     let limit = filter.limit.unwrap_or(50).clamp(1, 200);
@@ -183,8 +282,14 @@ pub async fn audit(filter: AuditFilter) -> ApiResult<Value> {
         items.push(event);
         last = seq;
     }
-    let report = super::audit::verify_cached().await?.report;
-    Ok(
-        json!({"items": items, "nextAfter": last, "chain": {"ok": report.ok(), "events": report.events, "problems": report.problems}}),
-    )
+    let chain = match super::audit::last_verified() {
+        Some(v) => json!({
+            "ok": v.report.ok(),
+            "events": v.report.events,
+            "problems": v.report.problems,
+            "verifiedAt": iso(v.at),
+        }),
+        None => json!({"ok": null, "events": 0, "problems": [], "verifiedAt": null}),
+    };
+    Ok(json!({"items": items, "nextAfter": last, "chain": chain}))
 }

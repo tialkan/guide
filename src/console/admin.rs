@@ -7,6 +7,29 @@ use crate::services::support::data_dir;
 use crate::services::{audit, identity};
 use crate::transfers::cleanup;
 
+/// A new password: asked twice on a terminal, otherwise one line of standard input.
+async fn read_password(console: &mut Console, question: &str) -> laravel::Result<Option<String>> {
+    if std::io::stdin().is_terminal() {
+        let first = console.password(question).required(true).await?;
+        let second = console.password("Parola (tekrar)").required(true).await?;
+        if first != second {
+            console.error("Parolalar eşleşmiyor.");
+            return Ok(None);
+        }
+        return Ok(Some(first));
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
+}
+
+/// Fingerprint and end (Unix ms) of a certificate file.
+fn certificate_file(path: PathBuf) -> laravel::Result<(String, Option<i64>)> {
+    let pem = std::fs::read_to_string(path)?;
+    let end = guide_pki::cert_info_pem(&pem)?.not_after * 1000;
+    Ok((guide_pki::fingerprint_pem(&pem)?, Some(end)))
+}
+
 /// Create the first administrator (only while no active administrator exists).
 #[command("admin:create")]
 pub async fn create_admin(
@@ -25,31 +48,25 @@ pub async fn create_admin(
     cert: Option<PathBuf>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let fingerprint = match (cert_fingerprint, cert) {
-        (Some(fp), _) => Some(fp),
-        (None, Some(path)) => Some(guide_pki::fingerprint_pem(&std::fs::read_to_string(path)?)?),
+    let certificate = match (cert_fingerprint, cert) {
+        (Some(fp), _) => Some((fp, None)),
+        (None, Some(path)) => Some(certificate_file(path)?),
         (None, None) => None,
     };
     if identity::active_admins().await? > 0 {
         console.error("Etkin bir yönetici zaten var; admin:create yalnız ilk kurulumda çalışır.");
         return Ok(1);
     }
-    let password = if std::io::stdin().is_terminal() {
-        let first = console.password("Yönetici parolası").required(true).await?;
-        let second = console.password("Parola (tekrar)").required(true).await?;
-        if first != second {
-            console.error("Parolalar eşleşmiyor.");
-            return Ok(1);
-        }
-        first
-    } else {
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        line.trim_end_matches(['\r', '\n']).to_string()
+    let Some(password) = read_password(console, "Yönetici parolası").await? else {
+        return Ok(1);
     };
     let display = display_name.unwrap_or_else(|| username.clone());
+    let fingerprint = certificate.as_ref().map(|(fp, _)| fp.clone());
     match identity::create_first_admin(&username, &display, password, fingerprint).await {
         Ok(id) => {
+            if let Some((fingerprint, end)) = certificate {
+                identity::keep_admin_cert_end(&id, &fingerprint, end).await?;
+            }
             console.success(format!("Yönetici oluşturuldu: {id}"));
             Ok(0)
         }
@@ -142,7 +159,7 @@ pub async fn pki_issue_intermediate(
             return Ok(1);
         }
     };
-    let production = laravel::config().app.env.is_production();
+    let production = crate::config::guide::is_strict();
     let keys = data_dir().join("keys");
     let (out_cert, out_key) = match (out_cert, out_key) {
         (Some(cert), Some(key)) => (cert, key),
@@ -228,7 +245,7 @@ pub async fn pki_issue_device(
 fn checked_ca_dir(ca_dir: Option<PathBuf>) -> Result<PathBuf, String> {
     let dir = match ca_dir {
         Some(dir) => dir,
-        None if laravel::config().app.env.is_production() => {
+        None if crate::config::guide::is_strict() => {
             return Err("Üretimde --ca-dir açıkça verilmeli (edge dışında bir dizin).".into());
         }
         None => PathBuf::from("storage/ca"),
@@ -382,21 +399,46 @@ pub async fn set_cert(
     cert_fingerprint: Option<String>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let fingerprint = match (cert_fingerprint, cert) {
-        (Some(fp), None) => fp,
-        (None, Some(path)) => guide_pki::fingerprint_pem(&std::fs::read_to_string(path)?)?,
+    let (fingerprint, end) = match (cert_fingerprint, cert) {
+        (Some(fp), None) => (fp, None),
+        (None, Some(path)) => certificate_file(path)?,
         _ => {
             console.error("--cert veya --cert-fingerprint (yalnız biri) gerekli.");
             return Ok(1);
         }
     };
-    match identity::set_admin_cert(&username, &fingerprint).await {
+    match identity::set_admin_cert(&username, &fingerprint, end).await {
         Ok(_) => {
             console.success(format!("Yönetici tarayıcı sertifikası güncellendi: {fingerprint}"));
             Ok(0)
         }
         Err(error) => {
             console.error(format!("Güncellenemedi: {}", error.code));
+            Ok(1)
+        }
+    }
+}
+
+/// Local console only: a new password for an administrator who lost it (the panel cannot help the
+/// only one). The change is audited and ends the administrator's sessions.
+#[command("admin:set-password")]
+pub async fn set_password(#[arg(long)] username: String, console: &mut Console) -> laravel::Result<u8> {
+    let Some(password) = read_password(console, "Yeni parola").await? else {
+        return Ok(1);
+    };
+    match identity::set_admin_password(&username, password).await {
+        Ok(_) => {
+            console.success("Parola değişti; açık oturumlar kapatıldı.");
+            Ok(0)
+        }
+        Err(error) => {
+            console.error(match error.code {
+                "ldap_managed" => "Parola kurum dizininde yönetilir.".to_string(),
+                "not_found" => "Kullanıcı bulunamadı.".to_string(),
+                "not_admin" => "Bu hesap yönetici değil. Parolasını panelden değiştirin.".to_string(),
+                "weak_password" => "Parola en az 10 karakter olmalıdır.".to_string(),
+                code => format!("Parola değiştirilemedi: {code}"),
+            });
             Ok(1)
         }
     }
@@ -471,16 +513,28 @@ pub async fn backup_restore(
     #[arg(long = "in")]
     input: PathBuf,
     #[arg(long)] key_file: PathBuf,
+    /// Restore even if the database in the backup fails its integrity check.
+    #[arg(long)]
+    force: bool,
     database: laravel::container::Inject<laravel::db::DatabaseManager>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
     let secret = guide_crypto::zeroize::Zeroizing::new(std::fs::read(&key_file)?);
-    match crate::services::backup::restore(&database, &secret, &input).await {
+    match crate::services::backup::restore(&database, &secret, &input, force).await {
         Ok(report) => {
             console.success(format!(
                 "Geri yüklendi: {}",
                 serde_json::to_string(&report).unwrap_or_default()
             ));
+            if !report.integrity_problems.is_empty() {
+                console.warn("Bozuk yedek --force ile yüklendi. Bozulan kayıtlar eksik ya da hatalı olabilir.");
+            }
+            if !report.pending_migrations.is_empty() {
+                console.warn(format!(
+                    "Yedek daha eski bir sürümden: {} göç eksik. Bu sürümle devam edecekseniz `serve` öncesinde `migrate --force` çalıştırın.",
+                    report.pending_migrations.len()
+                ));
+            }
             console.warn("Bütün cihazlar onay bekliyor: panelde Cihazlar sayfasında parmak izini karşılaştırıp yeniden onaylayın, yedekten sonra iptal ettiğiniz cihazları onaylamayın. Yeni kayıt kodu gerekmez. Servis anahtarları iptal edildi; yenilerini üretin.");
             console.warn(format!(
                 "Panele girebilen yöneticiler: {}. Yedekten sonra kilitlediğiniz bir hesap varsa şimdi yeniden kilitleyin; değiştirdiğiniz yönetici sertifikasını (admin:set-cert) ve parolaları yeniden değiştirin.",

@@ -15,11 +15,17 @@ use crate::services::ldap::{self, LdapStatus, LdapSyncReport, LdapTestResult};
 use crate::services::pki_issuing::{self, IssuingCaStatus};
 use crate::services::service_keys::{self, CreatedServiceKey, NewServiceKey, ServiceKeyView};
 use crate::services::settings::{self, SettingsPatch, SettingsView};
-use crate::services::support::{ApiResult, PageQuery, page_or_list, parse_json, parse_uuid};
+use crate::services::support::{ApiErr, ApiResult, PageQuery, page_or_list, parse_json, parse_uuid};
 use guide_contracts::PendingEnrollmentView;
 
+/// The administrator's browser certificate, not only the role: a stolen device of an administrator
+/// must not open the administration.
 fn admin(p: &Principal) -> ApiResult<()> {
-    p.require(Role::Admin)
+    p.require(Role::Admin)?;
+    if p.device_id.is_some() || p.session_id.is_none() {
+        return Err(ApiErr::forbidden("admin_certificate_required"));
+    }
+    Ok(())
 }
 
 pub async fn users(p: Principal, Query(page): Query<PageQuery>) -> ApiResult<Json<Value>> {

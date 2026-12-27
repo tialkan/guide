@@ -3,25 +3,22 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use guide_contracts::TransferState as S;
 use laravel::db;
 use serde::Serialize;
 
-use super::{Transfer, load, settle, store};
+use super::{Transfer, clock, load, settle, store};
 use crate::services::audit::{self, Event};
-use crate::services::support::{ApiResult, now_ms, tx};
+use crate::services::retention::count_purged;
+use crate::services::support::{ApiResult, data_dir, now_ms, tx};
 
 static LAST_RUN: LazyLock<Mutex<HashMap<PathBuf, i64>>> = LazyLock::new(Default::default);
 
 /// Last successful worker run (ms) for this node's data directory, for readiness.
 pub fn last_run() -> i64 {
-    LAST_RUN
-        .lock()
-        .unwrap()
-        .get(&crate::services::support::data_dir())
-        .copied()
-        .unwrap_or(0)
+    LAST_RUN.lock().unwrap().get(&data_dir()).copied().unwrap_or(0)
 }
 pub const INTERVAL_SECS: u64 = 30;
 
@@ -65,6 +62,7 @@ pub struct CleanupReport {
 pub async fn run_once() -> ApiResult<CleanupReport> {
     let report = sweep().await;
     super::flush_notifications().await;
+    audit::verify_daily();
     report
 }
 
@@ -76,35 +74,97 @@ pub async fn sweep() -> ApiResult<CleanupReport> {
         ..Default::default()
     };
     report.leases_released = release_dead_leases().await?;
-    let jobs = db::query!("SELECT id, transfer_id FROM outbox WHERE kind = 'cleanup' AND state IN ('PENDING','RETRY') ORDER BY id LIMIT 100")
-        .select()
-        .await?;
-    for row in jobs {
-        let (job, transfer): (i64, String) = (row.try_get("id")?, row.try_get("transfer_id")?);
-        match dispose(job, &transfer).await {
-            Ok(()) => report.disposed += 1,
-            Err(error) => {
-                report.retried += 1;
-                let (now, message) = (now_ms(), error.to_string().chars().take(200).collect::<String>());
-                db::query!(
-                    "UPDATE outbox SET state = 'RETRY', attempts = attempts + 1, last_error = {message}, updated_at = {now} WHERE id = {job}"
-                )
-                .update()
-                .await?;
+    dispose_pending(BUDGET, &mut report).await?;
+    // Everything below deletes by age, so it waits while the system clock is in doubt.
+    let clock_ok = !clock::paused();
+    if clock_ok {
+        report.messages_purged = crate::services::messaging::purge_due().await?;
+    }
+    record_physical().await?;
+    if clock_ok {
+        // First, so that what follows counts towards today.
+        crate::services::retention::report_purges().await?;
+        report.reads_purged = crate::services::messaging::purge_expired_reads().await?;
+        prune_ephemeral().await?;
+        if retention_due() {
+            prune_ended_sessions().await?;
+            crate::services::retention::enforce(now_ms()).await?;
+            retention_done();
+        }
+    }
+    if clock_ok {
+        crate::services::auth::report_ended_locks().await?;
+        crate::services::health::check_expiries().await?;
+    }
+    maybe_checkpoint().await?;
+    clock::record();
+    LAST_RUN.lock().unwrap().insert(data_dir(), now_ms());
+    Ok(report)
+}
+
+/// How long one pass may dispose of content before its other work gets its turn.
+const BUDGET: Duration = Duration::from_secs(10);
+const JOBS_PER_BATCH: i64 = 100;
+
+/// Run the waiting cleanup jobs until none is left or `budget` is used up. Transfers with chunks on
+/// this disk come first: their quota and content wait for it, while a flood of transfers cancelled
+/// before any upload leaves nothing but rows. A job that fails waits for the next pass.
+async fn dispose_pending(budget: Duration, report: &mut CleanupReport) -> ApiResult<()> {
+    let started = Instant::now();
+    for with_chunks in [true, false] {
+        let mut after = 0;
+        loop {
+            let jobs = db::query!(
+                "SELECT o.id, o.transfer_id FROM outbox o WHERE o.kind = 'cleanup' AND o.state IN ('PENDING','RETRY') AND o.id > {after}
+                 AND EXISTS (SELECT 1 FROM chunks c WHERE c.transfer_id = o.transfer_id) = {with_chunks}
+                 ORDER BY o.id LIMIT {JOBS_PER_BATCH}"
+            )
+            .select()
+            .await?;
+            let last = (jobs.len() as i64) < JOBS_PER_BATCH;
+            for row in jobs {
+                if started.elapsed() >= budget {
+                    return Ok(());
+                }
+                let (job, transfer): (i64, String) = (row.try_get("id")?, row.try_get("transfer_id")?);
+                after = job;
+                match dispose(job, &transfer).await {
+                    Ok(()) => report.disposed += 1,
+                    Err(error) => {
+                        report.retried += 1;
+                        let (now, message) = (now_ms(), error.to_string().chars().take(200).collect::<String>());
+                        db::query!(
+                            "UPDATE outbox SET state = 'RETRY', attempts = attempts + 1, last_error = {message}, updated_at = {now} WHERE id = {job}"
+                        )
+                        .update()
+                        .await?;
+                    }
+                }
+            }
+            if last {
+                break;
             }
         }
     }
-    report.messages_purged = crate::services::messaging::purge_due().await?;
-    record_physical().await?;
-    report.reads_purged = crate::services::messaging::purge_expired_reads().await?;
-    prune_ephemeral().await?;
-    crate::services::retention::enforce(now_ms()).await?;
-    maybe_checkpoint().await?;
-    LAST_RUN
+    Ok(())
+}
+
+const RETENTION_EVERY_MS: i64 = 3_600_000;
+
+/// Last retention pass per data directory: its checks read tables that only grow, and periods
+/// counted in days gain nothing from a look every 30 s.
+static LAST_RETENTION: LazyLock<Mutex<HashMap<PathBuf, i64>>> = LazyLock::new(Default::default);
+
+fn retention_due() -> bool {
+    LAST_RETENTION
         .lock()
         .unwrap()
-        .insert(crate::services::support::data_dir(), now_ms());
-    Ok(report)
+        .get(&data_dir())
+        .is_none_or(|last| (now_ms() - last).abs() >= RETENTION_EVERY_MS)
+}
+
+fn retention_done() {
+    LAST_RETENTION.lock().unwrap().insert(data_dir(), now_ms());
 }
 
 /// Expire every open transfer whose TTL has passed. The open states are listed (not the terminal
@@ -117,6 +177,25 @@ pub async fn expire_due() -> ApiResult<usize> {
     )
     .select_as::<String>()
     .await?;
+    expire(ids).await
+}
+
+/// As [`expire_due`], for the transfers `user` sent or receives.
+pub(super) async fn expire_due_of(user: &str) -> ApiResult<usize> {
+    let now = now_ms();
+    let ids = db::query!(
+        "SELECT id FROM transfers WHERE (sender_user_id = {user} OR recipient_user_id = {user}) AND expires_at <= {now}
+         AND state IN ('PREPARING','NEGOTIATING','DIRECT','UPLOADING','QUEUED','DOWNLOADING')"
+    )
+    .select_as::<String>()
+    .await?;
+    expire(ids).await
+}
+
+async fn expire(ids: Vec<String>) -> ApiResult<usize> {
+    if clock::paused() {
+        return Ok(0);
+    }
     let count = ids.len();
     for id in ids {
         tx(async |_| {
@@ -228,7 +307,7 @@ async fn dispose(job: i64, transfer: &str) -> ApiResult<()> {
         )
         .update()
         .await?;
-        db::query!("UPDATE leases SET active = 0 WHERE transfer_id = {transfer}")
+        db::query!("UPDATE leases SET active = 0 WHERE transfer_id = {transfer} AND active = 1")
             .update()
             .await?;
         db::query!(
@@ -283,18 +362,52 @@ pub const PHYSICAL_METHOD: &str = "sqlite secure_delete=ON + wal_checkpoint(TRUN
 async fn prune_ephemeral() -> ApiResult<()> {
     let now = now_ms();
     let (day, hour) = (now - 86_400_000, now - 3_600_000);
-    db::query!("DELETE FROM challenges WHERE expires_at < {day}")
-        .delete()
-        .await?;
     db::query!("DELETE FROM outbox WHERE kind = 'notify' AND state = 'DONE' AND done_at < {hour}")
         .delete()
         .await?;
-    db::query!(
-        "DELETE FROM login_failures WHERE updated_at < {day} AND (locked_until IS NULL OR locked_until < {now})"
-    )
-    .delete()
-    .await?;
-    Ok(())
+    // The framework's own clean-up of its table runs only by chance on a request. The rows hold the
+    // administrator's address and browser.
+    let idle = laravel::now()
+        .timestamp()
+        .checked_sub(*laravel::config().session.lifetime)
+        .map_err(laravel::Error::from)?;
+    tx(async |_| {
+        let challenges = db::query!("DELETE FROM challenges WHERE expires_at < {day}")
+            .delete()
+            .await?;
+        count_purged("challenges", challenges).await?;
+        let failures = db::query!(
+            "DELETE FROM login_failures WHERE updated_at < {day} AND (locked_until IS NULL OR locked_until < {now})"
+        )
+        .delete()
+        .await?;
+        count_purged("login_failures", failures).await?;
+        let sessions = db::query!("DELETE FROM sessions WHERE last_activity < {idle}")
+            .delete()
+            .await?;
+        count_purged("panel_sessions", sessions).await
+    })
+    .await
+}
+
+/// Ended sessions: refresh tokens go at once (reuse detection only protects a live session), the
+/// session row stays 30 days for questions about who was signed in.
+async fn prune_ended_sessions() -> ApiResult<()> {
+    let now = now_ms();
+    let month = now - 30 * 86_400_000;
+    tx(async |_| {
+        db::query!(
+            "DELETE FROM refresh_tokens WHERE session_id IN
+             (SELECT id FROM auth_sessions WHERE revoked_at IS NOT NULL OR expires_at <= {now})"
+        )
+        .delete()
+        .await?;
+        let sessions = db::query!("DELETE FROM auth_sessions WHERE revoked_at < {month} OR expires_at < {month}")
+            .delete()
+            .await?;
+        count_purged("auth_sessions", sessions).await
+    })
+    .await
 }
 
 async fn maybe_checkpoint() -> ApiResult<()> {
@@ -329,7 +442,7 @@ pub struct ReconcileReport {
 /// Start-up reconciliation of disk and database after a crash or restart.
 pub async fn reconcile() -> ApiResult<ReconcileReport> {
     let mut report = ReconcileReport {
-        temp_files_removed: store::clear_tmp(),
+        temp_files_removed: store::clear_tmp() + crate::services::backup::clear_stale_copies(),
         ..Default::default()
     };
     let known: std::collections::HashSet<String> = db::query!("SELECT object_key FROM chunks")

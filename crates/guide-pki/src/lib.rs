@@ -185,7 +185,9 @@ impl Ca {
 
     /// Issue the constrained edge issuing CA (ADR 0005): pathLen 0, DNS name constraints limited
     /// to `domains`, keyCertSign + cRLSign, EKU clientAuth only (so chains through it can never
-    /// authenticate a TLS server), at most [`INTERMEDIATE_MAX_DAYS`].
+    /// authenticate a TLS server), at most [`INTERMEDIATE_MAX_DAYS`]. The issue date and the key's
+    /// digest are appended to `common_name`: verifiers match a CRL to certificates by issuer name,
+    /// so a successor with the same name would invalidate every certificate of this CA.
     pub fn issue_intermediate(&self, common_name: &str, domains: &[&str], days: i64) -> Result<IssuingCa> {
         if !(1..=INTERMEDIATE_MAX_DAYS).contains(&days) {
             return Err(PkiError::Invalid("issuing CA lifetime must be 1..=365 days"));
@@ -200,8 +202,10 @@ impl Ca {
             ));
         }
         let key = KeyPair::generate()?;
+        let digest = Sha256::digest(rcgen::PublicKeyData::subject_public_key_info(&key));
+        let today = OffsetDateTime::now_utc().date();
         let mut params = CertificateParams::default();
-        params.distinguished_name = name(common_name);
+        params.distinguished_name = name(&format!("{common_name} {today} {}", hex_encode(&digest[..4])));
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -289,7 +293,11 @@ impl IssuingCa {
 
     /// Unix seconds.
     pub fn not_after(&self) -> Result<i64> {
-        Ok(cert_info(&certs(&self.cert_pem)?[0])?.not_after)
+        Ok(self.info()?.not_after)
+    }
+
+    pub fn info(&self) -> Result<CertInfo> {
+        cert_info_pem(&self.cert_pem)
     }
 
     /// Certificates above the issuing CA (the root), as trust anchors for the edge verifier.
@@ -298,15 +306,22 @@ impl IssuingCa {
     }
 
     /// Sign a device CSR (ADR 0005 step 8). The CSR signature and key type are checked; the
-    /// subject is set by the edge (CN = device id); usage is clientAuth only; 90 days.
+    /// subject is set by the edge (CN = device id); usage is clientAuth only; 90 days, but never
+    /// longer than the issuing CA itself, whose end breaks the chain.
     pub fn sign_device_csr(&self, csr_pem: &str, device_id: &str) -> Result<IssuedCert> {
         let csr = parse_device_csr(csr_pem)?;
+        let ca_end = OffsetDateTime::from_unix_timestamp(self.not_after()?)
+            .map_err(|_| PkiError::Invalid("issuing CA has no usable end date"))?;
+        if ca_end <= OffsetDateTime::now_utc() {
+            return Err(PkiError::Invalid("the issuing CA has expired"));
+        }
         let mut params = CertificateParams::default();
         params.distinguished_name = name(device_id);
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.is_ca = IsCa::ExplicitNoCa;
         validity(&mut params, ISSUED_DEVICE_DAYS);
+        params.not_after = params.not_after.min(ca_end);
         let cert = params.signed_by(&csr.public_key, &self.issuer()?)?;
         let info = cert_info(cert.der())?;
         Ok(IssuedCert {
@@ -376,6 +391,8 @@ pub fn parse_device_csr(csr_pem: &str) -> Result<CertificateSigningRequestParams
 #[derive(Debug, Clone)]
 pub struct CertInfo {
     pub serial_hex: String,
+    /// Unix seconds, like `not_after`.
+    pub not_before: i64,
     pub not_after: i64,
     pub is_ca: bool,
     pub path_len: Option<u32>,
@@ -387,6 +404,7 @@ pub fn cert_info(der: &[u8]) -> Result<CertInfo> {
     let bc = cert.basic_constraints().ok().flatten().map(|e| e.value.clone());
     Ok(CertInfo {
         serial_hex: hex_encode(cert.raw_serial()),
+        not_before: cert.validity().not_before.timestamp(),
         not_after: cert.validity().not_after.timestamp(),
         is_ca: bc.as_ref().is_some_and(|b| b.ca),
         path_len: bc.and_then(|b| b.path_len_constraint),
@@ -881,5 +899,33 @@ mod tests {
             IssuingCa::from_pem(issuing.chain_pem.clone(), other.key_pem.clone()).is_err(),
             "mismatched key"
         );
+    }
+
+    /// pki-2: the yearly issuing CA change must not shut out devices of the previous one. The TLS
+    /// verifier picks a CRL by issuer name alone and checks its signature with the key in the
+    /// device's own chain, so two issuing CAs may never share a name.
+    #[test]
+    fn a_new_issuing_ca_keeps_the_certificates_of_the_old_one_working() {
+        let root = Ca::generate_root("GUIDE Root").unwrap();
+        let make = || {
+            root.issue_intermediate("GUIDE Edge Issuing CA", &["guide.test"], 365)
+                .unwrap()
+        };
+        let (old, new) = (make(), make());
+        let (csr, _) = device_csr("x").unwrap();
+        let device = old.sign_device_csr(&csr, "device").unwrap();
+        let chain = format!("{}{}", device.cert_pem, old.cert_pem);
+        let crl = new.crl(&[], 1).unwrap();
+        verify_client_chain(&root.cert_pem, &chain, &[crl]).unwrap();
+    }
+
+    /// pki-6: a chain ends with its issuing CA, so no certificate claims to outlive it.
+    #[test]
+    fn a_device_certificate_never_outlives_its_issuing_ca() {
+        let root = Ca::generate_root("GUIDE Root").unwrap();
+        let issuing = root.issue_intermediate("x", &["guide.test"], 30).unwrap();
+        let (csr, _) = device_csr("x").unwrap();
+        let issued = issuing.sign_device_csr(&csr, "device").unwrap();
+        assert_eq!(issued.not_after, issuing.not_after().unwrap());
     }
 }

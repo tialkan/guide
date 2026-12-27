@@ -3,6 +3,7 @@
 //! in the audit chain inside the same SQLite transaction.
 
 pub mod cleanup;
+pub mod clock;
 pub mod store;
 
 use std::collections::HashMap;
@@ -10,8 +11,8 @@ use std::collections::HashMap;
 use axum::http::StatusCode;
 use guide_contracts::{
     CHUNK_SIZE, CreateTransferRequest, DIRECT_SETUP_SECS, DIRECT_STALL_SECS, Envelope, LEASE_SECS, LeaseKind,
-    LeaseRequest, LeaseView, MAX_ENVELOPE_BYTES, MAX_FILE_BYTES, PROTOCOL_VERSION, Receipt, RejectReason, Route,
-    RouteReason, RouteRequest, TransferState as S, TransferView, chunk_count, events, plain_chunk_len,
+    LeaseRequest, LeaseView, MAX_ENVELOPE_BYTES, MAX_FILE_BYTES, MAX_TTL_SECS, PROTOCOL_VERSION, Receipt, RejectReason,
+    Route, RouteReason, RouteRequest, TransferState as S, TransferView, chunk_count, events, plain_chunk_len,
 };
 use laravel::db;
 use serde::Deserialize;
@@ -22,6 +23,10 @@ use crate::services::auth::Principal;
 use crate::services::identity;
 use crate::services::settings;
 use crate::services::support::{ApiErr, ApiResult, PageQuery, fail, iso, new_id, now_ms, sha256_b64, tx};
+
+/// Open transfers one user may have sent. Wide on purpose: a file shared with a full group opens one
+/// transfer per recipient device.
+pub const MAX_OPEN_TRANSFERS: i64 = 1000;
 
 #[derive(Debug, Clone, db::FromRow)]
 pub struct Transfer {
@@ -138,7 +143,7 @@ fn route_str(route: Route) -> &'static str {
 /// 10 s NEGOTIATING setup limit and the 15 s DIRECT no-progress limit (section 3 start values).
 async fn settle(t: Transfer) -> laravel::Result<Transfer> {
     let now = now_ms();
-    if t.is_due(now) {
+    if t.is_due(now) && !clock::paused() {
         return transition(&t, S::Expired, t.route(), Some("TTL_EXPIRED"), None).await;
     }
     match t.state() {
@@ -343,8 +348,8 @@ pub async fn list(
     page: &PageQuery,
 ) -> ApiResult<(Vec<TransferView>, Option<String>)> {
     p.require(guide_contracts::Role::User)?;
-    cleanup::expire_due().await?;
     let me = &p.user_id;
+    cleanup::expire_due_of(me).await?;
     let (direction, state) = (filter.direction.clone(), filter.state.clone());
     let limit = if page.paged() { page.limit() } else { 200 };
     let (after_at, after_id) = match page.time_key()? {
@@ -418,6 +423,8 @@ pub async fn create(
     let chunks = chunk_count(req.size_bytes) as i64;
     let size = req.size_bytes as i64;
     let user = p.user_id.clone();
+    // No open transfer is older than the longest TTL: the bound keeps the count on recent rows.
+    let oldest = now - MAX_TTL_SECS as i64 * 1000;
 
     let result = tx(async |_| {
         if let Some(key) = &idem_key {
@@ -435,6 +442,16 @@ pub async fn create(
                 let body: String = row.try_get("response")?;
                 return Ok((status as u16, serde_json::from_str::<serde_json::Value>(&body)?));
             }
+        }
+        let open = db::query!(
+            "SELECT COUNT(*) FROM transfers WHERE sender_user_id = {user} AND created_at >= {oldest}
+             AND state IN ('PREPARING','NEGOTIATING','DIRECT','UPLOADING','QUEUED','DOWNLOADING')"
+        )
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+        if open >= MAX_OPEN_TRANSFERS {
+            return fail(ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "too_many_open_transfers"));
         }
         let target = db::query!(
             "SELECT d.user_id, d.current_key_version FROM devices d JOIN users u ON u.id = d.user_id
@@ -603,24 +620,11 @@ async fn reserve(t: &Transfer) -> laravel::Result<()> {
     .scalar::<i64>()
     .await?
     .unwrap_or(0);
-    let node_used = db::query!("SELECT COALESCE(SUM(bytes), 0) FROM reservations WHERE released_at IS NULL")
-        .scalar::<i64>()
-        .await?
-        .unwrap_or(0);
+    let node_used = reserved_bytes().await?;
     if user_used + bytes > policy.user_quota_bytes || node_used + bytes > policy.node_quota_bytes {
         return fail(ApiErr::insufficient_storage().field("quota", "exceeded"));
     }
-    if let Some((total, available)) = store::disk_space() {
-        let stored = db::query!("SELECT COALESCE(SUM(cipher_len), 0) FROM chunks")
-            .scalar::<i64>()
-            .await?
-            .unwrap_or(0);
-        let pending = (node_used - stored).max(0) as u64;
-        let floor = total / 100 * crate::config::guide::Guide::current().min_free_percent();
-        if available.saturating_sub(pending).saturating_sub(bytes as u64) < floor {
-            return fail(ApiErr::insufficient_storage().field("disk", "free space below the reserved floor"));
-        }
-    }
+    check_free_disk(node_used, bytes).await?;
     let now = now_ms();
     db::query!(
         "INSERT INTO reservations (transfer_id, user_id, bytes, created_at) VALUES ({t.id}, {t.sender_user_id}, {bytes}, {now})
@@ -629,6 +633,38 @@ async fn reserve(t: &Transfer) -> laravel::Result<()> {
     .insert()
     .await?;
     Ok(())
+}
+
+/// Queue bytes promised to open transfers.
+pub async fn reserved_bytes() -> laravel::Result<i64> {
+    Ok(
+        db::query!("SELECT COALESCE(SUM(bytes), 0) FROM reservations WHERE released_at IS NULL")
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0),
+    )
+}
+
+/// 507 unless the disk keeps its free floor (≥10%) after `bytes` more and after everything the
+/// `reserved` queue bytes may still write. Files and messages share this check.
+pub async fn check_free_disk(reserved: i64, bytes: i64) -> laravel::Result<()> {
+    let Some((total, available)) = store::disk_space() else {
+        return Ok(());
+    };
+    let floor = total / 100 * crate::config::guide::Guide::current().min_free_percent();
+    let enough = |pending: i64| available.saturating_sub(pending as u64).saturating_sub(bytes as u64) >= floor;
+    // Usually there is room even if nothing reserved had arrived yet: no need to add up the chunks.
+    if enough(reserved) {
+        return Ok(());
+    }
+    let stored = db::query!("SELECT COALESCE(SUM(cipher_len), 0) FROM chunks")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    if enough((reserved - stored).max(0)) {
+        return Ok(());
+    }
+    fail(ApiErr::insufficient_storage().field("disk", "free space below the reserved floor"))
 }
 
 // ---------------------------------------------------------------- route
@@ -677,6 +713,29 @@ pub async fn change_route(p: &Principal, id: &str, req: RouteRequest) -> ApiResu
 
 // ---------------------------------------------------------------- leases
 
+#[derive(db::FromRow)]
+struct ActiveLease {
+    id: String,
+    kind: String,
+    transfer_version: i64,
+    expires_at: i64,
+}
+
+impl ActiveLease {
+    /// Whether the permit still stands for `t` as it is now. A direct permit taken while NEGOTIATING
+    /// outlives the one step to DIRECT; any other new version ends it.
+    fn stands(&self, t: &Transfer) -> bool {
+        match self.kind.as_str() {
+            "download" => t.state() == S::Downloading && self.transfer_version == t.version,
+            _ => match t.state() {
+                S::Negotiating => self.transfer_version == t.version,
+                S::Direct => (t.version - 1..=t.version).contains(&self.transfer_version),
+                _ => false,
+            },
+        }
+    }
+}
+
 /// POST /transfers/{id}/lease: a 15 s permit bound to device and transfer version.
 pub async fn lease(p: &Principal, id: &str, req: LeaseRequest) -> ApiResult<LeaseView> {
     let t = fresh(id).await?;
@@ -690,24 +749,22 @@ pub async fn lease(p: &Principal, id: &str, req: LeaseRequest) -> ApiResult<Leas
         if let Err(e) = open_or_gone(&t) {
             return fail(e);
         }
-        let active = db::query!("SELECT id, device_id, expires_at, transfer_version FROM leases WHERE transfer_id = {id} AND device_id = {device} AND active = 1")
-            .select_one()
+        let active = db::query!("SELECT id, kind, transfer_version, expires_at FROM leases WHERE transfer_id = {id} AND device_id = {device} AND active = 1")
+            .select_one_as::<ActiveLease>()
             .await?;
-        let active = match active {
-            Some(row) => Some((row.try_get::<String>("id")?, row.try_get::<String>("device_id")?, row.try_get::<i64>("expires_at")?)),
-            None => None,
-        };
         let kind = match req.kind {
             LeaseKind::Direct => "direct",
             LeaseKind::Download => "download",
         };
-        if let (Some(lease_id), Some((active_id, active_device, active_expires))) = (req.lease_id, &active)
-            && lease_id.to_string() == *active_id
+        if let (Some(lease_id), Some(active)) = (req.lease_id, &active)
+            && lease_id.to_string() == active.id
         {
-            if *active_device != device || *active_expires <= now {
+            // The caller knows the version of its grant or, after a renewal, the present one.
+            let known = [active.transfer_version as u64, t.version as u64].contains(&req.expected_version);
+            if active.expires_at <= now || active.kind != kind || !active.stands(&t) || !known {
                 return fail(ApiErr::conflict("lease_lost"));
             }
-            db::query!("UPDATE leases SET expires_at = {expires} WHERE id = {active_id}").update().await?;
+            db::query!("UPDATE leases SET expires_at = {expires} WHERE id = {active.id}").update().await?;
             return Ok(LeaseView { lease_id, kind: req.kind, expires_at: iso(expires), version: t.version as u64 });
         }
         if let Err(e) = check_version(&t, req.expected_version) {
@@ -718,7 +775,7 @@ pub async fn lease(p: &Principal, id: &str, req: LeaseRequest) -> ApiResult<Leas
                 if !matches!(t.state(), S::Negotiating | S::Direct) {
                     return fail(ApiErr::conflict("invalid_state"));
                 }
-                if active.as_ref().is_some_and(|(_, _, exp)| *exp > now) {
+                if active.as_ref().is_some_and(|l| l.expires_at > now) {
                     return fail(ApiErr::conflict("lease_held"));
                 }
             }
@@ -728,7 +785,7 @@ pub async fn lease(p: &Principal, id: &str, req: LeaseRequest) -> ApiResult<Leas
                 }
                 match t.state() {
                     S::Queued => {}
-                    S::Downloading if active.as_ref().is_none_or(|(_, _, exp)| *exp <= now) => {
+                    S::Downloading if active.as_ref().is_none_or(|l| l.expires_at <= now) => {
                         db::query!("UPDATE leases SET active = 0 WHERE transfer_id = {id} AND active = 1").update().await?;
                         t = transition(&t, S::Queued, t.route(), Some("LEASE_EXPIRED"), None).await?;
                     }
@@ -806,17 +863,31 @@ pub async fn put_chunk(
         };
     }
 
-    let owned = bytes.to_vec();
-    let transfer = id.to_string();
-    let key = laravel::task::spawn_blocking(move || store::put(&transfer, &owned))
+    // A task of its own: a client that hangs up drops this request, but never between the file and
+    // its row.
+    let (id, bytes) = (id.to_string(), bytes.to_vec());
+    laravel::task::spawn(async move { record_chunk(&id, idx, &hash, bytes).await })
+        .await
+        .map_err(|_| ApiErr::internal())?
+}
+
+/// Write the chunk file, then its row. A file that got no row is removed again.
+async fn record_chunk(id: &str, idx: i64, hash: &str, bytes: Vec<u8>) -> ApiResult<StatusCode> {
+    let (len, now) = (bytes.len() as i64, now_ms());
+    let key = store::chunk_key(id, idx as u64, &bytes);
+    let target = key.clone();
+    laravel::task::spawn_blocking(move || store::put(&target, &bytes))
         .await
         .map_err(|_| ApiErr::internal())?
         .map_err(|_| ApiErr::insufficient_storage())?;
-    let (len, now) = (bytes.len() as i64, now_ms());
     let outcome = tx(async |_| {
         let t = settle(load(id).await?.expect("exists")).await?;
         if t.state() != S::Uploading {
             return Ok(Err(ApiErr::conflict("invalid_state")));
+        }
+        // A failed attempt at the same chunk may have removed the file since (`discard_unrecorded`).
+        if !store::exists(&key) {
+            return Ok(Err(ApiErr::unavailable("chunk_unavailable")));
         }
         let inserted = db::query!(
             "INSERT INTO chunks (transfer_id, idx, cipher_len, cipher_hash, object_key, verified, created_at)
@@ -827,16 +898,28 @@ pub async fn put_chunk(
         Ok(Ok(inserted.rows_affected() == 1))
     })
     .await;
-    match outcome.and_then(|recorded| recorded) {
-        Ok(true) => Ok(StatusCode::CREATED),
-        Ok(false) => {
-            let _ = store::remove(&key);
-            Ok(StatusCode::OK)
+    let outcome = outcome.and_then(|recorded| recorded);
+    if !matches!(outcome, Ok(true)) {
+        discard_unrecorded(&key).await;
+    }
+    Ok(if outcome? { StatusCode::CREATED } else { StatusCode::OK })
+}
+
+/// Remove a chunk file unless a row names it: the same chunk sent twice at once has one file, and
+/// the other attempt may have recorded it. Under the write lock, so no row appears meanwhile.
+async fn discard_unrecorded(key: &str) {
+    let removed = tx(async |_| {
+        let rows = db::query!("SELECT COUNT(*) FROM chunks WHERE object_key = {key}")
+            .scalar::<i64>()
+            .await?;
+        if rows == Some(0) {
+            store::remove(key)?;
         }
-        Err(error) => {
-            let _ = store::remove(&key);
-            Err(error)
-        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = removed {
+        tracing::warn!(error = %error, "unrecorded chunk file left for the start-up reconciliation");
     }
 }
 

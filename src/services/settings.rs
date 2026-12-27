@@ -238,7 +238,11 @@ pub async fn update(actor: &str, patch: SettingsPatch) -> ApiResult<SettingsView
         }
         if old.read_receipts_enabled && !read_receipts {
             // Turning the policy off also drops the read state already held (data minimisation).
-            db::query!("DELETE FROM message_reads").delete().await?;
+            let removed = db::query!("DELETE FROM message_reads").delete().await?;
+            if removed > 0 {
+                let reason = format!("message_reads:{removed}");
+                audit::append(Event::new("retention.purge").actor("system").reason(reason.as_str())).await?;
+            }
         }
         audit::append(Event::new("admin.settings.update").actor(actor).reason(changed_fields.as_str())).await?;
         Ok(current().await?.view())

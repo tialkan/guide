@@ -123,6 +123,7 @@ async fn the_chain_state_is_reused_while_new_events_arrive(app: Application) {
         assert_eq!(response.json()["chain"]["ok"], true);
         response.json()["chain"]["events"].as_i64().unwrap()
     };
+    audit::verify_cached().await.unwrap();
     let first = events().await;
     append("test.event").await;
     assert_eq!(events().await, first, "no second full verification within a minute");
@@ -452,6 +453,549 @@ async fn explain(sql: &str, bindings: usize) -> Vec<String> {
     }
     let rows = query.select().await.unwrap();
     rows.iter().map(|row| row.try_get("detail").unwrap()).collect()
+}
+
+/// Whether the plan walks one of `tables` from end to end. SQLite names a `MAX()` over a whole table
+/// "SEARCH" too, but then without an index.
+fn scans(plan: &[String], tables: &[&str]) -> bool {
+    plan.iter().any(|step| {
+        tables.iter().any(|t| {
+            step == &format!("SCAN {t}") || step.starts_with(&format!("SCAN {t} ")) || step == &format!("SEARCH {t}")
+        })
+    })
+}
+
+/// Disposal, lease and retention statements run every pass or for every transfer: none of them
+/// reads a table that only grows from end to end.
+#[laravel::test(app = node)]
+async fn disposal_and_retention_never_scan_the_growing_tables(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let t = create(&alice, &bob, 10).await;
+    upload(&alice, &t, &seal(&t, &alice, &bob, &plain(10))).await;
+    db::query!("UPDATE transfers SET expires_at = 1")
+        .update()
+        .await
+        .unwrap();
+    create(&alice, &bob, 10).await;
+    db::query!("UPDATE transfers SET state = 'DIRECT' WHERE state = 'PREPARING'")
+        .update()
+        .await
+        .unwrap();
+    let seen = capture();
+    app::transfers::enforce_route_timers().await.unwrap();
+    let report = cleanup::run_once().await.unwrap();
+    assert_eq!(report.disposed, 1);
+    let statements: Vec<_> = seen.lock().unwrap().clone();
+    let tables = [
+        "leases",
+        "l",
+        "idempotency",
+        "outbox",
+        "o",
+        "messages",
+        "message_reads",
+        "refresh_tokens",
+        "receipts",
+        "disposal_records",
+    ];
+    let mut checked = 0;
+    for (sql, bindings) in statements {
+        if !tables.iter().any(|t| t.len() > 1 && sql.contains(t)) || sql.starts_with("EXPLAIN") {
+            continue;
+        }
+        let plan = explain(&sql, bindings).await;
+        // `ORDER BY id LIMIT 1` reads one row.
+        if sql.starts_with("SELECT") && sql.contains("LIMIT 1") && !sql.contains("LIMIT 100") {
+            continue;
+        }
+        checked += 1;
+        assert!(!scans(&plan, &tables), "{sql}\n{plan:#?}");
+    }
+    assert!(checked > 10, "{checked}");
+}
+
+/// 20,000 transfers cancelled before any upload wait in the queue; the content somebody else
+/// cancelled after them still goes in the next pass.
+#[laravel::test(app = node)]
+async fn a_flood_of_cancelled_transfers_does_not_delay_other_disposals(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let t = create(&alice, &bob, 10).await;
+    let id = t.transfer_id.to_string();
+    db::query!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+         INSERT INTO transfers (id, sender_user_id, sender_device_id, sender_key_version, recipient_user_id, recipient_device_id,
+            recipient_key_version, size_bytes, chunk_count, state, route, version, created_at, expires_at, updated_at, cleanup_state)
+         SELECT 'flood-' || i, sender_user_id, sender_device_id, 1, recipient_user_id, recipient_device_id, 1, 10, 1, 'CANCELLED',
+            'NONE', 2, created_at, expires_at, updated_at, 'PENDING' FROM n JOIN transfers t WHERE t.id = {id}"
+    )
+    .insert()
+    .await
+    .unwrap();
+    db::query!(
+        "INSERT INTO outbox (kind, transfer_id, state, created_at, updated_at)
+         SELECT 'cleanup', id, 'PENDING', 1, 1 FROM transfers WHERE id LIKE 'flood-%'"
+    )
+    .insert()
+    .await
+    .unwrap();
+    let mine = create(&bob, &alice, 3000).await;
+    let queued = upload(&bob, &mine, &seal(&mine, &bob, &alice, &plain(3000))).await;
+    bob.client
+        .post(
+            &format!("/api/v1/transfers/{}/cancel", mine.transfer_id),
+            json!({"expectedVersion": queued.version}),
+        )
+        .await
+        .expect(200);
+    let started = std::time::Instant::now();
+    let report = cleanup::run_once().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the pass has a time budget"
+    );
+    assert!(report.disposed > 100, "{report:?}");
+    assert!(app::transfers::store::all_keys().is_empty(), "bob's chunks are gone");
+}
+
+/// A job that fails is tried once per pass, and does not keep the next ones from running.
+#[laravel::test(app = node)]
+async fn a_failing_cleanup_job_is_tried_once_per_pass(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let (bad, good) = (create(&alice, &bob, 10).await, create(&alice, &bob, 10).await);
+    db::query!(
+        "CREATE TRIGGER test_one_fails BEFORE INSERT ON disposal_records WHEN NEW.transfer_id = (SELECT MIN(transfer_id) FROM outbox WHERE kind = 'cleanup')
+         BEGIN SELECT RAISE(ABORT, 'test'); END"
+    )
+    .unprepared()
+    .await
+    .unwrap();
+    for t in [&bad, &good] {
+        alice
+            .client
+            .post(
+                &format!("/api/v1/transfers/{}/cancel", t.transfer_id),
+                json!({"expectedVersion": t.version}),
+            )
+            .await
+            .expect(200);
+    }
+    let report = cleanup::run_once().await.unwrap();
+    assert_eq!((report.disposed, report.retried), (1, 1));
+    assert_eq!(
+        count("SELECT attempts FROM outbox WHERE kind = 'cleanup' AND state = 'RETRY'").await,
+        1
+    );
+    db::query!("DROP TRIGGER test_one_fails").unprepared().await.unwrap();
+    assert_eq!(cleanup::run_once().await.unwrap().disposed, 1);
+}
+
+/// Refresh tokens go with the end of their session, the session row 30 days later. A live session
+/// keeps its used tokens: reuse is still detected.
+#[laravel::test(app = node)]
+async fn ended_sessions_lose_their_tokens_and_live_ones_detect_reuse(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let device = world.node.client(Some(&alice.identity));
+    let login = device
+        .post(
+            "/api/v1/auth/login",
+            json!({"username": "alice", "password": crate::support::PASSWORD}),
+        )
+        .await
+        .json();
+    let used = json!({"refreshToken": login["refreshToken"]});
+    device.post("/api/v1/auth/refresh", used.clone()).await.expect(200);
+    let now = now_ms();
+    db::query!("UPDATE auth_sessions SET revoked_at = {now} WHERE user_id = {bob.user_id}")
+        .update()
+        .await
+        .unwrap();
+    db::query!(
+        "INSERT INTO sessions (id, ip_address, user_agent, payload, last_activity)
+         VALUES ('eski', '10.0.0.9', 'tarayıcı', '', '2026-01-01 00:00:00')"
+    )
+    .insert()
+    .await
+    .unwrap();
+    let active = laravel::now().timestamp();
+    db::query!("INSERT INTO sessions (id, payload, last_activity) VALUES ('yeni', '', {active})")
+        .insert()
+        .await
+        .unwrap();
+    cleanup::run_once().await.unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id = 'eski'").await, 0);
+    assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id = 'yeni'").await, 1);
+    let tokens =
+        "SELECT COUNT(*) FROM refresh_tokens r JOIN auth_sessions s ON s.id = r.session_id WHERE s.revoked_at IS";
+    assert_eq!(
+        db::default_connection()
+            .unwrap()
+            .query(db::AssertSqlSafe(format!("{tokens} NOT NULL")))
+            .scalar::<i64>()
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    let ended = "SELECT COUNT(*) FROM auth_sessions WHERE revoked_at IS NOT NULL";
+    assert_eq!(count(ended).await, 1, "the session row stays");
+    app.travel(11.seconds());
+    let reuse = device.post("/api/v1/auth/refresh", used).await;
+    reuse.expect(401);
+    assert_eq!(reuse.code(), "refresh_reused");
+    app.travel(31.days());
+    cleanup::run_once().await.unwrap();
+    app.travel_back();
+    assert_eq!(count("SELECT COUNT(*) FROM auth_sessions").await, 0);
+}
+
+/// The log is read in bounded pages, so its size never decides how much memory or connection time a
+/// verification takes; a changed row, a gap and a rewritten checkpoint are still found.
+#[laravel::test(app = node)]
+async fn the_chain_is_verified_in_pages(app: Application) {
+    let _world = World::new(&app).await;
+    append("test.event").await;
+    audit::checkpoint().await.unwrap();
+    append("test.event").await;
+    let seen = capture();
+    assert!(audit::verify(None).await.unwrap().ok());
+    let reads: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(sql, _)| sql.clone())
+        .filter(|sql| sql.contains("FROM audit_events") || sql.contains("FROM checkpoints"))
+        .collect();
+    assert!(
+        !reads.is_empty() && reads.iter().all(|sql| sql.contains("LIMIT")),
+        "{reads:#?}"
+    );
+    db::query!("DROP TRIGGER audit_events_no_update")
+        .statement()
+        .await
+        .unwrap();
+    db::query!("UPDATE audit_events SET event = replace(event, 'ok', 'no') WHERE seq = 2")
+        .update()
+        .await
+        .unwrap();
+    let report = audit::verify(None).await.unwrap();
+    assert_eq!(report.problems, ["seq 2: event modified (hash mismatch)"]);
+}
+
+/// Measurement (kapasite-4), not part of the ordinary run: one million events, less than 50 MB more
+/// memory. Needs about 1 GB of free disk.
+#[ignore = "writes a database of about 600 MB"]
+#[laravel::test(app = node)]
+async fn a_million_events_are_verified_in_bounded_memory(app: Application) {
+    crate::support::migrate(&app).await;
+    let key = [0u8; 32];
+    let b64 = |bytes: &[u8]| app::services::support::b64(bytes);
+    let (mut prev, mut seq) = (key, 0i64);
+    for _ in 0..1000 {
+        let mut rows = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            seq += 1;
+            let event = json!({"seq": seq, "at": "2026-12-28T00:00:00Z", "type": "message.stored", "result": "ok", "nodeId": "test-node",
+                "actorRef": "85191ad6-8ca7-4616-ba27-e0130cd7a959", "deviceRef": "85191ad6-8ca7-4616-ba27-e0130cd7a959"});
+            let hash = guide_crypto::audit_next_hash(&prev, &event).unwrap();
+            rows.push(json!({"seq": seq, "event": event.to_string(), "prev": b64(&prev), "hash": b64(&hash)}));
+            prev = hash;
+        }
+        let rows = serde_json::to_string(&rows).unwrap();
+        db::query!(
+            "INSERT INTO audit_events (seq, at, type, event, prev_hash, hash)
+             SELECT json_extract(value, '$.seq'), 1, 'message.stored', json_extract(value, '$.event'),
+                    json_extract(value, '$.prev'), json_extract(value, '$.hash') FROM json_each({rows})"
+        )
+        .insert()
+        .await
+        .unwrap();
+    }
+    let rss = || -> i64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let before = rss();
+    let peak = Arc::new(std::sync::atomic::AtomicI64::new(before));
+    let seen = peak.clone();
+    let sampler = std::thread::spawn(move || {
+        while Arc::strong_count(&seen) > 1 {
+            seen.fetch_max(rss(), std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let started = std::time::Instant::now();
+    let report = audit::verify(None).await.unwrap();
+    let elapsed = started.elapsed();
+    let grown = (peak.load(std::sync::atomic::Ordering::Relaxed) - before) / 1024;
+    drop(peak);
+    sampler.join().unwrap();
+    println!("1M rows: {elapsed:?}, +{grown} MB");
+    assert!(report.ok() && report.events == 1_000_000);
+    assert!(grown < 50, "{grown} MB");
+}
+
+/// One verification at a time: callers beside a running one share its result.
+#[laravel::test(app = node)]
+async fn concurrent_callers_share_one_verification(app: Application) {
+    let _world = World::new(&app).await;
+    let seen = capture();
+    let (a, b, c) = tokio::join!(audit::verify_cached(), audit::verify_cached(), audit::verify_cached());
+    let at = a.unwrap().at;
+    assert!(b.unwrap().at == at && c.unwrap().at == at);
+    let runs = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(sql, _)| sql.contains("FROM audit_periods ORDER BY id"))
+        .count();
+    assert_eq!(runs, 1);
+    assert_eq!(audit::last_verified().unwrap().at, at);
+}
+
+struct BackupFiles {
+    dir: std::path::PathBuf,
+    key: std::path::PathBuf,
+}
+
+impl BackupFiles {
+    const SECRET: [u8; 32] = [7u8; 32];
+
+    fn new() -> Self {
+        let dir = app::testing::fresh_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("backup.key");
+        std::fs::write(&key, Self::SECRET).unwrap();
+        Self { dir, key }
+    }
+
+    fn command(&self, command: &str, name: &str, extra: &str) -> String {
+        let option = if command == "backup:create" { "--out" } else { "--in" };
+        format!(
+            "{command} {option} {} --key-file {}{extra}",
+            self.dir.join(name).display(),
+            self.key.display()
+        )
+    }
+}
+
+/// A plain copy that a power cut left in `tmp` goes with the next backup and the next start, but not
+/// the copy of a backup that is running.
+#[laravel::test(app = node)]
+async fn stale_backup_copies_are_removed_and_a_running_one_is_not(app: Application) {
+    let _world = World::new(&app).await;
+    let tmp = data_dir().join("tmp");
+    let stale = || {
+        std::fs::create_dir_all(&tmp).unwrap();
+        for suffix in ["", "-wal", "-journal"] {
+            std::fs::write(tmp.join(format!("backup-eski.sqlite{suffix}")), "x").unwrap();
+        }
+    };
+    let left = || std::fs::read_dir(&tmp).unwrap().count();
+    stale();
+    let running = app::services::node_lock::try_backup_lock(&data_dir()).unwrap().unwrap();
+    cleanup::reconcile().await.unwrap();
+    assert_eq!(left(), 3, "a backup is running");
+    drop(running);
+    cleanup::reconcile().await.unwrap();
+    assert_eq!(left(), 0);
+    stale();
+    let files = BackupFiles::new();
+    app.command(&files.command("backup:create", "node.gbk", ""))
+        .await
+        .assert_successful();
+    assert_eq!(left(), 0);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o700);
+    let last = app::services::backup::last_success().await.unwrap().unwrap();
+    assert!((now_ms() - last).abs() < 60_000);
+}
+
+/// Rows with an address or a login attempt stay out of the backup.
+#[laravel::test(app = node)]
+async fn a_backup_carries_no_sessions_or_login_traces(app: Application) {
+    let world = World::new(&app).await;
+    world.member("alice").await;
+    for sql in [
+        "INSERT INTO sessions (id, ip_address, user_agent, payload, last_activity) VALUES ('s', '10.11.12.13', 'tarayici-xyz', '', '2099-01-01 00:00:00')",
+        "INSERT INTO login_failures (username, source_hash, failures, updated_at) VALUES ('alice', 'h', 1, 1)",
+        "INSERT INTO challenges (id, challenge, cert_fingerprint, expires_at, created_at) VALUES ('c', 'c', 'f', 1, 1)",
+    ] {
+        db::default_connection().unwrap().query(sql).insert().await.unwrap();
+    }
+    let files = BackupFiles::new();
+    app.command(&files.command("backup:create", "node.gbk", ""))
+        .await
+        .assert_successful();
+    let sealed = std::fs::read(files.dir.join("node.gbk")).unwrap();
+    let copy = files.dir.join("copy.sqlite");
+    let plain = app::services::backup::open(&BackupFiles::SECRET, &sealed).unwrap();
+    assert!(!plain.windows(11).any(|w| w == b"10.11.12.13"));
+    std::fs::write(&copy, plain).unwrap();
+    let path = copy.display().to_string();
+    db::query!("ATTACH DATABASE {path} AS copy").statement().await.unwrap();
+    for table in ["sessions", "login_failures", "challenges"] {
+        let rows = db::default_connection()
+            .unwrap()
+            .query(db::AssertSqlSafe(format!("SELECT COUNT(*) FROM copy.{table}")))
+            .scalar::<i64>()
+            .await
+            .unwrap();
+        assert_eq!(rows, Some(0), "{table}");
+    }
+    assert_eq!(count("SELECT COUNT(*) FROM copy.users").await, 2);
+    db::query!("DETACH DATABASE copy").statement().await.unwrap();
+}
+
+/// A damaged database gives no backup, and a damaged backup is restored only with `--force`.
+#[laravel::test(app = node)]
+async fn a_corrupt_database_is_neither_backed_up_nor_restored_silently(app: Application) {
+    let _world = World::new(&app).await;
+    let files = BackupFiles::new();
+    db::query!("PRAGMA foreign_keys = OFF").statement().await.unwrap();
+    db::query!(
+        "INSERT INTO device_keys (device_id, version, sign_public_key, wrap_public_key, fingerprint, created_at)
+         VALUES ('yok', 1, 's', 'w', 'f', 1)"
+    )
+    .insert()
+    .await
+    .unwrap();
+    app.command(&files.command("backup:create", "bad.gbk", ""))
+        .await
+        .assert_failed();
+    assert!(!files.dir.join("bad.gbk").exists());
+    assert_eq!(
+        count("SELECT COUNT(*) FROM audit_events WHERE type = 'backup.created'").await,
+        0
+    );
+
+    // As an older version, which did not look, would have written it.
+    let copy = files.dir.join("copy.sqlite").display().to_string();
+    db::query!("VACUUM INTO {copy}").statement().await.unwrap();
+    let sealed = app::services::backup::seal(&BackupFiles::SECRET, &std::fs::read(&copy).unwrap()).unwrap();
+    std::fs::write(files.dir.join("old.gbk"), sealed).unwrap();
+    let target = app::testing::fresh_dir();
+    let restored = app::testing::node_in(&target);
+    restored
+        .command(&files.command("backup:restore", "old.gbk", ""))
+        .await
+        .assert_failed();
+    assert_eq!(
+        std::fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("guide.sqlite"))
+            .count(),
+        0,
+        "the node's database is untouched and no plain copy is left"
+    );
+    restored
+        .command(&files.command("backup:restore", "old.gbk", " --force"))
+        .await
+        .assert_successful();
+}
+
+/// The process dies right after the restored database took its place: the next start finishes the
+/// restore. The checkpoint files of the replaced log are aside, so an export to a new target works.
+#[laravel::test(app = node)]
+async fn an_interrupted_restore_is_finished_by_the_next_start(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let t = create(&alice, &bob, 3000).await;
+    upload(&alice, &t, &seal(&t, &alice, &bob, &plain(3000))).await;
+    audit::checkpoint().await.unwrap();
+    let files = BackupFiles::new();
+    app.command(&files.command("backup:create", "node.gbk", ""))
+        .await
+        .assert_successful();
+    // `backup.created` is written after the copy.
+    let last = count("SELECT MAX(seq) FROM audit_events").await - 1;
+
+    // The same node on a new disk: its key files are kept apart from the database.
+    let target = app::testing::fresh_dir();
+    let restored = app::testing::node_in(&target);
+    std::fs::create_dir_all(target.join("keys")).unwrap();
+    std::fs::copy(data_dir().join("keys/audit.key"), target.join("keys/audit.key")).unwrap();
+    restored
+        .scope(async || {
+            let old = data_dir().join("checkpoints").join("000000000001.json");
+            guide_pki::write_file(&old, b"{}", 0o600).unwrap();
+            let manager = laravel::container::resolve::<db::DatabaseManager>().await.unwrap();
+            let report = app::services::backup::replace_with_backup(
+                &manager,
+                &BackupFiles::SECRET,
+                &files.dir.join("node.gbk"),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.backup_last_seq, last);
+            assert_eq!(count("SELECT COUNT(*) FROM transfers WHERE state = 'QUEUED'").await, 1);
+
+            let mut edge = crate::support::EdgeProcess::start(&world.pki).await;
+            edge.terminate();
+            assert!(edge.wait().await.success());
+            assert_eq!(
+                count("SELECT COUNT(*) FROM transfers WHERE reason = 'RESTORED_WITHOUT_DATA'").await,
+                1
+            );
+            assert_eq!(
+                count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'restore_pending'").await,
+                0
+            );
+            let events = db::query!("SELECT event FROM audit_events WHERE type = 'backup.restored'")
+                .select_as::<String>()
+                .await
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(
+                events[0].contains(&format!("RESTORED_WITHOUT_DATA seq {last}")),
+                "{events:?}"
+            );
+            assert!(app::services::backup::finish_restore().await.unwrap().is_none());
+            assert!(!old.exists(), "moved aside");
+
+            let target = app::testing::fresh_dir();
+            std::fs::create_dir_all(&target).unwrap();
+            audit::export_checkpoint(&target).await.unwrap();
+            let report = audit::verify(None).await.unwrap();
+            assert!(report.ok(), "{:?}", report.problems);
+        })
+        .await;
+}
+
+/// A backup from before the last migration: the restore says what is missing and changes nothing.
+#[laravel::test(app = node)]
+async fn a_restore_reports_pending_migrations_without_running_them(app: Application) {
+    let _world = World::new(&app).await;
+    db::query!("DELETE FROM migrations WHERE migration = '2026_12_28_001000_cleanup_indexes'")
+        .delete()
+        .await
+        .unwrap();
+    let files = BackupFiles::new();
+    app.command(&files.command("backup:create", "node.gbk", ""))
+        .await
+        .assert_successful();
+    let restored = app::testing::node_in(&app::testing::fresh_dir());
+    restored
+        .scope(async || {
+            let manager = laravel::container::resolve::<db::DatabaseManager>().await.unwrap();
+            let report =
+                app::services::backup::restore(&manager, &BackupFiles::SECRET, &files.dir.join("node.gbk"), false)
+                    .await
+                    .unwrap();
+            assert_eq!(report.pending_migrations, ["2026_12_28_001000_cleanup_indexes"]);
+            assert_eq!(
+                count("SELECT COUNT(*) FROM migrations WHERE migration LIKE '%001000%'").await,
+                0
+            );
+        })
+        .await;
 }
 
 /// Makes every new disposal record fail, like a crash or a full disk at that point.

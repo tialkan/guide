@@ -478,3 +478,202 @@ async fn e06_lost_renewal_response_is_recovered_idempotently(app: Application) {
         .expect(404);
     app.travel_back();
 }
+
+/// Put a new issuing CA in place, as the yearly change does, and start the edge again.
+async fn switch_ca(app: &Application, world: &mut World, days: i64) -> guide_pki::IssuingCa {
+    let issuing = world
+        .pki
+        .root
+        .issue_intermediate("GUIDE Test Issuing CA", &["guide.test"], days)
+        .unwrap();
+    let keys = app::services::support::data_dir().join("keys");
+    for name in ["issuing-ca.crt", "issuing-ca.key"] {
+        std::fs::remove_file(keys.join(name)).unwrap();
+    }
+    issuing
+        .save(&keys.join("issuing-ca.crt"), &keys.join("issuing-ca.key"))
+        .unwrap();
+    let new = crate::support::Node::start(app, &world.pki).await;
+    world.admin.addr = new.addr;
+    std::mem::replace(&mut world.node, new).stop().await;
+    issuing
+}
+
+async fn renew(client: &Client) -> (crate::support::Resp, String) {
+    let (csr, key) = guide_pki::device_csr("renewal").unwrap();
+    let response = client.post("/api/v1/devices/me/certificate", json!({"csr": csr})).await;
+    (response, key)
+}
+
+/// pki-2: after the issuing CA changes, devices of the old one connect, sign in and renew; a
+/// device revoked before the change stays out.
+#[laravel::test(app = node)]
+async fn devices_of_the_previous_issuing_ca_keep_working(app: Application) {
+    let mut world = World::new(&app).await;
+    let (_, alice) = approved(&world, "alice").await;
+    let (bob_device, bob) = approved(&world, "bob").await;
+    world
+        .admin
+        .patch(
+            &format!("/api/v1/admin/devices/{}", bob_device.device_id),
+            json!({"action": "revoke"}),
+        )
+        .await
+        .expect(200);
+    let ca = switch_ca(&app, &mut world, 365).await;
+
+    let client = world.node.client(Some(&alice)).login("alice").await;
+    let (renewed, key) = renew(&client).await;
+    renewed.expect(201);
+    let status: EnrollmentStatus = serde_json::from_slice(&renewed.body).unwrap();
+    let next = identity_from(&status, &key);
+    assert!(next.cert.contains(ca.cert_pem.trim()), "signed by the new CA");
+    world.node.client(Some(&next)).login("alice").await;
+
+    // The handshake no longer knows bob's certificate; the edge itself still refuses it.
+    let refused = world
+        .node
+        .client(Some(&bob))
+        .post("/api/v1/auth/login", json!({"username": "bob", "password": PASSWORD}))
+        .await;
+    refused.expect(401);
+    assert_eq!(refused.code(), "certificate_revoked");
+    // Neither his serial nor alice's old one belongs in the new CA's list.
+    let crl = world.node.client(None).get("/api/v1/pki/crl").await;
+    crl.expect(200);
+    let crl = String::from_utf8(crl.body.to_vec()).unwrap();
+    let revoked = laravel::db::query!("SELECT COUNT(*) FROM device_certificates WHERE revoked_at IS NOT NULL")
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(revoked, Some(2));
+    assert!(guide_pki::crl_serials(&crl).unwrap().is_empty());
+}
+
+/// pki-6: near the end of the issuing CA a certificate ends with it, and renewing again and again
+/// is refused with its own code.
+#[laravel::test(app = node)]
+async fn a_short_lived_issuing_ca_caps_certificates_and_renewals(app: Application) {
+    let mut world = World::new(&app).await;
+    let (_, long) = approved(&world, "bob").await;
+    let ca = switch_ca(&app, &mut world, 20).await;
+    let (device, identity) = approved(&world, "alice").await;
+    let leaf_end = guide_pki::cert_info_pem(&identity.cert).unwrap().not_after;
+    assert_eq!(leaf_end, ca.not_after().unwrap());
+    let devices = world.admin.get("/api/v1/admin/devices").await.json();
+    let row = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == device.device_id)
+        .unwrap()
+        .clone();
+    assert_eq!(row["certNotAfter"], leaf_end * 1000);
+
+    let client = world.node.client(Some(&identity)).login("alice").await;
+    for _ in 0..3 {
+        let (refused, _) = renew(&client).await;
+        refused.expect(409);
+        assert_eq!(refused.code(), "renewal_not_longer");
+    }
+    client.get("/api/v1/me").await.expect(200);
+    // A certificate that outlives the new CA is not replaced by a shorter one either.
+    let client = world.node.client(Some(&long)).login("bob").await;
+    renew(&client).await.0.expect(409);
+    // One that ends well before the CA is.
+    laravel::db::query!(
+        "UPDATE device_certificates SET not_after = not_after - 15 * 86400 WHERE device_id = {device.device_id}"
+    )
+    .update()
+    .await
+    .unwrap();
+    let client = world.node.client(Some(&identity)).login("alice").await;
+    renew(&client).await.0.expect(201);
+}
+
+/// Expiry shows as days left and a warning, never as an unready node; an expired issuing CA refuses
+/// approvals with its own code.
+#[laravel::test(app = node)]
+async fn expiry_is_announced_and_an_expired_issuing_ca_refuses_approval(app: Application) {
+    use app::services::health;
+    let mut world = World::new(&app).await;
+    let user_id = world.user("alice").await;
+    let device = enroll_csr(&world, &user_id, "alice").await;
+    let warned = health::check_expiries().await.unwrap();
+    assert!(!warned.contains(&"issuingCa"), "{warned:?}");
+    switch_ca(&app, &mut world, 20).await;
+    let days = async |name: &str| {
+        let ends = health::certificate_ends().await.unwrap();
+        ends.into_iter().find(|c| c.name == name).unwrap().days_left
+    };
+    assert_eq!(days("issuingCa").await, Some(19), "whole days left");
+    assert!(days("issuingRoot").await > Some(365));
+    assert!(
+        days("adminBrowser").await > Some(360),
+        "read when the administrator signed in"
+    );
+    // Checked once a day, then warned once for each step.
+    assert!(health::check_expiries().await.unwrap().is_empty());
+    app.travel(1.days());
+    assert_eq!(health::check_expiries().await.unwrap(), ["issuingCa"]);
+    app.travel(2.days());
+    assert!(health::check_expiries().await.unwrap().is_empty());
+    app.travel(14.days());
+    assert_eq!(health::check_expiries().await.unwrap(), ["issuingCa"]);
+    app::transfers::cleanup::run_once().await.unwrap();
+    app::transfers::cleanup::set_enabled(true);
+    let (ok, body) = health::ready().await;
+    assert!(ok, "{body}");
+
+    let metrics = health::metrics().await.unwrap();
+    assert!(
+        metrics["certificates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "issuingCa" && c["daysLeft"] == 2)
+    );
+    assert_eq!(metrics["lastBackupAt"], json!(null));
+    assert_eq!(metrics["ldap"]["enabled"], false);
+
+    app.travel(21.days());
+    assert!(days("issuingCa").await < Some(0));
+    let refused = app::services::identity::update_device(
+        "console",
+        &device.device_id,
+        serde_json::from_value(json!({"action": "approve", "keyFingerprint": device.key_fingerprint})).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!((refused.status.as_u16(), refused.code), (503, "issuing_ca_expired"));
+    app.travel_back();
+}
+
+/// Earlier versions signed certificates that outlive their CA; the end written in such a certificate
+/// says nothing about when it stops working. After a CA change its device gets one of the new CA,
+/// also when that one ends earlier on paper, and only once.
+#[laravel::test(app = node)]
+async fn a_certificate_of_an_earlier_version_can_always_move_to_the_new_ca(app: Application) {
+    let mut world = World::new(&app).await;
+    let (device, identity) = approved(&world, "alice").await;
+    laravel::db::query!(
+        "UPDATE device_certificates SET issuer_fingerprint = NULL WHERE device_id = {device.device_id}"
+    )
+    .update()
+    .await
+    .unwrap();
+    let ca = switch_ca(&app, &mut world, 60).await;
+    let client = world.node.client(Some(&identity)).login("alice").await;
+    let (renewed, key) = renew(&client).await;
+    renewed.expect(201);
+    let status: EnrollmentStatus = serde_json::from_slice(&renewed.body).unwrap();
+    let next = identity_from(&status, &key);
+    assert_eq!(
+        guide_pki::cert_info_pem(&next.cert).unwrap().not_after,
+        ca.not_after().unwrap()
+    );
+    let client = world.node.client(Some(&next)).login("alice").await;
+    let (again, _) = renew(&client).await;
+    again.expect(409);
+    assert_eq!(again.code(), "renewal_not_longer");
+}
