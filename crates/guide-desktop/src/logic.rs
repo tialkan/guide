@@ -2,6 +2,7 @@
 //! Everything here is unit-tested; the egui code only calls into it.
 
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use guide_client::journal::{JournalEntry, Stage};
@@ -230,6 +231,32 @@ pub fn journal_label(e: &JournalEntry) -> (&'static str, Tone) {
         Stage::ReceiptSent => Tone::Ok,
     };
     (e.status_text(), tone)
+}
+
+/// The published file of a journal entry. Before that, `final_path` may name a copy in progress.
+pub fn received_file(e: &JournalEntry) -> Option<&Path> {
+    match e.stage {
+        Stage::Published | Stage::ReceiptSent => e.final_path.as_deref(),
+        Stage::Downloading | Stage::Verified => None,
+    }
+}
+
+/// Show a received file in the file manager. Only its folder is opened, never the file: a sender
+/// chose its name and contents. The path is one argument, no shell reads it.
+pub fn reveal_command(file: &Path) -> Command {
+    let mut c = Command::new(if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else if cfg!(windows) {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    });
+    if cfg!(target_os = "macos") {
+        c.arg("-R").arg(file);
+    } else {
+        c.arg(file.parent().unwrap_or(file));
+    }
+    c
 }
 
 /// Status of the own device in the settings.
@@ -527,6 +554,19 @@ pub fn format_message_time(rfc3339: &str, offset: time::UtcOffset, now: time::Of
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_received_file_is_shown_but_never_opened() {
+        let dir = std::env::temp_dir();
+        let file = dir.join("fatura; rm -rf $HOME.command");
+        let c = reveal_command(&file);
+        let args: Vec<_> = c.get_args().collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(args, ["-R".as_ref(), file.as_os_str()]);
+        } else {
+            assert_eq!(args, [file.parent().unwrap().as_os_str()]);
+        }
+    }
 
     #[test]
     fn upper_is_turkish() {

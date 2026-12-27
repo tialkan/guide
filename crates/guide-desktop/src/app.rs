@@ -1,7 +1,7 @@
 //! egui screens. No network, key or crypto work here: everything goes through `Worker`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -2251,6 +2251,12 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (l, t) = logic::journal_label(e);
                         badge(ui, l, t);
+                        if let Some(file) = logic::received_file(e)
+                            && small_button(ui, "Klasörde göster", "Klasörde göster")
+                            && let Err(err) = reveal(file)
+                        {
+                            self.receive_result.insert(e.transfer_id, Err(err));
+                        }
                     });
                 });
                 if let Some(r) = self.receive_result.get(&e.transfer_id) {
@@ -2538,6 +2544,20 @@ impl App {
             kv(ui, "Sürüm", format!("GUIDE masaüstü {}", env!("CARGO_PKG_VERSION")));
         });
     }
+}
+
+/// Open the folder of a received file in the file manager.
+fn reveal(file: &Path) -> Result<(), UiError> {
+    if !file.exists() {
+        return Err(UiError::msg(
+            "Dosya artık bu klasörde değil. Taşınmış ya da silinmiş olabilir.",
+        ));
+    }
+    let mut child = logic::reveal_command(file)
+        .spawn()
+        .map_err(|_| UiError::msg("Klasör açılamadı. Yukarıdaki yolu dosya yöneticisinde açın."))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 fn result_line(ui: &mut Ui, r: &Result<String, UiError>) {
@@ -3828,6 +3848,33 @@ mod tests {
         fn bytes(&self) -> Result<Vec<u8>, String> {
             std::fs::read(&self.0).map_err(|e| e.to_string())
         }
+    }
+
+    #[test]
+    fn only_a_published_file_can_be_shown_in_its_folder() {
+        use guide_client::journal::Stage;
+        let entry = |stage| -> JournalEntry {
+            serde_json::from_value(serde_json::json!({
+                "transferId": Uuid::new_v4(),
+                "destDir": "/yok",
+                "stage": stage,
+                "envelopeHash": "",
+                "fileName": "rapor.pdf",
+                "finalPath": "/yok/rapor.pdf",
+                "updatedAt": "2026-12-22T10:00:00Z",
+            }))
+            .unwrap()
+        };
+        let (mut a, _cmds) = signed_in(vec![]);
+        a.tab = Tab::Inbox;
+        a.journal = vec![entry(Stage::Verified)];
+        let mut w = window(a);
+        assert!(w.query_by_label("Klasörde göster").is_none());
+        w.state_mut().journal = vec![entry(Stage::ReceiptSent)];
+        w.run();
+        w.get_by_label("Klasörde göster").click();
+        w.run();
+        assert!(w.query_by_label_contains("Dosya artık bu klasörde değil").is_some());
     }
 
     #[test]
