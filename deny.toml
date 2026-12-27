@@ -1,0 +1,24 @@
+# RustSec denetimi (.github/workflows/danisma.yml, haftalık):
+#   cargo deny --locked --workspace --all-features check advisories
+# Buradaki her istisnanın gerekçesi vardır. Listede olmayan her duyuru işi kırmızı yapar.
+# Liste 27.12.2026'da yazıldı; en geç 31.03.2027'de ve her webrtc yükseltmesinde yeniden bakılır.
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+ignore = [
+  # webrtc 0.14 hattı (dtls 0.13): yalnız cihazlar arası doğrudan yol (P2P). Mobilde derlenmez, kurum
+  # politikası boşsa açılmaz. Dosya içeriği DTLS'ten bağımsız olarak uçtan uca şifrelidir. Yükseltme
+  # P2P kararına bağlıdır.
+  { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 bakımsız, bilinen açığı yok; yalnız webrtc/dtls getiriyor" },
+  { id = "RUSTSEC-2026-0441", reason = "pin-utils bakımsız, bilinen açığı yok; webrtc-util/nix getiriyor" },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 zamanlama sızıntısı; yalnız dtls'in tek kullanımlık P-256/P-384 anahtar değişiminde. GUIDE'ın kendi kriptosu düzeltilmiş 0.7 sürümünü kullanır" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 hatası yalnız nightly derleyiciyle açılan AVX-512 arka ucunda; kararlı sürümle derliyoruz ve dtls yalnız etkilenmeyen x25519-dalek'i kullanır" },
+  # keyring 3.6 / secret-service (Linux anahtar deposu) zbus 4'e bağlı.
+  { id = "RUSTSEC-2026-0370", reason = "zvariant zbus 6 ile birleşti; bakımsız, bilinen açığı yok" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names zbus 6 ile birleşti; bakımsız, bilinen açığı yok" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive zbus 6 ile birleşti; bakımsız, bilinen açığı yok" },
+  # Yalnız derleme sırasında, uniffi bağlayıcı üretecinde çalışır; pakete girmez.
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml bakımsız; askama_derive derlemede kullanıyor" },
+]

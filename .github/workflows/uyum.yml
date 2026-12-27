@@ -1,0 +1,96 @@
+name: uyum
+
+# Uzun koşular: yayımlanmış v0.1.1 ile uyum, kısa yük ve kabul paketi. Haftalık ve elle çalışır;
+# main'e giren değişikliği ya da acil bir sürümü bekletmez.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uyum-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # Eski istemci + yeni sunucu, yeni istemci + eski sunucu, v0.1.1 profili ve veritabanı.
+  v0-1-1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Özetler burada sabittir; sürüm sayfasındaki dosya değişirse iş durur.
+      - name: v0.1.1 paketlerini indir ve doğrula
+        run: |
+          mkdir -p "$RUNNER_TEMP/v011" && cd "$RUNNER_TEMP/v011"
+          cat > ozet <<'SON'
+          7b2408a03091c6ba269d8c57e683b3bc7d2766effa0b2f7ae8882034dd9d66b7  guide-edge_0.1.1_amd64.tar.gz
+          911648c3cd3668b13b6dbf59dd0e624fa255251c3b8eed9e20ed3ae18d09db36  GUIDE_0.1.1_linux_x86_64.tar.gz
+          452514ae08ce9d5ae2997000d667eccadf44b9c7ef2fb88072bf1b0a9baae36f  GUIDE_0.1.1_windows_x86_64.zip
+          e59ccd7723741400f7561ab6b048accf714fbf400db9f3d85c69324ef31a5163  GUIDE_0.1.1_android_debug.apk
+          SON
+          while read -r _ f; do
+            curl -fsSLO --retry 3 "https://github.com/tialkan/guide/releases/download/v0.1.1/$f"
+          done < ozet
+          sha256sum -c ozet
+          tar xzf guide-edge_0.1.1_amd64.tar.gz
+          tar xzf GUIDE_0.1.1_linux_x86_64.tar.gz
+      - name: Paket denetimi yayımlanan 0.1.1 exe'yi ve APK'yı reddeder
+        run: |
+          red() {
+            if out="$(cargo xtask audit:package "$RUNNER_TEMP/v011/$1" 2>&1)"; then echo "$1 kabul edildi" >&2; exit 1; fi
+            grep -F "$2" <<<"$out"
+          }
+          red GUIDE_0.1.1_windows_x86_64.zip "PE alt sistemi Some(3)"
+          red GUIDE_0.1.1_android_debug.apk "android:debuggable=true"
+      - run: cargo build --locked -p guide-client --bin guide
+      - run: cargo build --locked -p guide-system --bin acceptance
+      # v0.1.1 istemcisi anahtarları yalnız Secret Service'te tutar.
+      - run: sudo apt-get update && sudo apt-get install -y gnome-keyring dbus
+      - name: Uyum
+        run: |
+          dbus-run-session -- bash -euc '
+            printf uyum | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            target/debug/acceptance compat --old-edge "$1/guide-edge_0.1.1_amd64/bin/guide-edge" \
+              --old-client "$1/GUIDE_0.1.1_linux_x86_64/guide" --new-client target/debug/guide' _ "$RUNNER_TEMP/v011"
+
+  # 50 istemci, 2 dakika: kalıcı soket ve mesaj; kayıp ve çift mesaj 0 olmalı.
+  yuk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo run --locked -p guide-system --bin acceptance -- load --clients 50 --seconds 120
+
+  # Kabul paketi. Beklenen KISMİ durumlar xtask/src/verify.rs içindedir; başka her sapma işi düşürür.
+  kabul:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask acceptance --suite local --report
+      - run: cargo xtask verify:acceptance
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: kabul-sonuclari
+          path: |
+            artifacts/runs/*/results.json
+            artifacts/runs/*/summary.txt
+          if-no-files-found: error

@@ -1,0 +1,6 @@
+# Eylemler commit özetine sabit; yeni sürümler ayrı istekle gelir ve elle birleştirilir.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
