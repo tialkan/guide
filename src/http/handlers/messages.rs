@@ -26,8 +26,8 @@ pub async fn store(
     Ok((if created { StatusCode::CREATED } else { StatusCode::OK }, Json(view)))
 }
 
-pub async fn pending(principal: Principal) -> ApiResult<Json<Vec<MessageView>>> {
-    Ok(Json(messaging::pending(&principal).await?))
+pub async fn pending(principal: Principal, Query(query): Query<PageQuery>) -> ApiResult<Json<Vec<MessageView>>> {
+    Ok(Json(messaging::pending(&principal, query.after.as_deref()).await?))
 }
 
 pub async fn ack(principal: Principal, body: Bytes) -> ApiResult<StatusCode> {
