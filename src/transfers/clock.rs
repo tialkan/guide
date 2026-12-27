@@ -5,7 +5,8 @@
 //! that was switched off for long, whose content really is due.
 //!
 //! The pause ends when the clock is right again, or with a restart. After a backward start it ends
-//! when the clock passes the recorded time, or when the operator removes [`LAST_SEEN_FILE`].
+//! when the clock passes the recorded time, however late that is, or as soon as the operator removes
+//! [`LAST_SEEN_FILE`]: the recorded time was the wrong one then.
 //! The raw system clock is compared, not the application clock that tests move.
 
 use std::collections::HashMap;
@@ -49,14 +50,20 @@ impl Guard {
         }
     }
 
+    /// Take the present reading as right; later jumps are measured from it.
+    fn trust(&mut self, wall: i64, boot: i64) {
+        (self.wall, self.boot, self.behind) = (wall, boot, None);
+    }
+
     /// Whether deleting must wait at this reading of the two clocks.
     fn check(&mut self, wall: i64, boot: i64) -> bool {
+        if self.behind.is_some_and(|seen| wall >= seen) {
+            // The step away from a start known to be wrong is the correction, not a jump.
+            self.trust(wall, boot);
+        }
         let mut jump = (wall - self.wall) - (boot - self.boot);
         if jump.abs() > MAX_JUMP_MS && boot - self.started < SETTLING_MS {
             (self.wall, self.boot, jump) = (wall, boot, 0);
-        }
-        if self.behind.is_some_and(|seen| wall >= seen) {
-            self.behind = None;
         }
         let paused = self.behind.is_some() || jump.abs() > MAX_JUMP_MS;
         if paused != self.paused {
@@ -114,10 +121,14 @@ pub fn paused() -> bool {
     let dir = data_dir();
     let (wall, boot) = (wall_ms(), boot_ms());
     let mut guards = GUARDS.lock().unwrap();
-    guards
+    let file = dir.join(LAST_SEEN_FILE);
+    let guard = guards
         .entry(dir)
-        .or_insert_with_key(|dir| Guard::start(wall, boot, last_seen(dir)))
-        .check(wall, boot)
+        .or_insert_with_key(|dir| Guard::start(wall, boot, last_seen(dir)));
+    if guard.behind.is_some() && matches!(file.try_exists(), Ok(false)) {
+        guard.trust(wall, boot);
+    }
+    guard.check(wall, boot)
 }
 
 /// Remember the present time for the next start, unless it is in doubt.
@@ -142,7 +153,9 @@ pub(super) fn record() {
 #[doc(hidden)]
 pub fn simulate(uptime_ms: i64, jump_ms: i64) {
     let (dir, wall, boot) = (data_dir(), wall_ms(), boot_ms());
-    let guard = Guard::start(wall - uptime_ms - jump_ms, boot - uptime_ms, last_seen(&dir));
+    // What this process recorded since is not what it saw at its start.
+    let seen = last_seen(&dir).filter(|_| uptime_ms == 0);
+    let guard = Guard::start(wall - uptime_ms - jump_ms, boot - uptime_ms, seen);
     GUARDS.lock().unwrap().insert(dir, guard);
 }
 
@@ -166,6 +179,10 @@ mod tests {
         let mut g = Guard::start(t, 0, Some(t + 2 * DAY));
         assert!(g.check(t, 0), "started behind the last seen time");
         assert!(!g.check(t + 2 * DAY, 60_000), "NTP corrected it moments later");
+        let mut g = Guard::start(t, 0, Some(t + 2 * DAY));
+        assert!(g.check(t + 3_600_000, 3_600_000), "still behind after an hour");
+        assert!(!g.check(t + 3 * DAY, 7_200_000), "NTP corrected it hours later");
+        assert!(g.check(t + 9 * DAY, 10_800_000), "the next step is a jump again");
         let mut g = Guard::start(t, 0, None);
         assert!(
             !g.check(t + 3 * DAY, 60_000),
