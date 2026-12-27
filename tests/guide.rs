@@ -12,6 +12,8 @@ mod identity;
 mod issuing_ca;
 #[path = "guide/ldap.rs"]
 mod ldap;
+#[path = "guide/listener.rs"]
+mod listener;
 #[path = "guide/messaging.rs"]
 mod messaging;
 #[path = "guide/panel.rs"]

@@ -72,6 +72,13 @@ python3 docs/crypto/verify_vectors.py crates/guide-crypto/tests/vectors
 | CIDR varsayılanı ve açık sokette yeniden denetim | T11 | `tests/guide/hardening.rs::cidr_default_socket_recheck_and_console_recovery` | otomatik | F-05 |
 | İmhadan sonra diskte sarılmış anahtar kalmaması | T07 | `tests/guide/hardening.rs::disposal_leaves_no_wrapped_key_on_disk` | otomatik | F-02 |
 | Retlerin denetime yazılması | T10 | `tests/guide/hardening.rs::refusals_and_admin_probes_are_audited` | otomatik | F-08 |
+| Sessiz ve sertifikasız bağlantılar cihazların yerini alamaz | F-03 | `tests/guide/listener.rs::silent_connections_do_not_keep_devices_out`, `::the_address_limit_applies_only_without_a_certificate`; `src/edge.rs::tests` | otomatik | F-03 |
+| `GUIDE_ALLOWED_CIDRS` dışındaki adres TLS'ten önce kapanır ve denetime yazılır | T11 | `tests/guide/listener.rs::an_outside_address_is_closed_before_tls` | otomatik | F-05, F-08 |
+| Yarım form gövdesi, metot değiştirme başlığı, yavaş parça yükleme | §7 | `tests/guide/listener.rs::a_half_sent_form_does_not_hold_a_connection`, `::a_header_cannot_turn_a_post_into_a_delete`, `::a_slow_chunk_upload_outlives_the_default_route_limit` | otomatik | — |
+| Süresi geçen rotada sinyal iletilmez | §6.1 | `tests/guide/listener.rs::signaling_applies_expired_route_timers_before_relaying` | otomatik | F-13 |
+| Yeniden başlatma oturumu bitirmez, yalnız soketi kapatır | §6.1 | `tests/guide/listener.rs::a_restart_closes_sockets_without_revoking_sessions` | otomatik | F-03 |
+| Eksik göç, açık `APP_DEBUG` ve boş `APP_KEY` ile sunucu açılmaz | G02 | `tests/guide/listener.rs::serve_refuses_an_unfinished_schema_and_unsafe_settings` | otomatik | — |
+| Panel retlerinin denetime yazılması | T10 | `tests/guide/listener.rs::refused_panel_requests_are_audited` | otomatik | F-08 |
 | Kilitlenen kullanıcının açık aktarımlarının durdurulması | §4.1.3 | `tests/guide/findings.rs::locking_a_user_fails_their_open_transfers` | otomatik | F-17 |
 | Mesajlaşma M01–M06 | ADR 0003 | `tests/guide/messaging.rs::m01_…`–`::m06_…`; `tests/system/src/msgcases.rs` | otomatik | — |
 

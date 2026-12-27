@@ -73,6 +73,7 @@ pub fn fresh_dir() -> PathBuf {
 pub struct Limits {
     pub ldap: Option<Duration>,
     pub ws_ping: Option<Duration>,
+    pub body_gap: Option<Duration>,
 }
 
 /// Keyed by data directory: nodes of other tests in this process keep the production limits.

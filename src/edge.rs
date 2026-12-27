@@ -1,26 +1,56 @@
 //! In-process TLS 1.3 listener (ADR 0002). The framework router is served over rustls; each
 //! request carries the verified client-certificate fingerprint and the socket address as
 //! extensions. Client-supplied headers with the same names are removed.
+//!
+//! Connections are counted in three pools, so a machine without a certificate cannot take the
+//! places of enrolled devices: running handshakes, connections without a client certificate
+//! (small, limited per address, short-lived) and connections with one (limited per certificate).
+//! A connection that finds its pool full is closed at once; accepting never pauses.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, Request};
-use hyper::body::Incoming;
+use hyper::body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustls::ServerConfig;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
+use crate::config::guide::Guide;
+use crate::services::audit::{self, Event};
 use crate::services::auth::{PEER_CERT_HEADER, PEER_IP_HEADER, PeerInfo};
+use crate::services::support::tx;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Handshakes running at once. Not part of GUIDE_MAX_CONNECTIONS.
+const MAX_HANDSHAKES: usize = 256;
+/// Connections one client certificate may hold; a WebSocket leaves its place on upgrade.
+const MAX_PER_CERTIFICATE: usize = 32;
+/// A client without a certificate only enrolls, reads the CRL or probes health: its connection
+/// closes after this long, whatever it sends.
+const ANONYMOUS_LIFE: Duration = Duration::from_secs(30);
+/// Longest wait for the next piece of a request body. Covers reads outside the route timeout
+/// (middleware), where nothing else would end a half-sent form.
+const BODY_GAP: Duration = Duration::from_secs(15);
+
+fn body_gap() -> Duration {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(gap) = crate::testing::limits().body_gap {
+        return gap;
+    }
+    BODY_GAP
+}
 
 /// The node's TLS configuration (ADR 0005): client certificates may chain to the configured CA
 /// bundle (legacy/manual flow) or to the root of the issuing CA; the issuing CA's CRL is applied
@@ -51,28 +81,161 @@ pub async fn load_node_tls(
     node_tls(&read(cert)?, &read(key)?, &read(ca)?).await
 }
 
-/// Simultaneous connections (TLS handshakes included); further accepts wait for a free slot.
-pub const MAX_CONNECTIONS: usize = 512;
 /// How long open requests may finish after shutdown starts.
 pub const DRAIN: Duration = Duration::from_secs(5);
 
+/// Whom a connection is counted under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Client {
+    Address(IpAddr),
+    Certificate(String),
+}
+
+/// Places for one kind of connection, counted per client.
+struct Pool {
+    max: usize,
+    per_client: usize,
+    /// When full, close the oldest connection of the client holding the most to admit one holding
+    /// fewer. Only for clients that have not identified themselves.
+    evicts: bool,
+    places: Mutex<Places>,
+}
+
+#[derive(Default)]
+struct Places {
+    next: u64,
+    /// In order of arrival.
+    held: BTreeMap<u64, Place>,
+}
+
+struct Place {
+    client: Client,
+    since: Instant,
+    /// Dropped with the place: the connection's `Ticket::evicted` resolves.
+    _alive: oneshot::Sender<()>,
+}
+
+struct Ticket {
+    pool: Arc<Pool>,
+    id: u64,
+    evicted: oneshot::Receiver<()>,
+}
+
+/// A connection this old may be displaced even by its own address: real handshakes take
+/// milliseconds, silent ones wait for the timeout.
+const SETTLED: Duration = Duration::from_secs(1);
+
+impl Pool {
+    fn new(max: usize, per_client: usize, evicts: bool) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            per_client,
+            evicts,
+            places: Mutex::default(),
+        })
+    }
+
+    fn enter(self: &Arc<Self>, client: Client) -> Option<Ticket> {
+        let mut places = self.places.lock().unwrap();
+        let mine = places.held.values().filter(|p| p.client == client).count();
+        if mine >= self.per_client {
+            return None;
+        }
+        if places.held.len() >= self.max {
+            if !self.evicts {
+                return None;
+            }
+            let victim = places.victim(mine)?;
+            places.held.remove(&victim);
+        }
+        let id = places.next;
+        places.next += 1;
+        let (alive, evicted) = oneshot::channel();
+        places.held.insert(
+            id,
+            Place {
+                client,
+                since: Instant::now(),
+                _alive: alive,
+            },
+        );
+        Some(Ticket {
+            pool: self.clone(),
+            id,
+            evicted,
+        })
+    }
+}
+
+impl Places {
+    /// The oldest place of the client with the most, unless the newcomer already holds as many and
+    /// that place is still fresh (a burst of real clients behind one address).
+    fn victim(&self, mine: usize) -> Option<u64> {
+        let mut counts: HashMap<&Client, usize> = HashMap::new();
+        for place in self.held.values() {
+            *counts.entry(&place.client).or_default() += 1;
+        }
+        let most = counts.values().copied().max()?;
+        let (id, place) = self.held.iter().find(|(_, p)| counts[&p.client] == most)?;
+        (most > mine || place.since.elapsed() >= SETTLED).then_some(*id)
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.pool.places.lock().unwrap().held.remove(&self.id);
+    }
+}
+
+/// The address a client is counted under. One IPv6 host owns a whole /64.
+fn source(ip: IpAddr) -> Client {
+    Client::Address(match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        v4 => v4,
+    })
+}
+
+/// What every connection task shares.
+struct Listener {
+    acceptor: TlsAcceptor,
+    router: axum::Router,
+    /// GUIDE_ALLOWED_CIDRS, checked before TLS. The administrator's policy stays with the request
+    /// (`check_cidr`), where the client is told why it is refused.
+    networks: Vec<ipnet::IpNet>,
+    handshakes: Arc<Pool>,
+    anonymous: Arc<Pool>,
+    certified: Arc<Pool>,
+    body_gap: Duration,
+    /// Last audited refusal of an outside address, and refusals since.
+    outside: Mutex<(Option<Instant>, u32)>,
+}
+
 /// Accept TLS connections until `shutdown` resolves, then stop accepting and give open requests up to `DRAIN` to finish. A failing `accept` (e.g. descriptor exhaustion)
-/// is logged and retried; it never ends the server.
+/// is logged and retried; it never ends the server. Call inside the application context.
 pub async fn serve(
     router: axum::Router,
     listener: TcpListener,
     config: Arc<ServerConfig>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> std::io::Result<()> {
-    let acceptor = TlsAcceptor::from(config);
+    let guide = Guide::current();
+    let max = guide.max_connections();
+    let max_anonymous = max / 8;
+    let shared = Arc::new(Listener {
+        acceptor: TlsAcceptor::from(config),
+        router,
+        networks: guide.cidrs().map_err(std::io::Error::other)?,
+        handshakes: Pool::new(MAX_HANDSHAKES, usize::MAX, true),
+        anonymous: Pool::new(max_anonymous, guide.max_anonymous_per_ip(), true),
+        certified: Pool::new(max - max_anonymous, MAX_PER_CERTIFICATE, false),
+        body_gap: body_gap(),
+        outside: Mutex::new((None, 0)),
+    });
     let mut shutdown = std::pin::pin!(shutdown);
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let (stop, stopping) = watch::channel(false);
+    // Every connection task holds a sender; `recv` ends when the last one is gone.
+    let (open, mut all_closed) = mpsc::channel::<()>(1);
     loop {
-        let permit = tokio::select! {
-            permit = slots.clone().acquire_owned() => permit.expect("semaphore open"),
-            () = &mut shutdown => break,
-        };
         let (tcp, address) = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
@@ -84,53 +247,149 @@ pub async fn serve(
             },
             () = &mut shutdown => break,
         };
-        let acceptor = acceptor.clone();
-        let router = router.clone();
-        let mut stopping = stopping.clone();
+        if !shared.admits(address.ip()) {
+            drop(tcp);
+            shared.audit_outside();
+            continue;
+        }
+        let (shared, stopping, open) = (shared.clone(), stopping.clone(), open.clone());
         tokio::spawn(async move {
-            let _permit = permit;
-            let tls = tokio::select! {
-                tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)) => tls,
-                _ = stopping.changed() => return,
-            };
-            let Ok(Ok(tls)) = tls else { return };
-            let fingerprint = tls
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|certs| certs.first())
-                .map(|der| guide_pki::fingerprint(der));
-            let peer = PeerInfo {
-                ip: address.ip(),
-                cert_fingerprint: fingerprint,
-            };
-            let service =
-                router.map_request(move |request: Request<Incoming>| annotate(request.map(Body::new), &peer, address));
-            let mut builder = http1::Builder::new();
-            builder
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(30));
-            let connection = builder
-                .serve_connection(TokioIo::new(tls), TowerToHyperService::new(service))
-                .with_upgrades();
-            let mut connection = std::pin::pin!(connection);
-            tokio::select! {
-                _ = connection.as_mut() => {}
-                _ = stopping.changed() => {
-                    connection.as_mut().graceful_shutdown();
-                    let _ = tokio::time::timeout(DRAIN, connection).await;
-                }
-            }
+            shared.connection(tcp, address, stopping).await;
+            drop(open);
         });
     }
     drop(listener);
+    drop(open);
     let _ = stop.send(true);
-    let _ = tokio::time::timeout(
-        DRAIN + Duration::from_secs(1),
-        slots.acquire_many(MAX_CONNECTIONS as u32),
-    )
-    .await;
+    let _ = tokio::time::timeout(DRAIN + Duration::from_secs(1), all_closed.recv()).await;
     Ok(())
+}
+
+impl Listener {
+    fn admits(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.networks.is_empty() || self.networks.iter().any(|net| net.contains(&ip))
+    }
+
+    /// F-08 for addresses closed before TLS: at most one event a minute, without the address; the
+    /// refusals in between are counted in the next one.
+    fn audit_outside(&self) {
+        let suppressed = {
+            let mut outside = self.outside.lock().unwrap();
+            if outside.0.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                outside.1 += 1;
+                return;
+            }
+            std::mem::replace(&mut *outside, (Some(Instant::now()), 0)).1
+        };
+        laravel::task::spawn(async move {
+            let reason = match suppressed {
+                0 => "403:address_not_allowed".to_string(),
+                n => format!("403:address_not_allowed:+{n}"),
+            };
+            let _ = tx(async |_| {
+                audit::append(Event::new("access.denied").result("denied").reason(reason.as_str())).await?;
+                Ok(())
+            })
+            .await;
+        });
+    }
+
+    async fn connection(&self, tcp: TcpStream, address: SocketAddr, mut stopping: watch::Receiver<bool>) {
+        let from = source(address.ip());
+        let Some(mut handshake) = self.handshakes.enter(from.clone()) else {
+            return;
+        };
+        let tls = tokio::select! {
+            tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(tcp)) => tls,
+            _ = &mut handshake.evicted => return,
+            _ = stopping.changed() => return,
+        };
+        drop(handshake);
+        let Ok(Ok(tls)) = tls else { return };
+        let fingerprint = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|der| guide_pki::fingerprint(der));
+        let peer = PeerInfo {
+            ip: address.ip(),
+            cert_fingerprint: fingerprint.clone(),
+        };
+        let gap = self.body_gap;
+        let service = self.router.clone().map_request(move |request: Request<Incoming>| {
+            annotate(request.map(|body| Body::new(Paced::new(body, gap))), &peer, address)
+        });
+        let mut builder = http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(if fingerprint.is_some() { 30 } else { 10 }));
+        let connection = builder
+            .serve_connection(TokioIo::new(tls), TowerToHyperService::new(service))
+            .with_upgrades();
+        let mut connection = std::pin::pin!(connection);
+        let (pool, client) = match fingerprint {
+            Some(fingerprint) => (&self.certified, Client::Certificate(fingerprint)),
+            None => (&self.anonymous, from),
+        };
+        let anonymous = matches!(client, Client::Address(_));
+        let Some(mut place) = pool.enter(client) else {
+            return;
+        };
+        tokio::select! {
+            _ = connection.as_mut() => return,
+            _ = &mut place.evicted => return,
+            () = tokio::time::sleep(ANONYMOUS_LIFE), if anonymous => {}
+            _ = stopping.changed() => {}
+        }
+        connection.as_mut().graceful_shutdown();
+        let _ = tokio::time::timeout(DRAIN, connection).await;
+    }
+}
+
+/// A request body that fails when the client sends nothing for `gap` while it is being read. The
+/// time the handler takes between reads does not count.
+struct Paced {
+    body: Incoming,
+    gap: Duration,
+    waiting: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Paced {
+    fn new(body: Incoming, gap: Duration) -> Self {
+        Self {
+            body,
+            gap,
+            waiting: None,
+        }
+    }
+}
+
+impl HttpBody for Paced {
+    type Data = Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Poll::Ready(frame) = Pin::new(&mut self.body).poll_frame(cx) {
+            self.waiting = None;
+            return Poll::Ready(frame.map(|f| f.map_err(Into::into)));
+        }
+        let gap = self.gap;
+        let waiting = self.waiting.get_or_insert_with(|| Box::pin(tokio::time::sleep(gap)));
+        waiting
+            .as_mut()
+            .poll(cx)
+            .map(|()| Some(Err("no request body data within the time limit".into())))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 fn annotate(mut request: Request<Body>, peer: &PeerInfo, address: SocketAddr) -> Request<Body> {
@@ -159,4 +418,59 @@ fn annotate(mut request: Request<Body>, peer: &PeerInfo, address: SocketAddr) ->
     request.extensions_mut().insert(peer.clone());
     request.extensions_mut().insert(ConnectInfo(address));
     request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn address(text: &str) -> Client {
+        source(text.parse().unwrap())
+    }
+
+    fn evicted(ticket: &mut Ticket) -> bool {
+        ticket.evicted.try_recv() == Err(oneshot::error::TryRecvError::Closed)
+    }
+
+    #[test]
+    fn one_address_cannot_keep_another_out_of_a_full_pool() {
+        let pool = Pool::new(8, usize::MAX, true);
+        let mut attacker: Vec<_> = (0..8).map(|_| pool.enter(address("10.0.0.9")).unwrap()).collect();
+        // Its own fresh connections stay: a burst of real clients behind one address looks the same.
+        assert!(pool.enter(address("10.0.0.9")).is_none());
+        let mut other = pool.enter(address("10.0.0.7")).expect("a place for the second address");
+        assert!(evicted(&mut attacker[0]) && !evicted(&mut attacker[1]));
+        assert!(pool.enter(address("10.0.0.9")).is_none());
+        assert!(!evicted(&mut other));
+        // A finished connection gives its place back.
+        attacker.clear();
+        assert_eq!(pool.places.lock().unwrap().held.len(), 1);
+    }
+
+    #[test]
+    fn a_silent_connection_makes_room_for_its_own_address_once_it_is_old() {
+        let pool = Pool::new(4, usize::MAX, true);
+        let mut silent: Vec<_> = (0..4).map(|_| pool.enter(address("10.0.0.9")).unwrap()).collect();
+        std::thread::sleep(SETTLED);
+        let _device = pool.enter(address("10.0.0.9")).expect("the oldest makes room");
+        assert!(evicted(&mut silent[0]) && !evicted(&mut silent[1]));
+    }
+
+    #[test]
+    fn identified_clients_are_limited_one_by_one_and_never_displaced() {
+        let pool = Pool::new(3, 2, false);
+        let device = |name: &str| Client::Certificate(name.into());
+        let _held = [pool.enter(device("a")).unwrap(), pool.enter(device("a")).unwrap()];
+        assert!(pool.enter(device("a")).is_none(), "per certificate");
+        let _b = pool.enter(device("b")).unwrap();
+        std::thread::sleep(SETTLED);
+        assert!(pool.enter(device("c")).is_none(), "full: refused, nobody is displaced");
+    }
+
+    #[test]
+    fn an_ipv6_host_counts_as_its_whole_network() {
+        assert_eq!(address("fd00:1:2:3::1"), address("fd00:1:2:3:ffff::9"));
+        assert_ne!(address("fd00:1:2:3::1"), address("fd00:1:2:4::1"));
+        assert_eq!(address("::ffff:10.0.0.9"), address("10.0.0.9"));
+    }
 }
