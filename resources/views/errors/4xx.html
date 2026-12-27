@@ -1,0 +1,9 @@
+{% extends "panel::layouts.error" %}
+{% block title %}{% if status == 404 %}Sayfa bulunamadı{% else %}İstek işlenemedi{% endif %}{% endblock %}
+{% block content %}
+      {% if status == 404 %}<h1 id="baslik">Sayfa bulunamadı</h1>
+      <p>Bu adreste bir sayfa yok. Adresi denetleyin.</p>
+      {% else %}<h1 id="baslik">İstek işlenemedi</h1>
+      <p>{% if status == 405 %}Bu sayfa bu işlemi desteklemiyor.{% elif status == 408 %}İstek zamanında tamamlanmadı.{% elif status == 413 %}Gönderilen veri çok büyük.{% elif status == 429 %}Çok fazla istek gönderildi. Biraz bekleyin.{% else %}Sunucu gönderilen isteği kabul etmedi.{% endif %} Değişiklik kaydedilmedi.</p>{% endif %}
+      <p><a href="/admin">Genel bakışa dön</a></p>
+{% endblock %}

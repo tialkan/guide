@@ -17,6 +17,7 @@
   --muted: #666666;
   --line: #e5e5e5;
   --line-strong: #adadad;
+  --field-line: #767676;   /* giriş alanı sınırı: beyazda 4,54:1 (WCAG 1.4.11) */
   --surface: #ffffff;
   --canvas: #f5f5f5;
   --accent: #355e93;       /* şerit altı vurgu çizgisi */
@@ -25,6 +26,7 @@
   --err: #8b1d1d;  --err-bg: #f8e9e9;
   --info: #15263b; --info-bg: #e8eef6;
   --focus: #355e93;
+  --focus-night: #9db8dc;  /* koyu şeritte odak: 9,57:1 */
   --radius: 2px;
   --font: "Lato", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   --display: "Oswald", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
@@ -40,6 +42,7 @@ body {
 }
 a { color: var(--steel); text-underline-offset: 2px; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.masthead :focus-visible, .skip:focus-visible { outline-color: var(--focus-night); }
 .skip { position: absolute; left: -999px; top: 0; background: var(--ink); color: #fff; padding: .5rem 1rem; }
 .skip:focus { left: 0; z-index: 10; }
 
@@ -111,10 +114,10 @@ label { display: block; font-size: .82rem; font-weight: 600; margin-bottom: .3re
 .hint { font-size: .78rem; color: var(--muted); margin-top: .25rem; font-weight: 400; }
 input, select, textarea {
   width: 100%; font: inherit; color: var(--text); background: #fff; padding: .5rem .65rem;
-  border: 1px solid var(--line-strong); border-radius: var(--radius);
+  border: 1px solid var(--field-line); border-radius: var(--radius);
 }
 input:focus, select:focus, textarea:focus { border-color: var(--focus); outline: 2px solid rgba(36,87,179,.25); outline-offset: 0; }
-input[aria-invalid="true"] { border-color: var(--err); }
+input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--err); }
 .field-error { color: var(--err); font-size: .8rem; margin-top: .25rem; }
 
 button, .btn {
@@ -161,6 +164,8 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .row-actions form { margin: 0; display: flex; gap: .4rem; align-items: center; }
 .row-actions select, .row-actions input { width: auto; padding: .3rem .5rem; font-size: .85rem; }
 .row-actions button { padding: .3rem .7rem; font-size: .8rem; }
+.reset summary { cursor: pointer; color: var(--steel); font-size: .8rem; }
+.reset form { flex-wrap: wrap; margin-top: .4rem; }
 .checks { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; }
 .diff { width: 100%; }
 .steps { margin: .5rem 0 0; padding-left: 1.25rem; }

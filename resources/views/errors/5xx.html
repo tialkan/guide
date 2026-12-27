@@ -1,0 +1,10 @@
+{% extends "panel::layouts.error" %}
+{% block title %}{% if status == 503 %}Hizmet kullanılamıyor{% else %}Beklenmeyen hata{% endif %}{% endblock %}
+{% block content %}
+      {% if status == 503 %}<h1 id="baslik">Hizmet kullanılamıyor</h1>
+      <div class="notice err" role="alert"><strong>Sunucu zamanında yanıt veremedi</strong>Birkaç saniye bekleyip yeniden deneyin.</div>
+      {% else %}<h1 id="baslik">Beklenmeyen hata</h1>
+      <div class="notice err" role="alert"><strong>Sunucu işlemi tamamlayamadı</strong>Ayrıntı sunucu günlüğüne yazıldı.</div>{% endif %}
+      <p>Bir değişiklik yapıyorduysanız önce ilgili sayfada kaydedilip kaydedilmediğine bakın.</p>
+      <p><a href="/admin">Genel bakışa dön</a></p>
+{% endblock %}
