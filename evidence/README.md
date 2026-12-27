@@ -11,6 +11,7 @@ yayına uygun, temizlenmiş kopyasıdır. Yapı aynıdır:
 | `pi/evidence.json` | Raspberry Pi 5 kurulum ve çalıştırma kanıtı |
 | `runs/<koşu>/results.json`, `summary.txt` | kabul ve ölçüm koşularının sonuç ve özetleri |
 | `runs/<koşu>/README.md` | koşuya ait açıklama (varsa) |
+| `research/README.md` | H1, H2 ve H3 ölçümlerinin maskeli verisi: içerik, üretme komutu ve yayın durumu |
 
 ## Çıkarılanlar ve nedenleri
 

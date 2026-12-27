@@ -1,0 +1,4 @@
+# Maskeli ham veri yayın kararına kadar depoya girmez. Karar çıkınca bu dosya silinir.
+*
+!.gitignore
+!README.md
