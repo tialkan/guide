@@ -366,6 +366,8 @@ class AppState(
      * Çekirdek hata verse de ekran kapanır.
      */
     fun logout(wipe: Boolean = false, files: Boolean = false) = call(setup = true) { c ->
+        // Yoldaki soru "oturum yok" yanıtını alır; bu, kullanıcının az önce istediği şeydir.
+        restoreJob?.cancel()
         val error = try { c.logout(); null } catch (e: CoreException) { e }
         clearSession()
         error?.let { report(it) }

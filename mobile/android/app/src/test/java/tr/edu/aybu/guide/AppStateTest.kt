@@ -119,6 +119,23 @@ class AppStateTest {
         assertEquals(0, core.count("restore"))
     }
 
+    @Test fun signingOutIsNotReportedAsAnEndedSession() {
+        signIn()
+        // Ön plana dönüşün sorusu yoldayken çıkılır; çekirdek ona "oturum yok" der, çıkış henüz sürer.
+        val asked = CompletableDeferred<Unit>()
+        val leave = CompletableDeferred<Unit>()
+        core.restore = { asked.await(); null }
+        core.signOut = { asked.complete(Unit); leave.await() }
+        on { state.start() }
+        await("soru yolda") { core.count("restore") == 2 }
+        on { state.logout() }
+        await("çıkış yolda") { core.count("logout") == 1 }
+        settle()
+        on { leave.complete(Unit) }
+        await("çıkıldı") { state.me == null && !state.busy }
+        on { assertNull(state.notice); assertFalse(state.reconnecting) }
+    }
+
     @Test fun aFailedChatIsNotAnEmptyChat() {
         val gate = CompletableDeferred<Unit>()
         core.remoteMessages = { gate.await(); throw Fake.failed("NETWORK") }

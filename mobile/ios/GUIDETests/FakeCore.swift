@@ -32,10 +32,13 @@ final class FakeCore: GuideCore, @unchecked Sendable {
     var pendingMessage: [PendingDevice] = []
     var acceptGate: Gate?
     var sendGate: Gate?
+    var restoreGate: Gate?
+    var logoutGate: Gate?
     var probe: CoreError?
     var reenrollError: CoreError?
     var lists = TransferLists(inbox: [], outbox: [])
     var online = true
+    var messagesError: CoreError?
     var stored = [Fake.message("eski")]
     var failed: UInt64 = 0
 
@@ -52,16 +55,17 @@ final class FakeCore: GuideCore, @unchecked Sendable {
     }
 
     override func status() async throws -> ProfileStatus { note("status"); return Fake.status(step, cert) }
-    override func restoreSession() async throws -> Me? { note("restore"); return try restore.get() }
+    override func restoreSession() async throws -> Me? { note("restore"); await restoreGate?.wait(); return try restore.get() }
     override func localChats() async throws -> ChatList {
         note("localChats")
         if signedOut { throw CoreError.NotLoggedIn }
         return ChatList(chats: [Fake.chat], stale: true, problem: nil, failedMessages: failed)
     }
     override func chats() async throws -> ChatList { note("chats"); return list() }
-    override func openChat(conversationId: String) async throws -> ChatMessages { note("openChat"); return messages() }
+    override func openChat(conversationId: String) async throws -> ChatMessages { note("openChat"); if let messagesError { throw messagesError }; return messages() }
     override func localMessages(conversationId: String) async throws -> ChatMessages {
         note("localMessages")
+        if let messagesError { throw messagesError }
         return ChatMessages(messages: stored, stale: true, problem: nil)
     }
     override func markChatRead(conversationId: String) async throws -> Bool { false }
@@ -89,7 +93,7 @@ final class FakeCore: GuideCore, @unchecked Sendable {
         step = .awaiting
         return EnrollInfo(deviceId: "d", status: "PENDING", deviceFingerprint: "ABCD")
     }
-    override func logout() async throws { note("logout"); signedOut = true }
+    override func logout() async throws { note("logout"); signedOut = true; await logoutGate?.wait() }
     override func wipeLocalMessages(forgetDevices: Bool) async throws { note("wipe \(forgetDevices)") }
 }
 

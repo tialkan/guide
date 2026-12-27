@@ -451,6 +451,8 @@ final class AppModel: ObservableObject {
     /// `erase`: also the messages stored on this phone. Saved files and confirmed devices stay.
     func logout(erase: Bool = false) async {
         guard !busy else { return }
+        // Its answer would be "no session", which is what the user has just asked for.
+        restoring?.cancel()
         await setup { try await $0.logout() }
         let e = error
         endSession()
@@ -665,7 +667,14 @@ final class AppModel: ObservableObject {
         do {
             let m = try await core.openChat(conversationId: id)
             if e == epoch { openMessages[id] = m; if let p = m.problem { noteCode(p.code) } }
-        } catch { if e == epoch { await report(error) } }
+        } catch {
+            guard e == epoch else { return }
+            // Without an entry the screen would show the chat as still loading.
+            if openMessages[id] == nil {
+                openMessages[id] = ChatMessages(messages: [], stale: true, problem: SyncProblem(code: code(error), suggestion: describe(error)))
+            }
+            await report(error)
+        }
     }
 
     /// Delivery and read marks, and trust badges, are already on the phone: no request for them.

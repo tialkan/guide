@@ -77,6 +77,7 @@ class FakeCore : GuideCoreInterface by unused {
     @Volatile var step = SetupStep.LOGIN
     @Volatile var cert = CertState.VALID
     var restore: suspend () -> Me? = { Fake.me }
+    var signOut: suspend () -> Unit = {}
     var local: suspend () -> ChatList = { Fake.chats() }
     var remote: suspend () -> ChatList = { Fake.chats() }
     var localMessages: suspend () -> ChatMessages = { ChatMessages(emptyList(), false, null) }
@@ -90,7 +91,7 @@ class FakeCore : GuideCoreInterface by unused {
     override suspend fun status(): ProfileStatus = Fake.status(step, cert)
     override suspend fun restoreSession(): Me? { calls += "restore"; return restore() }
     override suspend fun login(username: String, password: String): Me { calls += "login"; return Fake.me }
-    override suspend fun logout() { calls += "logout" }
+    override suspend fun logout() { calls += "logout"; signOut() }
     override suspend fun wipeLocalMessages(forgetDevices: Boolean) { calls += "wipe $forgetDevices" }
     override suspend fun reenroll(code: String, username: String, password: String, deviceName: String): EnrollInfo { calls += "reenroll"; return reenroll() }
     override suspend fun cancelEnrollment(): ProfileStatus { calls += "cancelEnrollment"; step = SetupStep.ENROLL; return status() }

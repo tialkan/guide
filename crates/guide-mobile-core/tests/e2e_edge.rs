@@ -815,6 +815,36 @@ async fn a_logout_during_a_login_wins(alice: &Phone) {
     assert!(core.status().await.unwrap().logged_in);
 }
 
+/// The app returns to the foreground, the server answers slowly and the user signs out meanwhile.
+async fn a_logout_during_a_restore_wins(edge: &Edge, alice: &Phone) {
+    let core = &alice.core;
+    let signal = |s: &str| {
+        let pid = edge.pid().unwrap().to_string();
+        assert!(
+            std::process::Command::new("kill")
+                .args([s, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    signal("-STOP");
+    let out = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let go_on = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            signal("-CONT");
+        };
+        tokio::join!(core.logout(), go_on).0
+    };
+    let (restored, out) = tokio::join!(core.restore_session(), out);
+    out.unwrap();
+    assert!(restored.unwrap().is_none(), "the session is gone");
+    assert!(!core.status().await.unwrap().logged_in);
+    assert!(matches!(core.local_chats().await, Err(CoreError::NotLoggedIn)));
+    core.login("alice".into(), alice.password.clone()).await.unwrap();
+}
+
 async fn enrollment_scenario(root: &Path) {
     let mut edge = Edge::new(root).unwrap();
     edge.setup().unwrap();
@@ -825,6 +855,7 @@ async fn enrollment_scenario(root: &Path) {
     let cert = root.join("phones/profiles/alice/device.crt.pem");
     a_login_renews_the_certificate(&alice, &cert).await;
     a_logout_during_a_login_wins(&alice).await;
+    a_logout_during_a_restore_wins(&edge, &alice).await;
     a_revoked_phone_enrolls_again(&mut edge, &admin, &alice, &bob).await;
     edge.stop().unwrap();
 }

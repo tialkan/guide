@@ -684,22 +684,27 @@ impl GuideCore {
     pub async fn restore_session(&self) -> Result<Option<Me>, CoreError> {
         self.run(|i| async move {
             let _auth = i.auth.lock().await;
+            let signed_out = i.signed_out.load(Ordering::SeqCst);
             let live = match &*i.session.lock().await {
                 Session::Live(g, tasks) => Some((g.clone(), tasks.first().is_some_and(|t| t.is_finished()))),
                 _ => None,
             };
             if let Some((g, pump_ended)) = live {
-                return match g.api.me().await {
+                let r = g.api.me().await;
+                let mut s = i.session.lock().await;
+                if i.signed_out.load(Ordering::SeqCst) != signed_out {
+                    return Ok(None);
+                }
+                return match r {
                     Ok(me) => {
                         if pump_ended {
                             let tasks = i.start_background(&g);
-                            let old = std::mem::replace(&mut *i.session.lock().await, Session::Live(g, tasks));
-                            end(old);
+                            end(std::mem::replace(&mut *s, Session::Live(g, tasks)));
                         }
                         Ok(Some(me.into()))
                     }
                     Err(e) if e.ends_session() => {
-                        end(std::mem::replace(&mut *i.session.lock().await, Session::None));
+                        end(std::mem::replace(&mut *s, Session::None));
                         Ok(None)
                     }
                     Err(e) => Err(e.into()),
@@ -708,7 +713,6 @@ impl GuideCore {
             if i.step() != SetupStep::Login {
                 return Ok(None);
             }
-            let signed_out = i.signed_out.load(Ordering::SeqCst);
             let mut g = i.open().await?;
             let r = g.whoami().await;
             let mut s = i.session.lock().await;

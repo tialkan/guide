@@ -247,7 +247,9 @@ struct ChatView: View {
             .defaultScrollAnchor(.bottom)
             .overlay {
                 if m.openMessages[id] == nil { ProgressView().accessibilityLabel("Mesajlar yükleniyor") }
-                else if messages.isEmpty {
+                else if messages.isEmpty, m.openMessages[id]?.problem?.code == "LOCAL_STORE" {
+                    EmptyState(icon: "chat", text: "Mesajlar açılamadı.")
+                } else if messages.isEmpty {
                     EmptyState(icon: "chat", text: m.openMessages[id]?.problem == nil && m.online ? "Henüz mesaj yok. İlk mesajı siz yazın."
                                                                                                     : "Bu sohbetin mesajları bu telefonda kayıtlı değil. Kurum sunucusuna bağlanınca görünür.")
                 }
@@ -726,8 +728,8 @@ struct ContactCard: View {
             .navigationTitle("Kişi").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Kapat") { dismiss() } } }
             .task { await m.refreshContacts(); loaded = true }
-            // The tick belongs to the fingerprint it was given for.
-            .onChange(of: contact?.fingerprint) { _, _ in ticked = false }
+            // The tick belongs to the fingerprint and the person it was given for.
+            .onChange(of: [contact?.fingerprint, contact?.userId, contact?.displayName]) { _, _ in ticked = false }
         }
     }
 

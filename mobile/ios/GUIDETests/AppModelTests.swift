@@ -187,6 +187,19 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(m.openMessages["s1"]?.stale, false, "a local refresh does not make the chat stale")
     }
 
+    func testAChatThatCannotBeReadDoesNotLoadForever() async {
+        let core = FakeCore()
+        let m = await signedIn(core)
+        core.messagesError = .Failed(code: "LOCAL_STORE", message: "bozuk", suggestion: "Mesaj deposu açılamadı.")
+        m.visibleChat = "s1"
+        await m.open("s1")
+        XCTAssertEqual(m.openMessages["s1"]?.problem?.code, "LOCAL_STORE")
+        core.messagesError = nil
+        await m.open("s1")
+        XCTAssertEqual(m.openMessages["s1"]?.messages.count, 1)
+        XCTAssertNil(m.openMessages["s1"]?.problem)
+    }
+
     func testFailedMessagesAreCounted() async {
         let core = FakeCore()
         core.failed = 2
@@ -246,6 +259,24 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(core.count("wipe"), 0)
         await m.logout(erase: true)
         XCTAssertEqual(core.calls.filter { $0 == "logout" || $0.hasPrefix("wipe") }, ["logout", "logout", "wipe false"])
+    }
+
+    func testSigningOutIsNotReportedAsAnEndedSession() async {
+        let core = FakeCore(), answer = Gate(), leave = Gate()
+        let m = await signedIn(core)
+        // Back in the foreground: the question is under way when the user signs out, and the core
+        // answers it with "no session" while the sign-out still runs.
+        core.restoreGate = answer; core.logoutGate = leave; core.restore = .success(nil)
+        await m.start()
+        await eventually { core.count("restore") == 2 }
+        let out = Task { await m.logout() }
+        await eventually { core.count("logout") == 1 }
+        await answer.open()
+        try? await Task.sleep(for: .milliseconds(100))
+        await leave.open()
+        await out.value
+        XCTAssertNil(m.me)
+        XCTAssertNil(m.error)
     }
 
     // MARK: setup
