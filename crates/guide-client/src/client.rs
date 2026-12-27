@@ -2963,7 +2963,7 @@ impl Guide {
     pub async fn conversation_trust(&self, conv: Uuid) -> Result<Vec<PendingTrust>> {
         let keys = self.keys()?;
         let me = self.me(&keys)?;
-        let devs = self.api.conversation_devices(conv).await?;
+        let devs = messaging::devices_of(&*self.api, conv).await?;
         match messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, &[], false).await {
             Ok(()) => Ok(vec![]),
             Err(ClientError::TrustRequired(p)) => Ok(p),
@@ -2987,9 +2987,12 @@ impl Guide {
         let keys = self.keys()?;
         let my_device = self.my_device()?;
         let me = self.me(&keys)?;
-        let devs = self.api.conversation_devices(conv).await?;
+        let devs = messaging::devices_of(&*self.api, conv).await?;
         messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, approvals, true).await?;
         let targets: Vec<&DirectoryEntry> = devs.devices.iter().filter(|d| d.device_id != my_device).collect();
+        if targets.is_empty() {
+            return Err(ClientError::NoRecipientDevice);
+        }
         let (mut created, mut missed) = (vec![], vec![]);
         let mut failure: Option<ClientError> = None;
         let mut marker = ShareMarker::new(&self.profile.tmp_dir());

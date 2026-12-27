@@ -241,9 +241,21 @@ impl Peers {
     }
 }
 
+/// The devices of `conv`, and of no other conversation the edge may answer with.
+pub async fn devices_of<A: MessageApi>(api: &A, conv: Uuid) -> Result<ConversationDevices> {
+    let devs = api.devices(conv).await?;
+    if devs.conversation_id != conv {
+        return Err(ClientError::State(
+            "sunucu başka bir konuşmanın cihazlarını döndürdü".into(),
+        ));
+    }
+    Ok(devs)
+}
+
 /// [`check_devices`] for a conversation: also the people behind the devices. In a direct chat every
 /// device must belong to the user or to the person first seen there, or nothing is sent; someone new
-/// in a group is reported once like an unconfirmed device. Nothing is written without `save`.
+/// in a group is reported once like an unconfirmed device. `save` is for sending: it writes what was
+/// approved, and a direct chat then needs a device of the other person.
 pub async fn check_conversation<A: MessageApi>(
     api: &A,
     trust_path: &Path,
@@ -305,6 +317,9 @@ pub async fn check_conversation<A: MessageApi>(
         if noted {
             peers.save(&path)?;
         }
+        if known.is_none() && devs.devices.iter().all(|e| e.user_id == me.user_id) {
+            return Err(ClientError::NoRecipientDevice);
+        }
     }
     if pending.is_empty() {
         Ok(())
@@ -330,12 +345,7 @@ pub async fn send_sealed<A: MessageApi>(
     let mut attempts = 0;
     loop {
         // Version and keys come from the same snapshot.
-        let devs = api.devices(conv).await?;
-        if devs.conversation_id != conv {
-            return Err(ClientError::State(
-                "sunucu başka bir konuşmanın cihazlarını döndürdü".into(),
-            ));
-        }
+        let devs = devices_of(api, conv).await?;
         check_conversation(api, trust_path, &devs, me, approvals, true).await?;
         let recipients: Vec<RecipientKey> = devs
             .devices

@@ -87,6 +87,9 @@ pub enum ClientError {
     /// A direct chat lists a device of someone other than its two people.
     #[error("birebir sohbete {name} adına bir cihaz eklenmiş")]
     ForeignDevice { name: String },
+    /// Nobody could read it: the other person of a direct chat has no approved device.
+    #[error("alıcının onaylı cihazı yok")]
+    NoRecipientDevice,
     /// Made by a newer client: neither damaged nor readable here.
     #[error("içerik daha yeni bir GUIDE sürümüyle hazırlanmış")]
     UnsupportedVersion,
@@ -118,6 +121,7 @@ impl ClientError {
             Ok(e) if status == 403 && e.code.to_ascii_lowercase().contains("pending") => Self::DevicePending {
                 request_id: e.request_id,
             },
+            Ok(e) if status == 409 && e.code == "recipient_without_device" => Self::NoRecipientDevice,
             Ok(e) => Self::Api {
                 status,
                 code: e.code,
@@ -239,6 +243,9 @@ impl ClientError {
             Self::ForeignDevice { .. } => {
                 "Hiçbir şey gönderilmedi. Bu sohbette yalnız ikinizin cihazları olabilir. Yöneticinize haber verin."
             }
+            Self::NoRecipientDevice => {
+                "Hiçbir şey gönderilmedi. Alıcı bir cihaz kaydettiğinde ve yönetici onu onayladığında yeniden gönderin."
+            }
             Self::UnsupportedVersion => "GUIDE'ı güncelleyin ve yeniden deneyin. İçerik sunucuda bekliyor.",
             Self::LocalKeyVersion { .. } => {
                 "Dosya sunucuda bekliyor. Göndericiden dosyayı yeniden göndermesini isteyin; sorun sürerse yöneticinize haber verin."
@@ -313,6 +320,7 @@ impl ClientError {
             Self::TrustRequired(_) => "TRUST_REQUIRED".into(),
             Self::SenderKeyChanged(_) => "SENDER_KEY_CHANGED".into(),
             Self::ForeignDevice { .. } => "FOREIGN_DEVICE".into(),
+            Self::NoRecipientDevice => "RECIPIENT_WITHOUT_DEVICE".into(),
             Self::UnsupportedVersion => "UNSUPPORTED_VERSION".into(),
             Self::LocalKeyVersion { .. } => "LOCAL_KEY_VERSION".into(),
             Self::EnrollmentUnconfirmed(_) => "ENROLLMENT_UNCONFIRMED".into(),
@@ -385,6 +393,20 @@ mod tests {
     }
 
     #[test]
+    fn a_recipient_without_a_device_is_named_alike_by_edge_and_client() {
+        let e = ClientError::from_api(
+            409,
+            br#"{"code":"recipient_without_device","requestId":"r","retryable":false}"#,
+        );
+        assert_eq!(e.code(), "RECIPIENT_WITHOUT_DEVICE");
+        // Not a conflict that sealing again could solve.
+        assert_eq!(e.status(), None);
+        for s in [Surface::Cli, Surface::Gui] {
+            assert!(e.suggestion_for(s).starts_with("Hiçbir şey gönderilmedi."));
+        }
+    }
+
+    #[test]
     fn only_known_codes_end_the_session() {
         let api = |st: u16, code: &str| {
             ClientError::from_api(
@@ -437,6 +459,7 @@ mod tests {
             ClientError::CertExpired,
             ClientError::TrustRequired(vec![]),
             ClientError::ForeignDevice { name: "x".into() },
+            ClientError::NoRecipientDevice,
             ClientError::UnsupportedVersion,
             ClientError::LocalKeyVersion { wanted: 2, held: 1 },
             ClientError::EnrollmentUnconfirmed("x".into()),

@@ -102,6 +102,36 @@ impl Edge {
         }
     }
 
+    /// Our own device and the one of the fixture's sender, as the directory lists them.
+    fn pair(&self) -> [DirectoryEntry; 2] {
+        let h = &self.f.env.body.header;
+        [
+            listed(h.recipient_user_id, self.f.rdev, &key("recipient")),
+            listed(h.sender_user_id, h.sender_device_id, &key("sender")),
+        ]
+    }
+
+    /// A direct chat with the fixture's sender, whose device is confirmed.
+    fn chat(&self) -> Uuid {
+        let conv = Uuid::new_v4();
+        let peer = &self.pair()[1];
+        self.guide.note_peers(|p| p.chosen(conv, peer.user_id)).unwrap();
+        let mut trust = TrustStore::default();
+        trust.confirm(peer);
+        trust.save(&self.guide.profile.trust_path()).unwrap();
+        self.lists(conv, conv, &self.pair());
+        conv
+    }
+
+    /// Asked for the devices of `conv`, the edge answers with `devices` of `answered`.
+    fn lists(&self, conv: Uuid, answered: Uuid, devices: &[DirectoryEntry]) {
+        self.on(
+            &format!("GET /conversations/{conv}/devices"),
+            200,
+            json!({"conversationId": answered, "version": 3, "devices": devices}),
+        );
+    }
+
     fn asked(&self, line: &str) -> bool {
         self.seen.lock().unwrap().iter().any(|l| l.starts_with(line))
     }
@@ -121,6 +151,19 @@ impl Edge {
             receipt: None,
             updated_at: String::new(),
         }
+    }
+}
+
+fn listed(user_id: Uuid, device_id: Uuid, k: &DeviceKeys) -> DirectoryEntry {
+    DirectoryEntry {
+        user_id,
+        display_name: "Ayşe".into(),
+        device_id,
+        device_name: "Mac".into(),
+        key_version: 1,
+        sign_public_key: k.sign_public_b64(),
+        wrap_public_key: k.wrap_public_b64(),
+        fingerprint: k.fingerprint(),
     }
 }
 
@@ -685,4 +728,42 @@ async fn an_upload_that_was_busy_at_the_reconnect_is_looked_at_again() {
         never = e.guide.resume_uploads(&online) => match never {},
         seen = later => assert!(seen),
     }
+}
+
+/// Both chats and their devices are known and confirmed; only the answer belongs to the other one.
+#[tokio::test]
+async fn a_file_goes_only_to_the_devices_of_the_chat_it_was_shared_in() {
+    let e = Edge::new().await;
+    let (asked, other) = (e.chat(), e.chat());
+    e.lists(asked, other, &e.pair());
+    let src = e.f.root.join("src.bin");
+    let r = e.guide.share_file_in_conversation(asked, &src, "", &[]).await;
+    assert!(!e.asked("POST /transfers"), "{:?}", e.seen);
+    assert_eq!(r.unwrap_err().code(), "STATE");
+    assert_eq!(e.guide.conversation_trust(asked).await.unwrap_err().code(), "STATE");
+}
+
+/// Only our own second device is left in the chat.
+#[tokio::test]
+async fn a_direct_chat_without_a_device_of_the_other_person_takes_nothing() {
+    let e = Edge::new().await;
+    let conv = e.chat();
+    let [me, _] = e.pair();
+    let second = listed(me.user_id, Uuid::new_v4(), &DeviceKeys::generate());
+    let mut trust = TrustStore::load(&e.guide.profile.trust_path()).unwrap();
+    trust.confirm(&second);
+    trust.save(&e.guide.profile.trust_path()).unwrap();
+    let src = e.f.root.join("src.bin");
+    for devices in [vec![me.clone(), second], vec![me]] {
+        e.lists(conv, conv, &devices);
+        let r = e.guide.share_file_in_conversation(conv, &src, "", &[]).await;
+        assert_eq!(r.unwrap_err().code(), "RECIPIENT_WITHOUT_DEVICE");
+        let r = e.guide.send_message(conv, "selam", None, vec![], &[]).await;
+        assert_eq!(r.unwrap_err().code(), "RECIPIENT_WITHOUT_DEVICE");
+    }
+    assert!(
+        !e.asked("POST /transfers") && !e.asked("POST /conversations"),
+        "{:?}",
+        e.seen
+    );
 }
