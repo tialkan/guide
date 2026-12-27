@@ -53,6 +53,7 @@ const REFUSALS_PER_MINUTE: u32 = 120;
 type RefusalWindow = (Instant, u32, u32);
 static WINDOWS: LazyLock<Mutex<HashMap<PathBuf, RefusalWindow>>> = LazyLock::new(Default::default);
 
+/// Also used by the panel guard, so panel probes share the budget. No address is written.
 async fn audit_refusal(status: StatusCode, code: &str) {
     let suppressed = {
         let mut windows = WINDOWS.lock().unwrap();

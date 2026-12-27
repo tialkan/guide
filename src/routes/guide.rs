@@ -1,6 +1,11 @@
+use laravel::http::middleware::Timeout;
 use laravel::prelude::*;
 
 use crate::http::handlers::{admin, assets, auth, conversations, devices, messages, system, transfers};
+
+/// The handler reads the whole 1 MiB chunk from the network inside this limit, so a slow line needs
+/// more than the framework's 30 s, which every other route keeps.
+const CHUNK_UPLOAD_SECS: i64 = 120;
 
 /// GUIDE API, mounted without the web/api groups (no session, no CSRF; auth is per request).
 pub fn routes(route: &mut Router) {
@@ -39,7 +44,9 @@ pub fn routes(route: &mut Router) {
         route.get("/transfers/{transfer}/envelope", transfers::show_envelope);
         route.post("/transfers/{transfer}/route", transfers::route);
         route.post("/transfers/{transfer}/lease", transfers::lease);
-        route.put("/transfers/{transfer}/chunks/{n}", transfers::put_chunk);
+        route
+            .put("/transfers/{transfer}/chunks/{n}", transfers::put_chunk)
+            .middleware(Timeout::after(CHUNK_UPLOAD_SECS.seconds()));
         route.get("/transfers/{transfer}/chunks/{n}", transfers::show_chunk);
         route.post("/transfers/{transfer}/commit", transfers::commit);
         route.post("/transfers/{transfer}/receipt", transfers::store_receipt);
