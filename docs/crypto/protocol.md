@@ -76,6 +76,8 @@ signature    = Ed25519_sender(UTF8(JCS({kind:"guide.envelope.v1", envelopeHash})
 
 1 GB ölçümü (`envelope_limit_at_1gb` testi, 255 baytlık ad ile): tanım 44 226 B, zarf 104 061 B — sınırın yarısının altında.
 
+Başka protokol sürümü ayrı bir hatadır (`CryptoError::UnsupportedVersion`): içeriğin bozuk olduğunu göstermez, istemci aktarımı reddetmez ve güncelleme ister. Sürüm, özet ve imzadan önce denetlenir. Kabul edilen tek sürüm 1'dir.
+
 ## 7. Alım sırası (`Opener`)
 
 1. `verify_envelope`.
@@ -101,9 +103,9 @@ Reddedilir: boş, `.`/`..`, > 255 bayt, `/ \ : < > " | ? *`, kontrol karakterler
 
 ## 11. Test vektörleri
 
-`crates/guide-crypto/tests/vectors/`: `test_keys.json` (yalnız test anahtarları), `empty`, `one-byte`, `full-chunk`, `short-last` (sabit DEK, sabit önek, ChaCha20 tohumlu OAEP) ve `negative.json` (değiştirilmiş başlık — imzasız ve yeniden imzalı, yanlış cihaz kimliği, yanlış cihaz anahtarı, parça yer değiştirme — imzasız ve yeniden imzalı, sıra dışı index, bozuk etiket — iki biçim, yanlış imza, bozuk zarf özeti, değiştirilmiş cipher hash — iki biçim, dosya özeti uyuşmazlığı, yanlış index ile tanım, eksik parça). Testler dosyalarla bayt bayt eşitlik ister; yeniden üretim `GUIDE_REGEN_VECTORS=1 cargo test -p guide-crypto`.
+`crates/guide-crypto/tests/vectors/`: `test_keys.json` (yalnız test anahtarları), `empty`, `one-byte`, `full-chunk`, `short-last` (sabit DEK, sabit önek, ChaCha20 tohumlu OAEP) ve `negative.json` (değiştirilmiş başlık — imzasız ve yeniden imzalı, yanlış cihaz kimliği, yanlış cihaz anahtarı, parça yer değiştirme — imzasız ve yeniden imzalı, sıra dışı index, bozuk etiket — iki biçim, yanlış imza, bozuk zarf özeti, değiştirilmiş cipher hash — iki biçim, dosya özeti uyuşmazlığı, yanlış index ile tanım, eksik parça). Mesajlar için `message-direct` (iki cihaz), `message-group` (üç cihaz, yanıt ve ekli aktarım) ve `message-negative` (11 bozuk ya da yabancı mesaj; her örnek mesajın kendisini taşır) vardır. `signatures.json` teslim makbuzunu ve kayıt sınaması imzasını tutar. Bu mesajlar v0.1.1 biçimindedir ve v0.1.1 koduyla da açılır. Testler dosyalarla bayt bayt eşitlik ister; yeniden üretim `GUIDE_REGEN_VECTORS=1 cargo test -p guide-crypto`.
 
-İkinci bağımsız profil: `python3 docs/crypto/verify_vectors.py crates/guide-crypto/tests/vectors` (pyca/cryptography + OpenSSL). Açık metni yeniden üretir, her parçayı yeniden şifreleyip cipherHashes ile karşılaştırır, DEK'i OAEP ile açar, tanımı açar, zarf özeti ve imzayı doğrular.
+İkinci bağımsız profil: `python3 docs/crypto/verify_vectors.py crates/guide-crypto/tests/vectors` (pyca/cryptography + OpenSSL). Açık metni yeniden üretir, her parçayı yeniden şifreleyip cipherHashes ile karşılaştırır, DEK'i OAEP ile açar, tanımı açar, zarf özeti ve imzayı doğrular. Mesajları her alıcının anahtarıyla açar, aynı baytları kendisi de üretir ve bozuk mesajların her birini dosyada yazan nedenle reddeder. Makbuz ve kayıt imzası da burada denetlenir.
 
 ## 12. Kalan riskler ve sınırlar
 

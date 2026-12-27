@@ -57,6 +57,9 @@ pub enum CryptoError {
     Signature,
     #[error("envelope hash mismatch")]
     EnvelopeHash,
+    /// Made by another protocol version: this says nothing about whether the content is intact.
+    #[error("unsupported protocol version")]
+    UnsupportedVersion,
     #[error("invalid header: {0}")]
     Header(&'static str),
     #[error("envelope too large")]
@@ -318,7 +321,7 @@ pub fn envelope_signing_bytes(envelope_hash: &str) -> Result<Vec<u8>> {
 /// Structural header checks shared by sender and verifier.
 pub fn validate_header(h: &Header) -> Result<()> {
     if h.protocol != PROTOCOL_VERSION {
-        return Err(CryptoError::Header("protocol"));
+        return Err(CryptoError::UnsupportedVersion);
     }
     if h.size_bytes > MAX_FILE_BYTES {
         return Err(CryptoError::Header("size"));
@@ -749,6 +752,20 @@ pub mod testing {
     /// Raw AEAD seal of an arbitrary record (for building negative vectors).
     pub fn seal_record(dek: &[u8; DEK_LEN], header: &Header, index: u64, plain: &[u8]) -> Result<Vec<u8>> {
         RecordKey::new(dek, header)?.seal(header, index, plain)
+    }
+
+    /// Message sealed with a caller-chosen key, nonce and RNG. The protocol number is not checked,
+    /// so that messages of other versions can be built.
+    pub fn seal_message_with<R: rsa::rand_core::TryCryptoRng + ?Sized>(
+        header: guide_contracts::MessageHeader,
+        plain: &guide_contracts::MessagePlain,
+        recipients: &[message::RecipientKey],
+        keys: &DeviceKeys,
+        key: &[u8; DEK_LEN],
+        nonce: &[u8; 12],
+        rng: &mut R,
+    ) -> Result<guide_contracts::SealedMessage> {
+        message::seal_with(header, plain, recipients, keys, key, nonce, rng)
     }
 }
 

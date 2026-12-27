@@ -97,7 +97,7 @@ pub enum ClientError {
     #[error("cihaz yönetici onayı bekliyor")]
     DevicePending { request_id: String },
     #[error("doğrulama hatası: {0}")]
-    Crypto(#[from] guide_crypto::CryptoError),
+    Crypto(guide_crypto::CryptoError),
     #[error("geçersiz durum: {0}")]
     State(String),
     #[error("bulunamadı: {0}")]
@@ -324,6 +324,16 @@ pub const KEYSTORE_HELP: &str = "Özel anahtarlar yalnız işletim sisteminin ko
    `dbus-run-session -- sh -c 'echo -n PAROLA | gnome-keyring-daemon --unlock'` ile başlatın.\n\
  - Windows: Kimlik Bilgisi Yöneticisi (Credential Manager) kullanılır; kullanıcı oturumunda çalıştırın.";
 
+/// `Crypto` means damaged or forged content; a version difference is neither.
+impl From<guide_crypto::CryptoError> for ClientError {
+    fn from(e: guide_crypto::CryptoError) -> Self {
+        match e {
+            guide_crypto::CryptoError::UnsupportedVersion => Self::UnsupportedVersion,
+            e => Self::Crypto(e),
+        }
+    }
+}
+
 impl From<reqwest::Error> for ClientError {
     fn from(e: reqwest::Error) -> Self {
         // Never include the URL (may carry ids) beyond what reqwest prints without query.
@@ -350,6 +360,17 @@ mod tests {
             br#"{"code":"CONVERSATION_VERSION","requestId":"r","retryable":false}"#,
         );
         assert!(c.is_api_code("conversation_version"));
+    }
+
+    #[test]
+    fn a_version_difference_is_not_damage() {
+        use guide_crypto::CryptoError;
+        let e = ClientError::from(CryptoError::UnsupportedVersion);
+        assert!(matches!(e, ClientError::UnsupportedVersion), "{e:?}");
+        assert!(matches!(
+            ClientError::from(CryptoError::Signature),
+            ClientError::Crypto(CryptoError::Signature)
+        ));
     }
 
     #[test]

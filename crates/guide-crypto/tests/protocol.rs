@@ -2,6 +2,7 @@
 //! Vectors live in tests/vectors/. Regenerate with `GUIDE_REGEN_VECTORS=1`.
 
 use guide_contracts::*;
+use guide_crypto::message::{RecipientKey, message_hash, message_signing_bytes, open_message, verify_message};
 use guide_crypto::*;
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::SeedableRng;
@@ -206,6 +207,228 @@ fn negative_vectors() {
         .map(|(n, e)| json!({"case": n, "expectedError": format!("{e:?}")}))
         .collect();
     pin("negative.json", &json!(v));
+}
+
+/// A newer envelope is a version difference, not damage: the header, hash and signature are fine.
+#[test]
+fn a_newer_envelope_is_named_as_such() {
+    let (mut env, _) = seal_fixed(&plain(1));
+    env.body.header.protocol = 2;
+    let env = resign(env);
+    let spub = key("sender").sign_public_b64();
+    assert_eq!(verify_envelope(&env, &spub), Err(CryptoError::UnsupportedVersion));
+    let r = Opener::open(&env, &spub, &key("recipient"), uuid(RECIP_DEV));
+    assert_eq!(r.err(), Some(CryptoError::UnsupportedVersion));
+}
+
+// ---------------------------------------------------------------- messages
+
+const MESSAGE_KEY: [u8; 32] = [0x24; 32];
+const MESSAGE_NONCE: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+/// Test key and device id of everyone who can appear in a message vector.
+const DEVICES: [(&str, &str); 3] = [("sender", SENDER_DEV), ("recipient", RECIP_DEV), ("other", OTHER_DEV)];
+
+fn message_header(protocol: u32, conversation_version: u64) -> MessageHeader {
+    MessageHeader {
+        protocol,
+        message_id: uuid("dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+        conversation_id: uuid("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"),
+        conversation_version,
+        sender_user_id: uuid("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        sender_device_id: uuid(SENDER_DEV),
+        sender_key_version: 1,
+        sent_at: "2026-12-17T12:00:00.250Z".into(),
+    }
+}
+
+/// Deterministic message to the first `n` of [`DEVICES`].
+fn message_fixed(header: MessageHeader, plain: &MessagePlain, n: usize) -> SealedMessage {
+    let to: Vec<RecipientKey> = DEVICES[..n]
+        .iter()
+        .enumerate()
+        .map(|(i, (name, dev))| RecipientKey {
+            device_id: uuid(dev),
+            key_version: i as u32 + 1,
+            wrap_public_key: key(name).wrap_public_b64(),
+        })
+        .collect();
+    let mut rng = ChaCha20Rng::from_seed([9; 32]);
+    testing::seal_message_with(
+        header,
+        plain,
+        &to,
+        &key("sender"),
+        &MESSAGE_KEY,
+        &MESSAGE_NONCE,
+        &mut rng,
+    )
+    .unwrap()
+}
+
+fn message_resign(mut m: SealedMessage, by: &str) -> SealedMessage {
+    m.message_hash = message_hash(&m.body).unwrap();
+    m.signature = key(by).sign(&message_signing_bytes(&m.message_hash).unwrap());
+    m
+}
+
+fn direct_plain() -> MessagePlain {
+    MessagePlain {
+        text: "Merhaba, toplantı 14.00'te.".into(),
+        reply_to: None,
+        transfer_ids: vec![],
+    }
+}
+
+/// The messages of v0.1.1, byte for byte. The stored ones are opened, not only the fresh ones.
+#[test]
+fn message_vectors() {
+    let group = MessagePlain {
+        text: "İlk satır: ığüşöç ĞÜŞİÖÇ \"tırnak\" \\\n\tİkinci satır 👋🏽 日本語".into(),
+        reply_to: Some(uuid("ffffffff-ffff-4fff-8fff-ffffffffffff")),
+        transfer_ids: vec![
+            uuid("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+            uuid("99999999-9999-4999-8999-999999999999"),
+        ],
+    };
+    for (name, plain, version, n) in [("message-direct", direct_plain(), 1, 2), ("message-group", group, 7, 3)] {
+        let m = message_fixed(message_header(1, version), &plain, n);
+        assert_eq!(message_fixed(message_header(1, version), &plain, n), m);
+        let v = json!({
+            "name": name,
+            "protocol": 1,
+            "plain": plain,
+            "testKey": b64(&MESSAGE_KEY),
+            "senderKey": "sender",
+            "senderSignPublicKey": key("sender").sign_public_b64(),
+            "recipients": DEVICES[..n].iter().map(|(k, d)| json!({"key": k, "deviceId": d})).collect::<Vec<_>>(),
+            "aad": String::from_utf8(jcs(&m.body.header).unwrap()).unwrap(),
+            "sealed": m,
+        });
+        pin(&format!("{name}.json"), &v);
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(vdir().join(format!("{name}.json"))).unwrap()).unwrap();
+        let stored: SealedMessage = serde_json::from_value(stored["sealed"].clone()).unwrap();
+        for (k, d) in &DEVICES[..n] {
+            let got = open_message(&stored, &key("sender").sign_public_b64(), &key(k), uuid(d)).unwrap();
+            assert_eq!(got, plain, "{name} {k}");
+        }
+    }
+}
+
+/// Every case carries its message, so that a second implementation can refuse the same bytes.
+#[test]
+fn message_negative_vectors() {
+    let spub = key("sender").sign_public_b64();
+    let good = message_fixed(message_header(1, 1), &direct_plain(), 2);
+    let edit = |f: &dyn Fn(&mut SealedMessageBody)| {
+        let mut m = good.clone();
+        f(&mut m.body);
+        m
+    };
+    let later = edit(&|b| b.header.conversation_version = 2);
+    let flipped = |s: &str| {
+        let mut b = unb64(s).unwrap();
+        *b.last_mut().unwrap() ^= 1;
+        b64(&b)
+    };
+    let newer = edit(&|b| b.header.protocol = 2);
+    let to = ("recipient", RECIP_DEV);
+    let cases = [
+        ("tampered-header", to, later.clone()),
+        ("tampered-header-resigned", to, message_resign(later, "sender")),
+        (
+            "other-sender-user-resigned",
+            to,
+            message_resign(edit(&|b| b.header.sender_user_id = uuid(OTHER_DEV)), "sender"),
+        ),
+        ("signed-by-another-device", to, message_resign(good.clone(), "other")),
+        ("not-a-recipient", ("other", OTHER_DEV), good.clone()),
+        ("wrong-device-key", ("other", RECIP_DEV), good.clone()),
+        (
+            "corrupt-tag-resigned",
+            to,
+            message_resign(edit(&|b| b.ciphertext = flipped(&b.ciphertext)), "sender"),
+        ),
+        (
+            "wrapped-keys-swapped-resigned",
+            to,
+            message_resign(
+                edit(&|b| {
+                    let first = b.recipients[0].wrapped_key.clone();
+                    b.recipients[0].wrapped_key = std::mem::replace(&mut b.recipients[1].wrapped_key, first);
+                }),
+                "sender",
+            ),
+        ),
+        (
+            "recipients-unsorted-resigned",
+            to,
+            message_resign(edit(&|b| b.recipients.reverse()), "sender"),
+        ),
+        ("newer-protocol", to, newer.clone()),
+        // Valid in every other respect, down to the AAD.
+        (
+            "newer-protocol-sealed-and-signed",
+            to,
+            message_fixed(message_header(2, 1), &direct_plain(), 2),
+        ),
+    ];
+    let v: Vec<Value> = cases
+        .iter()
+        .map(|(name, (k, dev), m)| {
+            let e = open_message(m, &spub, &key(k), uuid(dev)).unwrap_err();
+            if name.starts_with("newer-protocol") {
+                assert_eq!(e, CryptoError::UnsupportedVersion, "{name}");
+                assert_eq!(verify_message(m, &spub), Err(CryptoError::UnsupportedVersion), "{name}");
+            }
+            json!({
+                "case": name,
+                "expectedError": format!("{e:?}"),
+                "openWith": {"key": k, "deviceId": dev},
+                "sealed": m,
+            })
+        })
+        .collect();
+    pin("message-negative.json", &json!(v));
+}
+
+/// Signatures that are not part of an envelope or a message: delivery receipt and enrollment.
+#[test]
+fn signature_vectors() {
+    let r = key("recipient");
+    let (env, _) = seal_fixed(&plain(1));
+    let receipt = sign_receipt(
+        &r,
+        ReceiptBody {
+            kind: RECEIPT_KIND.into(),
+            transfer_id: env.body.header.transfer_id,
+            envelope_hash: env.envelope_hash.clone(),
+            recipient_device_id: uuid(RECIP_DEV),
+            saved_at: "2026-12-17T12:05:00Z".into(),
+            result: "saved".into(),
+        },
+    )
+    .unwrap();
+    let (challenge, cert) = (b64(&[5; 32]), sha256_b64(b"csr"));
+    let enroll = enroll_challenge_bytes(&challenge, &cert).unwrap();
+    pin(
+        "signatures.json",
+        &json!({
+            "signer": "recipient",
+            "signPublicKey": r.sign_public_b64(),
+            // The transfer of one-byte.json.
+            "receipt": receipt,
+            "enrollment": {
+                "challenge": challenge,
+                "certFingerprint": cert,
+                "signature": r.sign(&enroll),
+            },
+        }),
+    );
+    let stored: Value = serde_json::from_slice(&std::fs::read(vdir().join("signatures.json")).unwrap()).unwrap();
+    let stored: Receipt = serde_json::from_value(stored["receipt"].clone()).unwrap();
+    let id = env.body.header.transfer_id;
+    verify_receipt(&stored, &r.sign_public_b64(), id, &env.envelope_hash, uuid(RECIP_DEV)).unwrap();
 }
 
 #[test]

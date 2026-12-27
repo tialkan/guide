@@ -1,0 +1,420 @@
+[
+  {
+    "case": "tampered-header",
+    "expectedError": "EnvelopeHash",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 2,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "fg7yhyOJ_GFXfn7zY4nWavUygTlKC-hRlk_Ubw938UU",
+      "signature": "9gvrQSsm1y5ytUSzEAI8wsuar3iQO51sWyL7B5pRwOLQRm47UEoPuvJ4oO_ABgUsC2lu8eH8qdEfL0N3yfUUBA"
+    }
+  },
+  {
+    "case": "tampered-header-resigned",
+    "expectedError": "Decrypt",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 2,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "wyU6poktCoNXi-ILCKZ8drsryGgjVd4ku6DtEdCHfh4",
+      "signature": "BtJk9ViG-SRS2bPTNo5KMX64G1ac4lw4OD7JRr8Nhb996TSd0Jyzu2vqnIsXS286RAK8W6abC-Bw8gv5z-AQBQ"
+    }
+  },
+  {
+    "case": "other-sender-user-resigned",
+    "expectedError": "Decrypt",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "33333333-3333-4333-8333-333333333333",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "QiCyKfJogNOHumZ7CRyauJe3vhBkQBjeWNSgIkN-Qu8",
+      "signature": "S55e3XW1_NXj7lQ4XBnWvnTwppSGepOY8rYx6dzg2jpmxJTDVCup9K4Ocdkd4__daIdhUXJtkDRCQyu4YGCGCA"
+    }
+  },
+  {
+    "case": "signed-by-another-device",
+    "expectedError": "Signature",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "fg7yhyOJ_GFXfn7zY4nWavUygTlKC-hRlk_Ubw938UU",
+      "signature": "RajVkekAy8oqLSGAaL3qBy60kP3wmeE-EhsN0ASGxHTYAtZwaN17G4-JZdHRzVuSJV3FTPZ62z5dJP9dsOR8Dg"
+    }
+  },
+  {
+    "case": "not-a-recipient",
+    "expectedError": "WrongRecipient",
+    "openWith": {
+      "deviceId": "33333333-3333-4333-8333-333333333333",
+      "key": "other"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "fg7yhyOJ_GFXfn7zY4nWavUygTlKC-hRlk_Ubw938UU",
+      "signature": "9gvrQSsm1y5ytUSzEAI8wsuar3iQO51sWyL7B5pRwOLQRm47UEoPuvJ4oO_ABgUsC2lu8eH8qdEfL0N3yfUUBA"
+    }
+  },
+  {
+    "case": "wrong-device-key",
+    "expectedError": "Unwrap",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "other"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "fg7yhyOJ_GFXfn7zY4nWavUygTlKC-hRlk_Ubw938UU",
+      "signature": "9gvrQSsm1y5ytUSzEAI8wsuar3iQO51sWyL7B5pRwOLQRm47UEoPuvJ4oO_ABgUsC2lu8eH8qdEfL0N3yfUUBA"
+    }
+  },
+  {
+    "case": "corrupt-tag-resigned",
+    "expectedError": "Decrypt",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTQ",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "WQmPhq7O58X-nPi4J2hg68c5B9JRxJ8ow6SN-lcxDbs",
+      "signature": "cZCvS-bPVB6bnaILd-_gzF4EE--Vh4G6a-yGLvQM5tD3SQTBWOwhxMHOFwCkjsIcC_H8c-uGOrAcI38vGxfFAw"
+    }
+  },
+  {
+    "case": "wrapped-keys-swapped-resigned",
+    "expectedError": "Unwrap",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          }
+        ]
+      },
+      "messageHash": "5AGXZWUSdGa6nrWhZfruEeoX9SaoQYECUd_7WtQPwuc",
+      "signature": "w0IP5tQO_AZhHCnNlyOcpbciMnj4zeJzvJNoRQIhhPTiRuvtfHlepEFOUTyZPkMWWuwnv_7N4QFvnrtjUVqUAQ"
+    }
+  },
+  {
+    "case": "recipients-unsorted-resigned",
+    "expectedError": "Shape(\"recipients not sorted/unique\")",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 1,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          },
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          }
+        ]
+      },
+      "messageHash": "lf9H5I9lUIujavcpZiSXiIo8C8Ei_yl2oooZzCTfRq4",
+      "signature": "SC_o5zONvPAbHUvam63BG90iP0xQT1Y0LxdGO2adSdI39aaIDIQO3T7iSlfAR20zn90-CPQWk94JahhgVjCTCw"
+    }
+  },
+  {
+    "case": "newer-protocol",
+    "expectedError": "UnsupportedVersion",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LEQYRbSda9ksUb1jB4xVeTA",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 2,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "fg7yhyOJ_GFXfn7zY4nWavUygTlKC-hRlk_Ubw938UU",
+      "signature": "9gvrQSsm1y5ytUSzEAI8wsuar3iQO51sWyL7B5pRwOLQRm47UEoPuvJ4oO_ABgUsC2lu8eH8qdEfL0N3yfUUBA"
+    }
+  },
+  {
+    "case": "newer-protocol-sealed-and-signed",
+    "expectedError": "UnsupportedVersion",
+    "openWith": {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "key": "recipient"
+    },
+    "sealed": {
+      "body": {
+        "ciphertext": "1WKVeH99w41wlG_W5LsuroQXTusG0cW9aEbyohPoO-uUxZ6YP06LscDb-RUDW0wQvn3nc8d_dg",
+        "header": {
+          "conversationId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          "conversationVersion": 1,
+          "messageId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "protocol": 2,
+          "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+          "senderKeyVersion": 1,
+          "senderUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "sentAt": "2026-12-17T12:00:00.250Z"
+        },
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "recipients": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "keyVersion": 1,
+            "wrappedKey": "SjW5CIV7cs_xpU4-o2mGeeDYYpSo78rBa8UfQnRfjhbwR81h6fEyh66U0ByOIfo5ahxlL_9mhkilsOF6yZL-aeboKXkvpLHu7E_STwA5O5NGunJWKOAP359UtaII2THzAIP8atNWQNVh1Ue-LBAgvNpKMo5a8JaHfNVh_2CB0Md8_xHsjFdUIvnHXrY7n8UtXPKpTr3CffuaZiaLxRhrWvv7LP5sMaXE-9zEkm-iitvC0z9Helt-IMObrwUBTs4k1gzd5eoJBp1GXWKEKYd7SJiH0O31_Ik0hgkbHQ-_kPdFMbOsdkW8rxGkTle4rRH6NNF_qkRyxy1yw-V0llp-wfkRLbb2DxdLJryGo6UjHQkVHNNn37FROPm-Peasf94u2drbg3Prgujg_kYb946CY3lXS0KFiKz75h92mh0BtVbhXw5v4CYybuh3TyFxHsHKvZfLeksoaMkjpFH3_CwDAohya4lXXpG22rhDgz8mjx4krhJjdQD2V-i3P5IJ2GdD"
+          },
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "keyVersion": 2,
+            "wrappedKey": "oM4ub7rpCfcaBQEjvUkMrQnORBpuj00olcWm_fg5UY2zUK_8o54tkjDea3v7-Q-FTCuWHzTiIgC-LpGrO1VEvRwizDjhL8S0szRhTP0YpPmIEGw3vMPZz0A2qGpD4cIVAcKpbknoJ-w0TEqYxLSmZI8-U87jNWxb5XAORL-wkpx7SWtBbAY_5k5WA7Kz2sj0MCacbBz5uHlRFfjnR6hUvuPIurwEuo16nPyt_73RsPhlu_opMKJ2lStdwgRbOLyvZzcAreUuy9K8mcM-P-E38XMa4QF0L6r2TocOhhyx9fhchZMaIe69GifM79vXbxjPCEwVDKPbTQwnpaASKhOVb8tVB9Bl1CEYT4eHAfZTQQcVoz2cSwnLSbEljVututvVQkawuRuwFggSy7n_iD3EpJEi7Qej5j3vJaRz-qx6TjsDwqh4070TDwJOpomaxUpNzKFSmsySjeA0eY9PuyJQCJiRq6s8ffkv2LkSTENLoJjPLGJIIlZ8JtLnGWQutBuX"
+          }
+        ]
+      },
+      "messageHash": "XTghNXDQnimT8GuKL9kwWUhCi9mIQsEznMqdyaqM6bg",
+      "signature": "zYJ9aSsR9dX9uMgroifJ8vq9qSms0-gVPi3n3_n9YiIhcXzJHc5_4WjwSHGFvTfbcy0FJfTqkkIcLAkMNme5Bw"
+    }
+  }
+]
