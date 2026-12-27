@@ -6,7 +6,7 @@
 #   --no-start            servis etkinleştirilir ama başlatılmaz (sertifikalar henüz yoksa)
 #   --allow-rootfs        /var/lib/guide ayrı bir bağlama noktası olmasa da kur (yalnız laboratuvar
 #                         x86_64 sunucusu; Pi'de KULLANMAYIN)
-#   --backup-key <dosya>  göç öncesi yedek anahtarı (varsayılan /etc/guide/backup.key)
+#   --backup-key <dosya>  yedek anahtarı, yoksa üretilir (varsayılan /etc/guide/backup.key)
 # Çıkış kodları: 0 tamam, 2 kullanım, 10 araç eksik, 11 paket doğrulanamadı, 12 mimari uyumsuz,
 #   13 veri diski bağlı değil / SD kart, 14 serbest alan < %10, 15 göç başarısız,
 #   16 hazır olmadı, 17 göç öncesi yedek alınamadı.
@@ -127,6 +127,13 @@ if [ -n "$AUDIT_KEY" ] && [ ! -f "$AUDIT_KEY" ]; then
   head -c 32 /dev/urandom > "$AUDIT_KEY"
 fi
 [ -n "$AUDIT_KEY" ] && { chown root:guide "$AUDIT_KEY"; chmod 0640 "$AUDIT_KEY"; }
+# Yedek anahtarı: ilk kurulumda üretilir ki zamanlayıcı ve backup.sh hemen çalışabilsin. Varsa DEĞİŞTİRİLMEZ.
+if [ ! -f "$BACKUP_KEY" ]; then
+  say "Yedek anahtarı üretiliyor: $BACKUP_KEY. Kopyasını ŞİMDİ düğüm dışına alın; anahtar yoksa yedek açılmaz."
+  head -c 32 /dev/urandom > "$BACKUP_KEY"
+fi
+chown root:guide "$BACKUP_KEY" && chmod 0640 "$BACKUP_KEY" || say "UYARI: $BACKUP_KEY izinleri ayarlanamadı"
+install -d -o guide -g guide -m 0700 "$DATA/backups"
 
 REL="$OPT/releases/$VERSION"
 PREV="$(readlink -f "$OPT/current" 2>/dev/null || true)"
@@ -138,12 +145,6 @@ run_edge() { # ortam dosyasıyla guide kullanıcısı olarak bir komut
 
 OUT=""
 pre_migration_backup() { # $1: yedeği alacak sürümün dizini
-  if [ ! -f "$BACKUP_KEY" ]; then
-    say "Yedek anahtarı üretiliyor: $BACKUP_KEY (kopyasını düğüm DIŞINDA saklayın)"
-    head -c 32 /dev/urandom > "$BACKUP_KEY"
-  fi
-  chown root:guide "$BACKUP_KEY"; chmod 0640 "$BACKUP_KEY"
-  install -d -o guide -g guide -m 0700 "$DATA/backups"
   OUT="$DATA/backups/pre-migrate-$VERSION-$(date -u +%Y%m%dT%H%M%SZ).gbk"
   say "Göç öncesi yedek: $OUT"
   run_edge "$1/bin/guide-edge" backup:create --out "$OUT" --key-file "$BACKUP_KEY"
@@ -201,28 +202,39 @@ install -m 0644 "$REL/ops/systemd/guide-checkpoint.timer" "$UNIT_DIR/guide-check
 # then runs `systemctl enable --now guide-audit-export.timer` (docs/ops/operations.md).
 install -m 0644 "$REL/ops/systemd/guide-audit-export.service" "$UNIT_DIR/guide-audit-export.service"
 install -m 0644 "$REL/ops/systemd/guide-audit-export.timer" "$UNIT_DIR/guide-audit-export.timer"
+# Yedek de öyle: önce /mnt/guide-backup bağlanır, sonra `systemctl enable --now guide-backup.timer`
+# (docs/ops/backup-restore.md). Bağlaması olmayan düğümde etkin olsaydı her gece hata üretirdi.
+install -m 0644 "$REL/ops/systemd/guide-backup.service" "$UNIT_DIR/guide-backup.service"
+install -m 0644 "$REL/ops/systemd/guide-backup.timer" "$UNIT_DIR/guide-backup.timer"
 install -d -m 0755 /etc/systemd/journald.conf.d
 install -m 0644 "$REL/ops/journald/guide.conf" /etc/systemd/journald.conf.d/guide.conf
-for u in guide-edge guide-disk-alarm; do
-  if [ "$ALLOW_ROOTFS" -eq 1 ] && ! mountpoint -q "$DATA"; then
-    install -d -m 0755 "$UNIT_DIR/$u.service.d"
-    printf '[Unit]\nConditionPathIsMountPoint=\n' > "$UNIT_DIR/$u.service.d/rootfs.conf"
-  else
-    rm -f "$UNIT_DIR/$u.service.d/rootfs.conf"
-  fi
-done
+rm -f "$UNIT_DIR/guide-disk-alarm.service.d/rootfs.conf" # 0.1.1'den kalan; koşul artık disk-alarm.sh içinde
+if [ "$ALLOW_ROOTFS" -eq 1 ] && ! mountpoint -q "$DATA"; then
+  install -d -m 0755 "$UNIT_DIR/guide-edge.service.d"
+  printf '[Unit]\nConditionPathIsMountPoint=\n' > "$UNIT_DIR/guide-edge.service.d/rootfs.conf"
+else
+  rm -f "$UNIT_DIR/guide-edge.service.d/rootfs.conf"
+fi
 systemctl daemon-reload
 systemctl restart systemd-journald || true
 systemctl enable guide-edge.service guide-disk-alarm.timer guide-checkpoint.timer >/dev/null
+yedek_notu() {
+  systemctl is-enabled --quiet guide-backup.timer 2>/dev/null && return 0
+  if [ -e /etc/cron.d/guide-backup ]; then
+    say "UYARI: yedek yalnız /etc/cron.d/guide-backup ile alınıyor. Hedefi bu diskse disk bozulunca yedek de gider (docs/ops/backup-restore.md)."
+  else
+    say "UYARI: düzenli yedek kurulu değil. /mnt/guide-backup bağlayıp: systemctl enable --now guide-backup.timer (docs/ops/backup-restore.md)"
+  fi
+}
 
 # 11. Sertifikalar ve başlatma
 CERT="$(awk -F= '/^GUIDE_TLS_CERT=/{print $2}' "$ETC/guide.env")"; CERT="${CERT:-$DATA/pki/server.crt}"
 CA="$(awk -F= '/^GUIDE_TLS_CA=/{print $2}' "$ETC/guide.env")"; CA="${CA:-$DATA/pki/ca.crt}"
 if [ ! -f "$CERT" ] || [ ! -f "$CA" ]; then
   say "Sunucu sertifikası yok ($CERT). docs/ops/install.md §3–4'ü uygulayıp: systemctl start guide-edge guide-disk-alarm.timer guide-checkpoint.timer"
-  exit 0
+  yedek_notu; exit 0
 fi
-[ "$START" -eq 1 ] || { say "--no-start: servis başlatılmadı. Başlatmak için: systemctl start guide-edge guide-disk-alarm.timer guide-checkpoint.timer"; exit 0; }
+[ "$START" -eq 1 ] || { say "--no-start: servis başlatılmadı. Başlatmak için: systemctl start guide-edge guide-disk-alarm.timer guide-checkpoint.timer"; yedek_notu; exit 0; }
 systemctl start guide-disk-alarm.timer guide-checkpoint.timer
 systemctl reset-failed guide-edge.service 2>/dev/null || true
 systemctl restart guide-edge.service
@@ -238,7 +250,7 @@ say "Hazır bekleniyor: https://$NAME:$PORT/api/v1/health/ready (→ $HOSTP)"
 for _ in $(seq 1 60); do
   if curl -fsS --max-time 2 --cacert "$CA" --resolve "$NAME:$PORT:$HOSTP" "https://$NAME:$PORT/api/v1/health/ready" >/dev/null 2>&1; then
     say "GUIDE $VERSION hazır. Panel: https://$NAME:$PORT/admin/ (yönetici tarayıcı sertifikası gerekir)"
-    exit 0
+    yedek_notu; exit 0
   fi
   sleep 1
 done

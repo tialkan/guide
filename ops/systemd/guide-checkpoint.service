@@ -11,6 +11,8 @@ Group=guide
 EnvironmentFile=/etc/guide/guide.env
 WorkingDirectory=/var/lib/guide
 ExecStart=/opt/guide/current/bin/guide-edge audit:checkpoint
+# rollback.sh'ın kenara aldığı veritabanı 30 gün saklanır. Birimde durur: eski pakete dönülünce de çalışır.
+ExecStartPost=-/usr/bin/find /var/lib/guide/backups -maxdepth 1 -type f -name guide.sqlite*.rolledback-* -mtime +30 -delete
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/guide

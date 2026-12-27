@@ -8,28 +8,34 @@ gerekmez; her şey tek bir klasörde durur ve tek komutla kaldırılır. Üretim
 
 - Linux sunucu: Raspberry Pi 5 (Raspberry Pi OS 64 bit) ya da x86_64 bir Linux makine veya sanal makine (glibc 2.34 ve üstü).
 - Aynı ağda iki bilgisayar (masaüstü uygulaması için). Biri Android telefon da olabilir.
+  **Android paketi (0.1.1) hata ayıklama derlemesidir:** USB hata ayıklaması açık ve kilidi açılmış telefona bağlanan kişi uygulamanın verisini okuyabilir. Bu paketle gerçek belge
+  göndermeyin, telefonda USB hata ayıklamayı kapalı tutun, deneme bitince uygulamayı kaldırın.
 - Sunucuda `openssl`, `curl` ve `sha256sum`. Raspberry Pi OS'ta ve Debian'da hazır gelir.
 
 Örnek değerler: sunucu adresi `192.168.1.50`, deneme ağı `192.168.1.0/24`.
 
-## 1. Paketi ve betiği indirin
+## 1. Paketi indirin, doğrulayın ve açın
 
 ```sh
 curl -LO https://github.com/tialkan/guide/releases/download/v0.1.1/guide-edge_0.1.1_arm64.tar.gz
 curl -LO https://github.com/tialkan/guide/releases/download/v0.1.1/SHA256SUMS.txt
-curl -LO https://raw.githubusercontent.com/tialkan/guide/main/ops/ilk-deneme.sh
 sha256sum -c --ignore-missing SHA256SUMS.txt
+tar xzf guide-edge_0.1.1_arm64.tar.gz
 ```
 
-Beklenen: `guide-edge_0.1.1_arm64.tar.gz: OK`. x86_64 sunucuda dosya adındaki `arm64` yerine `amd64` yazın.
+Beklenen: `guide-edge_0.1.1_arm64.tar.gz: OK`. Bu satır yoksa devam etmeyin. x86_64 sunucuda dosya adındaki `arm64` yerine `amd64` yazın.
+Kurulum betiği paketin içindedir, ayrıca indirilmez.
 
 ## 2. Kurulumu çalıştırın
 
+Arşivin durduğu klasörden:
+
 ```sh
-ADRES=192.168.1.50 AG=192.168.1.0/24 bash ilk-deneme.sh
+ADRES=192.168.1.50 AG=192.168.1.0/24 bash guide-edge_0.1.1_arm64/ops/ilk-deneme.sh
 ```
 
-x86_64 sunucuda başına `PAKET=guide-edge_0.1.1_amd64` ekleyin. Betik paketi `~/guide-deneme` altına açar,
+x86_64 sunucuda: `PAKET=guide-edge_0.1.1_amd64 ADRES=192.168.1.50 AG=192.168.1.0/24 bash guide-edge_0.1.1_amd64/ops/ilk-deneme.sh`.
+0.1.2 ve sonrasında `PAKET` gerekmez ve arşiv yanında durmasa da olur. Betik paketi `~/guide-deneme` altına koyar,
 paket içindeki her dosyanın özetini denetler, ayar dosyasını ve anahtarları üretir, deneme için bir kök
 ve ara sertifika otoritesi, sunucu sertifikası ve yönetici tarayıcı sertifikası çıkarır, veritabanını hazırlar.
 Son satır: `Kurulum tamam: /home/<kullanıcı>/guide-deneme`.
@@ -70,7 +76,9 @@ Panelde **Kullanıcılar → Yeni kullanıcı**: kullanıcı adı, görünen ad 
 1. Her iki bilgisayara masaüstü uygulamasını kurun ([indirme sayfası](https://kurumici.com/indir/)) ve `ca.crt` dosyasını kopyalayın.
 2. Panelde **Cihazlar → Kayıt kodu üret**. Kod 15 dakika geçerlidir ve bir kez kullanılır.
 3. Uygulamada sunucu adresini (`https://192.168.1.50:9443`) ve `ca.crt` dosyasını seçin, kayıt kodunu, kullanıcı adını ve parolayı girin. Ekranda cihazın parmak izi görünür.
-4. Panelde **Cihazlar → Onay bekleyen cihazlar**: uygulamadaki parmak izini paneldekiyle karşılaştırın ve **Doğrula ve onayla**.
+4. Uygulamadaki parmak izini okuyun. Yönetici panelde **Cihazlar → Onay bekleyen cihazlar** bölümünde o cihazın satırına bu izi yazar ve **Eşleşiyorsa onayla** düğmesine basar.
+   Panel izin yalnız kısaltılmış halini gösterir ve yazılanı kendisi karşılaştırır. Büyük ve küçük harf, tire ve alt çizgi önemlidir. Uygulama izi dörderli öbeklerle gösterir; 0.1.1 sunucusunda **boşluk bırakmadan** yazın.
+   0.1.2 ve sonrası boşlukları kendisi yok sayar.
 
 Onaydan önce cihaz oturum açamaz; onaydan sonra uygulamanın sekmeleri açılır.
 
@@ -94,5 +102,6 @@ Tarayıcıya eklenen yönetici sertifikasını ve `ca.crt` kökünü de silin. S
 | Tarih | Ortam | Sonuç |
 |---|---|---|
 | 19.12.2026 | Raspberry Pi 5, Raspberry Pi OS 64 bit, `guide-edge_0.1.0_arm64` (yayımlanan paket), root'suz kullanıcı, 9443 | 1-3. adımlar bu belgedeki komutlarla: kurulum 0,6 sn, hazır yanıtı 200 ve beş denetim true. 4. adımın `openssl pkcs12` komutu çalıştı. 5-7. adımlar aynı istemci çekirdeğini kullanan saha aracıyla (`tests/field`, `setup` ve `agent`): yönetici girişi, iki kullanıcı, iki cihaz kaydı (onay öncesi giriş reddedildi), 5 MB dosya kuyruk üzerinden gönderildi, alıcı kaydetti ve makbuz imzaladı, durum `RECEIPT`, SHA-256 eşit. 8. adım: süreç durdu, klasör silindi; Pi'deki üretim servisi etkilenmedi. |
+| 27.12.2026 | macOS arm64, bu kaynaktan derlenen ikili, `tests/ops/deneme.sh` | 1-3. adımlar: betik açılmış paketten çalıştı, bozuk paket reddedildi, sunucu yanıt verdi. |
 | — | x86_64 (`amd64` paketi) | Bu betikle çalıştırılmadı. |
 | — | Masaüstü uygulamasının arayüzüyle 5-7. adımlar | Bu turda arayüzden tıklanarak yapılmadı; aynı akış daha önce masaüstü ve mobil uygulamalarla Pi'deki sunucuya karşı denendi (`docs/research/`). |

@@ -25,7 +25,22 @@ Kurulum internet gerektirmez. Örnek değerler: hizmet adı `guide.kurum.local`,
 - Paket: `guide-edge_0.1.1_arm64.tar.gz`. Laboratuvar x86_64 sunucusu için `_amd64` paketi.
 - Ayrı ve çevrimdışı bir **CA makinesi**. Bu bir dizüstü bilgisayar olabilir; aynı paketin ikilisi
   ya da `cargo build --release` ile çalışır. Kök CA anahtarı edge'e hiç kopyalanmaz.
+- Ağ: aşağıdaki tablodaki yollar açık. Kapasite sınırları: [hardware.md](hardware.md#kapasite) (aynı anda en çok 512 bağlantı; mesaj yükü Pi'de ölçülmedi).
 - Araçlar: `sha256sum`, `findmnt`, `curl`, `systemctl`. Raspberry Pi OS'ta hazır gelir.
+
+### Ağ gereksinimleri
+
+| Nereden | Nereye | Port | Gerekli mi |
+|---|---|---|---|
+| Çalışan cihazları, yönetici tarayıcısı | edge | TCP 8443 | zorunlu; uygulama ve panel aynı portu kullanır |
+| İzleme makinesi | edge | TCP 8443 | önerilir ([operations.md](operations.md#başka-bir-makineden-yoklama)) |
+| edge | kurum DNS ve NTP sunucusu | UDP/TCP 53, UDP 123 | NTP zorunlu sayılmalı ([Saat](#saat)) |
+| edge | dizin sunucusu | TCP 636, StartTLS ile 389 | yalnız LDAP kullanılıyorsa |
+| edge | dosya sunucusu | paylaşımın portu (NFS 2049, SMB 445) | dış yedek ve dış kontrol noktası için |
+| Çalışan cihazı | çalışan cihazı | UDP, her aktarımda değişen port | isteğe bağlı: doğrudan aktarım. Kapalıysa dosya sunucudan gider |
+
+Doğrudan aktarımı (P2P) bugün yalnız `guide watch --auto-accept --dir <dizin>` ile bekleyen komut satırı alıcısı kabul eder. Alıcı masaüstü ya da mobil uygulamaysa dosya sunucudan
+gider. Bunun için kurum bilgisayarlarında gelen UDP portu açmayın. Edge'in internete çıkması gerekmez.
 
 ## 1. Paketi doğrula
 
@@ -57,7 +72,39 @@ df -h /var/lib/guide              # en az %10 serbest
 Bu denetimleri `install.sh` de yapar. Disk bağlı değilse veya kaynak SD kartsa kurulum durur
 (çıkış 13), serbest alan %10'un altındaysa da durur (çıkış 14). Birimdeki
 `ConditionPathIsMountPoint=/var/lib/guide` ve `RequiresMountsFor=`, disk açılışta bağlanmazsa
-servisin başlamasını engeller.
+servisin başlamasını engeller. Disk alarmı bu durumu KRİTİK olarak yazar ([operations.md](operations.md#disk-alarmı)).
+
+### Disk şifreleme
+
+Yukarıdaki adımlar diski **şifrelemez**. Düğümü alan kişi dosya ve mesaj içeriğini açamaz, ama kullanıcı listesini, iletişim üst verisini, denetim izini ve
+`/etc/guide` altındaki anahtarları okur. `backup.key` de orada olduğu için aynı düğümdeki yedekleri açar. Kurum üç yoldan birini seçer ve kararını yazar:
+
+| Yol | Ne sağlar | Bedeli |
+|---|---|---|
+| Açılışta parola (LUKS) | Kapalı düğüm çalınırsa veri okunmaz | Her yeniden başlatmada birinin parola girmesi gerekir; elektrik kesintisinden sonra servis kendiliğinden dönmez |
+| Kurum ağındaki anahtar sunucusu (ör. Clevis/Tang) | Ağdan çıkarılan düğüm açılmaz, katılımsız açılış sürer | Ayrı bir sunucu ve bakım |
+| Şifresiz disk, yazılı risk kabulü | Ek iş yok | Fiziksel koruma tek engeldir: kilitli dolap, erişim kaydı |
+
+Anahtarı SD karta koymak düğümün tamamı çalındığında korumaz. `/etc/guide` SD karttadır; yalnız NVMe şifrelenirse anahtarlar açıkta kalır. LUKS ve anahtar sunucusu
+bu projede denenmedi ve `install.sh` onları kurmaz. Hangi yol seçilirse seçilsin düğümü kilitli bir yerde tutun ve
+[çalınan düğüm yordamını](operations.md#çalınan-ya-da-kaybolan-düğüm) önceden okuyun.
+
+### Saat
+
+Sertifikalar, aktarım süreleri, saklama ve denetim zamanı düğümün saatine dayanır. Saat geride kalırsa süreler uzar ve denetim kayıtları yanlış
+zaman taşır. Saat ileri atlarsa süresi dolmuş sayılan dosyalar ve mesajlar kalıcı silinir. İnternetsiz ağda Raspberry Pi OS'un varsayılan NTP sunucularına ulaşılamaz;
+kurum NTP sunucusunu yazın:
+
+```sh
+sudo mkdir -p /etc/systemd/timesyncd.conf.d
+printf '[Time]\nNTP=ntp.kurum.local\nFallbackNTP=\n' | sudo tee /etc/systemd/timesyncd.conf.d/kurum.conf
+sudo systemctl restart systemd-timesyncd && sudo timedatectl set-ntp true
+timedatectl show -p NTPSynchronized --value      # yes olmalı
+timedatectl timesync-status                      # sunucu adı ve fark
+```
+
+Sonuç `yes` olmadan kuruluma geçmeyin. Kesintide saatin durmaması için RTC pili takın ([hardware.md](hardware.md#saat-rtc-pili)). Servis çalışırken saati elle ileri almayın;
+gerekiyorsa önce yedek alın, servisi durdurun, saati düzeltin ve servisi yeniden başlatın.
 
 ## 3. Kök CA (çevrimdışı) ve ara CA (ADR 0005)
 
@@ -114,7 +161,8 @@ sudoedit /etc/guide/guide.env
 - Uygulamayı salt okunur olarak `/opt/guide/releases/0.1.1` altına kurar (`/opt/guide/current` bağlantısı).
 - `/etc/guide/guide.env` dosyasını örnekten üretir (root:guide 0640). `APP_KEY` ve denetim anahtarı
   `/etc/guide/audit.key` bu adımda üretilir; var olanlar değiştirilmez.
-- systemd ve journald dosyalarını kurar.
+- Yedek anahtarını (`/etc/guide/backup.key`) üretir. Kopyasını kurulum günü düğüm dışına alın ([backup-restore.md](backup-restore.md)).
+- systemd ve journald dosyalarını kurar. Dış yedek ve dış denetim aktarımı zamanlayıcıları kurulur ama etkinleştirilmez; hedef bağlamayı siz kurarsınız.
 
 `/etc/guide/guide.env` içinde en az şunlar doldurulur:
 
@@ -126,8 +174,30 @@ GUIDE_NODE_ID=edge-1
 GUIDE_AUDIT_KEY=/etc/guide/audit.key          # üretimde zorunlu, veri dizini dışında
 ```
 
-Dışarıya yalnız TLS portu açılır. Örnek (nftables):
-`nft add rule inet filter input ip saddr 10.20.0.0/16 tcp dport 8443 accept`.
+Kurum ağının dışına kapalı tutun ve tek adresin bütün bağlantı yerlerini doldurmasını önleyin. Örnek `/etc/nftables.d/guide.nft`:
+
+```
+table inet guide {
+  set baglanti {
+    type ipv4_addr
+    size 65535
+    flags dynamic
+  }
+  chain giris {
+    type filter hook input priority filter - 1; policy accept;
+    iif "lo" accept
+    tcp dport 8443 ip saddr != 10.20.0.0/16 counter drop
+    # Bir adresten aynı anda en çok 64 bağlantı
+    tcp dport 8443 ct state new add @baglanti { ip saddr ct count over 64 } counter drop
+  }
+}
+```
+
+Dizin `sudo mkdir -p /etc/nftables.d` ile açılır. `/etc/nftables.conf` sonuna `include "/etc/nftables.d/guide.nft"` yazılır, `sudo nft -c -f /etc/nftables.conf` ile denetlenir ve `sudo systemctl enable --now nftables`
+ile açılır. Dosyayı uygulamadan önce konsol erişiminiz olsun. ufw ya da firewalld kullanıyorsanız aynı kuralları orada yazın;
+`nftables` servisi var olan kuralları siler. Cihazlar düğüme tek bir NAT adresinin arkasından geliyorsa bağlantı sınırı satırını **koymayın** ya da sayıyı
+cihaz sayısının birkaç katına çıkarın; yoksa kurumun tamamını keser. 0.1.2 ve sonrası sertifikasız bağlantıları adres başına kendisi sınırlar ve cihaz sertifikalı bağlantılara
+adres sınırı koymaz; orada bu satır isteğe bağlıdır. Kural IPv4 içindir. Bu dosya bir Pi üzerinde henüz denenmedi.
 
 Panelden yanlış CIDR girildiğinde düğümün kendi konsolundan kurtarma yapılır:
 `sudo bash -c 'set -a; . /etc/guide/guide.env; set +a; cd /var/lib/guide; runuser -u guide -- /opt/guide/current/bin/guide-edge admin:recover-network --cidr 10.20.0.0/16'`
@@ -164,6 +234,9 @@ sudo bash -c 'set -a; . /etc/guide/guide.env; set +a; cd /var/lib/guide; runuser
 - `GUIDE_LDAP_USER_BASE`, `GUIDE_LDAP_USER_FILTER`
 - `GUIDE_LDAP_USER_GROUP_DN`, `GUIDE_LDAP_ADMIN_GROUP_DN`
 
+**Kişiler iki gruba doğrudan üye olmalıdır.** GUIDE yalnız kullanıcının kendi `memberOf` değerine bakar. Gruba kişileri değil birim gruplarını koyarsanız (iç içe grup) kimse giremez
+ve denetimde `ldap_not_in_group` görünür. AD'de kullanıcının birincil grubu da `memberOf` içinde yer almaz; ayrı bir güvenlik grubu açın.
+
 Var olan bir yerel hesap şu komutla dizin hesabına çevrilir:
 `guide-edge admin:convert-ldap --username <ad>`.
 
@@ -196,9 +269,11 @@ Birimin sertleştirmesi (`ops/systemd/guide-edge.service`):
 | Sınırlı tekrar | `sudo kill -9 $(systemctl show -p MainPID --value guide-edge)` ×6 | 5 kez yeniden başlar, sonra `failed`; `systemctl reset-failed guide-edge` |
 | Kontrollü kapanma | `sudo systemctl stop guide-edge; journalctl -u guide-edge -n 5` | "Kapanış: bağlantılar boşaltıldı, WAL kırpıldı." |
 | Log | `journalctl -u guide-edge -e` | journald, en çok 500 MB / 30 gün (`ops/journald/guide.conf`) |
-| Disk alarmı | `systemctl list-timers guide-disk-alarm.timer; journalctl -t guide-disk-alarm` | serbest alan %20'nin altında UYARI, %15'in altında KRİTİK |
+| Disk alarmı | `systemctl list-timers guide-disk-alarm.timer; journalctl -t guide-disk-alarm` | serbest alan %20'nin altında UYARI, %15'in altında ya da disk bağlı değilken KRİTİK |
 | Sertifika yenileme | [operations.md §Sertifikalar](operations.md#sertifikalar-ve-ara-ca) | yeni sertifika, `systemctl restart`, hazır |
 | Yedek | `sudo /opt/guide/current/ops/backup.sh` | `/var/lib/guide/backups/guide-*.gbk` |
+| Düzenli dış yedek | `/mnt/guide-backup` bağlanır, `sudo systemctl enable --now guide-backup.timer` ([backup-restore.md](backup-restore.md#düzenli-yedek-düğüm-dışına-her-gece)) | `systemctl list-timers guide-backup.timer`; **bu adım yapılmadan düzenli yedek yoktur** |
+| Yedekten dönüş | [backup-restore.md](backup-restore.md#yedeği-denemek-çalışan-sunucuya-dokunmadan) | yedek ayrı dizinde açılır, denetim zinciri doğrulanır |
 
 Geri alma: [rollback.md](rollback.md). Yedek ve kurtarma: [backup-restore.md](backup-restore.md).
 İki düğüm: [two-node.md](two-node.md).

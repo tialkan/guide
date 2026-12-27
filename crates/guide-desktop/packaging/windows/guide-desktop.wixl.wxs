@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- GUIDE masaüstü MSI — wixl (msitools) için WiX v3 alt kümesi. guide-desktop.wxs (WiX v4, Windows'ta
-     `wix build`) ile aynı içerik: Program Files\GUIDE altında guide-desktop.exe, guide.exe, README; Başlat
+     `wix build`) ile aynı içerik: Program Files\GUIDE altında guide-desktop.exe, guide.exe, README, LICENSES.txt; Başlat
      menüsü kısayolu; MajorUpgrade. macOS/Linux'ta:
        wixl -a x64 -D BinDir=<dizin> -D Version=0.1.0 -o GUIDE.msi guide-desktop.wixl.wxs
      İmzasız TEST PAKETİ (Authenticode yok). Profil %LOCALAPPDATA%\GUIDE kaldırmada silinmez. -->
@@ -23,6 +23,9 @@
           <Component Id="Readme" Guid="1A9E7F35-2C6B-4D8E-B3F0-7E5D4C3B2A33" Win64="yes">
             <File Id="ReadmeTxt" Name="README-TEST-PAKETI.txt" Source="$(var.BinDir)/README-TEST-PAKETI.txt" KeyPath="yes" />
           </Component>
+          <Component Id="Licenses" Guid="C47E0B92-5D3A-4F16-A8C7-2B9E6D1F0A55" Win64="yes">
+            <File Id="LicensesTxt" Name="LICENSES.txt" Source="$(var.BinDir)/LICENSES/LICENSES.txt" KeyPath="yes" />
+          </Component>
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -37,6 +40,7 @@
       <ComponentRef Id="MainExe" />
       <ComponentRef Id="CliExe" />
       <ComponentRef Id="Readme" />
+      <ComponentRef Id="Licenses" />
       <ComponentRef Id="StartMenu" />
     </Feature>
   </Product>

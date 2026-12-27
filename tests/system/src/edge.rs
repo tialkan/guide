@@ -50,6 +50,7 @@ pub fn edge_binary_test_clock() -> R<PathBuf> {
     let st = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args([
             "build",
+            "--locked",
             "-q",
             "-p",
             "guide",
@@ -77,7 +78,7 @@ pub fn edge_binary_test_clock() -> R<PathBuf> {
 pub fn edge_binary() -> R<PathBuf> {
     let root = workspace_root();
     let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args(["build", "-q", "-p", "guide", "--bin", "guide-edge"])
+        .args(["build", "--locked", "-q", "-p", "guide", "--bin", "guide-edge"])
         // An inherited target directory would leave a stale binary at the path used below.
         .env("CARGO_TARGET_DIR", root.join("target"))
         .current_dir(&root)

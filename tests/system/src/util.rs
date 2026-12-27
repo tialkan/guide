@@ -113,10 +113,10 @@ pub fn list_files(dir: &Path) -> Vec<PathBuf> {
 /// Source tree digest (no VCS in this workspace): SHA-256 over sorted "path\0sha\n" lines of
 /// the sources that make up the system under test. Same algorithm as
 /// `xtask/src/util.rs::tree_digest_of`; panel files (`resources`, `public`) count whatever their
-/// type: they are compiled into the edge.
+/// type: they are compiled into the edge. So does `ops`: the edge package carries it.
 pub fn tree_digest(root: &Path) -> R<(String, usize)> {
     let mut lines = vec![];
-    let mut roots: Vec<PathBuf> = ["src", "database", "tests", "crates", "resources", "public"]
+    let mut roots: Vec<PathBuf> = ["src", "database", "tests", "crates", "resources", "public", "ops"]
         .map(PathBuf::from)
         .to_vec();
     roots.retain(|r| root.join(r).exists());
@@ -131,7 +131,7 @@ pub fn tree_digest(root: &Path) -> R<(String, usize)> {
             let s = rel.to_string_lossy();
             let hidden = f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
             let counted = match r.to_str() {
-                Some("resources" | "public") => !hidden,
+                Some("resources" | "public" | "ops") => !hidden,
                 _ => [".rs", ".toml", ".sql", ".json"].iter().any(|e| s.ends_with(e)),
             };
             if s.contains("/target/") || !counted {
@@ -159,4 +159,35 @@ pub fn sql(db: &Path, q: &str) -> R<String> {
         return Err(format!("sqlite3: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Same tree and value as in `xtask/src/util.rs`: the two copies must not drift.
+    #[test]
+    fn tree_digest_matches_xtask() {
+        let dir = std::env::temp_dir().join(format!("a8-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in [
+            ("src/lib.rs", "a"),
+            ("src/notes.md", "a"),
+            ("resources/views/panel/login.html", "b"),
+            ("public/assets/guide.css", "a"),
+            ("public/assets/textures/zemin.webp", "a"),
+            ("public/.DS_Store", "a"),
+            ("ops/install.sh", "a"),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let digest = tree_digest(&dir).unwrap();
+        assert_eq!(
+            digest.0,
+            "b8f94d846602dcd70911e5d71cecfd420332c0d6ac17e69b7ff33dc61897fbc3"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

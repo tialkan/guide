@@ -60,10 +60,84 @@ pub fn version() -> String {
     "0.0.0".into()
 }
 
-pub fn cargo() -> Command {
+/// `cargo <sub> --locked`: every build, test and package uses exactly the committed Cargo.lock.
+pub fn cargo(sub: &str) -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    c.current_dir(root());
+    c.current_dir(root()).args([sub, "--locked"]);
     c
+}
+
+/// A path to `target` without the home directory in it.
+fn neutral_link(name: &str, target: &Path) -> R<PathBuf> {
+    let id = sha256_bytes(target.display().to_string().as_bytes());
+    let link = std::env::temp_dir().join(format!("guide-{name}-{}", &id[..8]));
+    let _ = std::fs::remove_file(&link);
+    // Fails if the name still exists: a link this user cannot remove is never followed.
+    std::os::unix::fs::symlink(target, &link).ctx(&link.display().to_string())?;
+    Ok(link)
+}
+
+/// `cargo <sub>` for binaries that leave this machine: no home directory, registry or checkout path
+/// in the binary. rustc and the C compilers (aws-lc keeps `__FILE__`) get a prefix map. Crates also
+/// store `CARGO_MANIFEST_DIR` as text (`laravel::embed!`), which no compiler flag rewrites, so cargo
+/// sees the checkout and CARGO_HOME through links outside the home directory.
+///
+/// `--config` rather than `RUSTFLAGS`, which would replace every per-target flag.
+pub fn dist_cargo(sub: &str, triple: &str, rustflags: &[&str]) -> R<Command> {
+    let home = std::env::var("HOME").ctx("HOME")?;
+    let cargo_home = std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{home}/.cargo"));
+    let source_link = neutral_link("kaynak", &root())?;
+    let cargo_link = neutral_link("cargo", Path::new(&cargo_home))?;
+    // The last matching prefix wins.
+    let map: Vec<String> = [
+        (Path::new(&home), "/ev"),
+        (Path::new(&cargo_home), "/cargo"),
+        (&cargo_link, "/cargo"),
+        (&root(), "/guide"),
+        (&source_link, "/guide"),
+        (&target_dir(), "/guide/target"),
+    ]
+    .iter()
+    .map(|(from, to)| format!("prefix-map={}={to}", from.display()))
+    .collect();
+    let flags: Vec<String> = rustflags
+        .iter()
+        .map(|f| f.to_string())
+        .chain(
+            map.iter()
+                .map(|m| format!("--remap-path-{}", m.replacen("prefix-map", "prefix", 1))),
+        )
+        .collect();
+    let cflags: Vec<String> = map.iter().map(|m| format!("-ffile-{m}")).collect();
+    let mut c = cargo(sub);
+    c.arg("--manifest-path")
+        .arg(source_link.join("Cargo.toml"))
+        .arg("--config")
+        .arg(format!(
+            "target.{triple}.rustflags={}",
+            serde_json::to_string(&flags).ctx("rustflags")?
+        ))
+        .env("CARGO_HOME", cargo_link)
+        .env(format!("CFLAGS_{}", triple.replace('-', "_")), cflags.join(" "));
+    Ok(c)
+}
+
+/// Paths of the build machine left in a binary (user name leak, machine-bound build).
+pub fn builder_path(data: &[u8]) -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut needles = vec!["/Users/".to_owned(), root().display().to_string()];
+    if home.len() > 1 {
+        needles.push(format!("{home}/"));
+    }
+    let i = needles
+        .iter()
+        .find_map(|n| data.windows(n.len()).position(|w| w == n.as_bytes()))?;
+    let end = data[i..]
+        .iter()
+        .take(120)
+        .position(|b| !b.is_ascii_graphic())
+        .unwrap_or(120);
+    Some(String::from_utf8_lossy(&data[i..(i + end).min(data.len())]).into_owned())
 }
 
 pub fn show(c: &Command) -> String {
@@ -157,9 +231,10 @@ pub fn tree_digest() -> R<(String, usize)> {
 }
 
 /// Panel files (`resources`, `public`) count whatever their type: they are compiled into the edge.
+/// So does `ops`: the edge package carries it and its scripts run as root.
 fn tree_digest_of(root: &Path) -> R<(String, usize)> {
     let mut lines = vec![];
-    let mut roots: Vec<PathBuf> = ["src", "database", "tests", "crates", "resources", "public"]
+    let mut roots: Vec<PathBuf> = ["src", "database", "tests", "crates", "resources", "public", "ops"]
         .map(PathBuf::from)
         .to_vec();
     roots.retain(|r| root.join(r).exists());
@@ -174,7 +249,7 @@ fn tree_digest_of(root: &Path) -> R<(String, usize)> {
             let s = rel.to_string_lossy();
             let hidden = f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
             let counted = match r.to_str() {
-                Some("resources" | "public") => !hidden,
+                Some("resources" | "public" | "ops") => !hidden,
                 _ => [".rs", ".toml", ".sql", ".json"].iter().any(|e| s.ends_with(e)),
             };
             if s.contains("/target/") || !counted {
@@ -189,6 +264,81 @@ fn tree_digest_of(root: &Path) -> R<(String, usize)> {
         h.update(l.as_bytes());
     }
     Ok((hex::encode(h.finalize()), lines.len()))
+}
+
+pub const TREE_ALGORITHM: &str = "sha256 over sorted path+sha256 of src, crates, tests, database, resources, public, ops, Cargo.*, build.rs (tests/system tree_digest)";
+
+fn git(dir: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> R<Vec<u8>> {
+    let mut c = Command::new("git");
+    c.arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = c.spawn().ctx("git")?;
+    let mut to = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        to.write_all(&stdin.unwrap_or_default())
+    });
+    let out = child.wait_with_output().ctx("git")?;
+    let _ = writer.join();
+    if !out.status.success() {
+        return fail(1, format!("{} → {}", show(&c), out.status));
+    }
+    Ok(out.stdout)
+}
+
+/// Commit whose content the working tree holds byte for byte. `git status` alone is not enough: it
+/// normalises line endings, so a CRLF copy of an LF file looks clean and still changes the package.
+pub fn source_commit(dir: &Path) -> R<String> {
+    let dirty = git(dir, &["status", "--porcelain"], None)?;
+    if !dirty.is_empty() {
+        return fail(
+            1,
+            format!(
+                "git ağacı temiz değil; önce işleyin ya da geri alın:\n{}",
+                String::from_utf8_lossy(&dirty).trim_end()
+            ),
+        );
+    }
+    let list = git(dir, &["ls-files", "-s", "-z"], None)?;
+    let list = String::from_utf8_lossy(&list);
+    // `<mode> <blob> <stage>\t<path>`; only regular files (100644, 100755) have comparable bytes.
+    let files: Vec<(&str, &str)> = list
+        .split('\0')
+        .filter(|l| l.starts_with("100"))
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(meta, path)| Some((meta.split(' ').nth(1)?, path)))
+        .collect();
+    let paths: String = files.iter().map(|(_, p)| format!("{p}\n")).collect();
+    let now = git(
+        dir,
+        &["hash-object", "--no-filters", "--stdin-paths"],
+        Some(paths.into_bytes()),
+    )?;
+    let now = String::from_utf8_lossy(&now);
+    let hashes: Vec<&str> = now.lines().collect();
+    if hashes.len() != files.len() {
+        return fail(1, "git hash-object eksik yanıt verdi");
+    }
+    let differing: Vec<&str> = files
+        .iter()
+        .zip(hashes)
+        .filter(|((blob, _), now)| blob != now)
+        .map(|((_, path), _)| *path)
+        .collect();
+    if !differing.is_empty() {
+        return fail(
+            1,
+            format!(
+                "dosya baytları git içeriğinden farklı (satır sonu olabilir): {}. Dosyayı silip `git checkout -- <dosya>` ile yeniden çıkarın",
+                differing.join(", ")
+            ),
+        );
+    }
+    let head = git(dir, &["rev-parse", "HEAD"], None)?;
+    Ok(String::from_utf8_lossy(&head).trim().to_owned())
 }
 
 pub fn free_bytes(p: &Path) -> Option<u64> {
@@ -347,9 +497,121 @@ mod tests {
             assert_ne!(now.0, last.0, "{path}");
             last = now;
         }
+        // Same tree and value as `tests/system/src/util.rs`: the two copies must not drift.
+        put("ops/install.sh", "a");
+        assert_ne!(digest().0, last.0, "ops/");
+        last = digest();
+        assert_eq!(
+            last.0,
+            "b8f94d846602dcd70911e5d71cecfd420332c0d6ac17e69b7ff33dc61897fbc3"
+        );
         put("public/.DS_Store", "a");
         put("src/notes.md", "a");
         assert_eq!(digest(), last, "neither is part of the build");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn packaging_stops_on_a_line_ending_change_git_status_hides() {
+        let dir = std::env::temp_dir().join(format!("xtask-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "{args:?}: {}", String::from_utf8_lossy(&st.stderr));
+            st.stdout
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join(".gitattributes"), "* text=auto eol=lf\n").unwrap();
+        std::fs::write(dir.join("lisans ş.txt"), "bir\niki\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "ilk"]);
+        let commit = source_commit(&dir).unwrap_or_else(|f| panic!("{}", f.msg));
+        assert_eq!(commit.len(), 40);
+
+        std::fs::write(dir.join("lisans ş.txt"), "bir\r\niki\r\n").unwrap();
+        git(&["add", "."]);
+        assert!(git(&["status", "--porcelain"]).is_empty(), "git farkı gösteriyor");
+        let e = source_commit(&dir).expect_err("satır sonu farkı geçti");
+        assert!(e.code == 1 && e.msg.contains("lisans ş.txt"), "{}", e.msg);
+
+        std::fs::write(dir.join("lisans ş.txt"), "bir\niki\n").unwrap();
+        std::fs::write(dir.join("yeni.rs"), "").unwrap();
+        assert!(source_commit(&dir).err().unwrap().msg.contains("yeni.rs"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn builder_paths_are_found_and_remapped() {
+        assert!(builder_path(b"\0/cargo/registry/src/x.rs\0/guide/src/lib.rs\0").is_none());
+        let found = builder_path(b"\x7fELF\0/Users/biri/.cargo/registry/src/x.rs\0").unwrap();
+        assert_eq!(found, "/Users/biri/.cargo/registry/src/x.rs");
+        assert!(builder_path(format!("a\0{}/src/lib.rs\0", root().display()).as_bytes()).is_some());
+
+        let c = dist_cargo("build", "a-b", &["-C", "x"]).unwrap_or_else(|f| panic!("{}", f.msg));
+        let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..3], ["build", "--locked", "--manifest-path"]);
+        let manifest = Path::new(&args[3]);
+        assert!(
+            builder_path(args[3].as_bytes()).is_none() && manifest.exists(),
+            "{}",
+            args[3]
+        );
+        let flags: Vec<String> = serde_json::from_str(args[5].strip_prefix("target.a-b.rustflags=").unwrap()).unwrap();
+        assert_eq!(flags[..2], ["-C", "x"]);
+        assert!(flags.contains(&format!("--remap-path-prefix={}=/guide", root().display())));
+        let env = |k: &str| {
+            c.get_envs()
+                .find(|(n, _)| *n == k)
+                .unwrap()
+                .1
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert!(env("CFLAGS_a_b").contains(&format!("-ffile-prefix-map={}=/guide", root().display())));
+        assert!(builder_path(env("CARGO_HOME").as_bytes()).is_none());
+    }
+
+    /// CI and xtask must build what Cargo.lock says, with actions that cannot be moved.
+    #[test]
+    fn workflows_pin_actions_and_the_lock_file() {
+        let show = show(&cargo("build"));
+        assert!(show.ends_with("build --locked"), "{show}");
+        let dir = root().join(".github/workflows");
+        let mut uses = 0;
+        for f in list_files(&dir) {
+            let text = std::fs::read_to_string(dir.join(&f)).unwrap();
+            for (i, line) in text.lines().enumerate() {
+                let at = format!("{}:{}: {line}", f.display(), i + 1);
+                let code = line.split(" #").next().unwrap().trim();
+                if let Some((_, action)) = code.split_once("uses: ") {
+                    uses += 1;
+                    let pin = action.split_once('@').map(|(_, p)| p).unwrap_or("");
+                    assert!(pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()), "{at}");
+                }
+                for sub in ["build", "check", "clippy", "install", "run", "test", "tree"] {
+                    if code.contains(&format!("cargo {sub} ")) {
+                        assert!(code.contains("--locked"), "{at}");
+                    }
+                }
+            }
+        }
+        assert!(uses > 0);
+        let alias = std::fs::read_to_string(root().join(".cargo/config.toml")).unwrap();
+        assert!(alias.contains("run -q --locked -p xtask"));
     }
 }

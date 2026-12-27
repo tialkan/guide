@@ -9,11 +9,13 @@
 pub mod admin;
 pub mod agent;
 pub mod cases;
+pub mod compat;
 pub mod desktop_cases;
 pub mod disk;
 pub mod edge;
 pub mod evidence;
 pub mod keystore;
+pub mod load;
 pub mod member;
 pub mod msgcases;
 pub mod opscases;

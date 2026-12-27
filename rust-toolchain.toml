@@ -1,0 +1,6 @@
+# Yerel derleme, CI ve paketler aynı derleyiciyi kullanır; yükseltme ayrı bir değişiklikle yapılır.
+# Paketleme makinesinde çapraz hedefler bu sürüme eklenir: rustup target add <hedef>.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

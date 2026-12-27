@@ -20,32 +20,36 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with: { components: rustfmt }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      # Sürüm ve bileşenler rust-toolchain.toml'dan gelir.
+      - run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: pip install cryptography==46.0.3 && python3 docs/crypto/verify_vectors.py crates/guide-crypto/tests/vectors
 
-  # Edge Linux'a dağıtılır; Linux'a özel kod yollarını macOS işi derlemez.
+  # Edge Linux'a dağıtılır; dosya, fsync, soket ve sinyal davranışı macOS'tan farklıdır. Sunucunun
+  # bütün testleri (tests/guide) bu yüzden burada da koşar.
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked -p guide -p guide-client --all-targets
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked -p guide
       - run: cargo test --locked -p guide-client -p guide-crypto -p guide-contracts -p guide-pki
+      - run: cargo xtask audit:desktop-features
 
   # Testler macOS'ta doğrulandı (Anahtar Zinciri, hdiutil ve masaüstü bağımlılıkları).
-  # Linux'ta yalnız sunucu ve istemci çekirdeği denetlenir (yukarıdaki iş).
+  # Linux'ta sunucu ve istemci çekirdeği sınanır (yukarıdaki iş).
   clippy-test:
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with: { components: clippy }
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace

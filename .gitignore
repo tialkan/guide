@@ -29,6 +29,7 @@ xcuserdata/
 /mobile/android/**/.cxx/
 /mobile/android/local.properties
 /mobile/android/**/jniLibs/
+/mobile/android/app/src/main/assets/LICENSES.txt
 *.so
 *.dylib
 *.a

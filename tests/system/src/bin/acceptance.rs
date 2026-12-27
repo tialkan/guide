@@ -1,4 +1,6 @@
 //! `cargo run -p guide-system --bin acceptance -- --suite local | --case T06 [--case T03 ...] [--report]`
+//! `compat --old-edge .. --old-client .. --new-client ..` and `load --clients 50 --seconds 120` are
+//! separate runs (.github/workflows/uyum.yml), not part of the suite.
 //! `--report [<runDir>]` alone prints the latest (or given) run summary and results.json path.
 
 use guide_system::cases::{ALL, run_case};
@@ -12,6 +14,11 @@ fn main() {
         .expect("runtime");
     if args.first().map(String::as_str) == Some("agent") {
         std::process::exit(rt.block_on(guide_system::agent::main(&args[1..])));
+    }
+    match args.first().map(String::as_str) {
+        Some("compat") => std::process::exit(rt.block_on(guide_system::compat::main(&args[1..]))),
+        Some("load") => std::process::exit(rt.block_on(guide_system::load::main(&args[1..]))),
+        _ => {}
     }
     let mut cases: Vec<String> = vec![];
     let mut report = false;

@@ -8,7 +8,8 @@ mimari ve en düşük işletim sistemi sürümleri: [../release/platforms.md](..
 İlk açılışta her platformda aynı akış izlenir ([../desktop/desktop.md](../desktop/desktop.md)):
 1. Kurum adresini (`https://guide.kurum.local:8443`) ve kurum CA dosyasını (`ca.crt`, BT'den) girin.
 2. Kayıt kodunu ve parolanızı girin.
-3. Ekranda görünen cihaz parmak izini yöneticiye ayrı bir kanaldan (telefon veya yüz yüze) okuyun.
+3. Ekranda görünen cihaz parmak izini yöneticiye ayrı bir kanaldan (telefon veya yüz yüze) okuyun. Yönetici duyduğu izi panele yazar;
+   panel izin yalnız kısaltılmış halini gösterir. Büyük ve küçük harf, tire ve alt çizgi önemlidir. 0.1.1 sunucusunda iz boşluksuz yazılır.
 4. Yönetici onaylayınca sertifika otomatik kurulur.
 
 ## macOS (arm64, macOS 11+)

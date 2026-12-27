@@ -16,13 +16,14 @@
 - edge-2'ye aynı sürümün paketi [install.md](install.md) §1–§4'e göre kurulur (`install.sh --no-start`).
 - `GUIDE_NODE_ID=edge-2` yazılır; aynı `APP_URL`, sunucu sertifikası, ara CA, `audit.key`, `APP_KEY`
   ve `backup.key` kullanılır.
-- Saat eşitlemesi doğrulanır (`timedatectl`; fark < 1 sn).
+  `install.sh` edge-2'de yeni anahtarlar üretir; edge-1'inkiler onların üzerine yazılır.
+- Saat eşitlemesi doğrulanır (`timedatectl`; fark < 1 sn). Kurum NTP ayarı: [install.md](install.md#saat).
 
 1. **Yeni işlemleri durdur:** Kullanıcılara bakım bildirimi yapılır. Dışarıdan yeni bağlantı
    kesilir: `sudo nft add rule inet filter input tcp dport 8443 drop`. Güvenlik duvarında yalnız
    yönetici ağı açık bırakılır.
 2. **Etkin yazıcıyı devreden çıkar ve doğrula:**
-   - `sudo systemctl disable --now guide-disk-alarm.timer guide-checkpoint.timer guide-audit-export.timer guide-edge` çalıştırılır.
+   - `sudo systemctl disable --now guide-disk-alarm.timer guide-checkpoint.timer guide-audit-export.timer guide-backup.timer guide-edge` çalıştırılır.
    - `journalctl -u guide-edge -n 3` çıktısında "WAL kırpıldı" görülür.
    - `fuser /var/lib/guide/guide.sqlite` boş dönmelidir.
    - Son bir kontrol noktası alınır: `ge audit:checkpoint`. Ardından `ge audit:verify` çalıştırılır.
@@ -38,7 +39,7 @@
    - B: edge-1 kapatılır (`poweroff`). NVMe edge-2'ye takılır; `findmnt /var/lib/guide` ile doğrulanır.
 4. **Ayar, kimlik, güven zinciri, saat, süre ve denetim sürekliliğini doğrula** (edge-2):
    ```sh
-   sudo systemctl enable --now guide-edge guide-disk-alarm.timer guide-checkpoint.timer   # kullanılıyorsa guide-audit-export.timer da
+   sudo systemctl enable --now guide-edge guide-disk-alarm.timer guide-checkpoint.timer   # kullanılıyorsa guide-audit-export.timer ve guide-backup.timer da
    ge audit:verify --checkpoint /media/usb/checkpoints/<son>.json    # zincir kesintisiz
    curl -fsS --cacert /var/lib/guide/pki/ca.crt --resolve guide.kurum.local:8443:<edge-2-ip> https://guide.kurum.local:8443/api/v1/health/ready
    ```
@@ -55,7 +56,7 @@
 ## Beklenmeyen ana düğüm kaybı
 
 Güncel bir kopya yoksa **kayıpsız geçiş iddia edilmez**. Son yönetim yedeğinden
-([backup-restore.md](backup-restore.md)) geri yüklenir. Yedekten sonra açılan aktarımlar
+([backup-restore.md](backup-restore.md#boş-piden-geri-dönüş)) geri yüklenir. Yedekten sonra açılan aktarımlar
 `RESTORED_WITHOUT_DATA` olur. Kayıp aralık, dış kontrol noktasına karşı `audit:verify` ile görünür kalır.
 
 ## Kanıt

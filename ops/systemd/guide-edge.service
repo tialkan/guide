@@ -8,7 +8,7 @@ Wants=network-online.target
 # Veri diski bağlı değilse başlama (SD karta sessizce yazma yok).
 RequiresMountsFor=/var/lib/guide
 ConditionPathIsMountPoint=/var/lib/guide
-# Sınırlı tekrar: 10 dakikada en çok 5 başlatma, sonra başarısız kalır (alarm). [Unit] anahtarıdır.
+# Sınırlı tekrar: 10 dakikada en çok 5 başlatma, sonra başarısız kalır. [Unit] anahtarıdır.
 StartLimitIntervalSec=600
 StartLimitBurst=5
 

@@ -1,0 +1,22 @@
+[Unit]
+Description=GUIDE yönetim yedeğinin düğüm dışına yazılması (ops/backup.sh)
+# Requires DEĞİL: durdurulmuş ya da devre dışı edge'i yeniden başlatırdı. Durmuş düğüm eski veriyi yedeklemez.
+Requisite=guide-edge.service
+After=guide-edge.service
+# Hedef ayrı bir bağlama olmalı (NFS/SMB/ayrı disk). Bağlı değilse başlatma isteği hata verir ve
+# journald'a düşer (Assert…, Condition… değil). Birim `systemctl --failed` listesine girmez.
+RequiresMountsFor=/mnt/guide-backup
+AssertPathIsMountPoint=/mnt/guide-backup
+
+[Service]
+Type=oneshot
+# Betik root başlar, her işi runuser ile `guide` olarak yapar.
+WorkingDirectory=/var/lib/guide
+ExecStart=/opt/guide/current/ops/backup.sh --out-dir /mnt/guide-backup --keep 14
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/guide /mnt/guide-backup
+ProtectHome=yes
+PrivateTmp=yes
+SyslogIdentifier=guide-backup

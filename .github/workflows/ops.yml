@@ -3,9 +3,9 @@ name: ops
 # ops/ betikleri gerçek systemd üzerinde: kurulum, yükseltme, geri alma, yedek, kaldırma.
 on:
   push:
-    paths: ["ops/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", ".github/workflows/ops.yml"]
+    paths: ["ops/**", "docs/ops/**", "crates/**", "tests/field/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", "rust-toolchain.toml", ".github/workflows/ops.yml"]
   pull_request:
-    paths: ["ops/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", ".github/workflows/ops.yml"]
+    paths: ["ops/**", "docs/ops/**", "crates/**", "tests/field/**", "tests/ops/**", "src/**", "database/**", "Cargo.*", "rust-toolchain.toml", ".github/workflows/ops.yml"]
 
 permissions:
   contents: read
@@ -19,18 +19,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
       - run: for f in $(git ls-files '*.sh'); do bash -n "$f"; done
       - run: shellcheck --severity=error $(git ls-files 'ops/*.sh' 'tests/ops/*.sh')
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # Sürüm ve bileşenler rust-toolchain.toml'dan gelir.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Edge'i bu kaynaktan derle ve paketle
         run: |
           cargo build --release --locked -p guide --bin guide-edge
+          cargo build --locked -p guide-field
           p=guide-edge_kaynak_amd64
           mkdir -p "$p/bin"
           cp target/release/guide-edge "$p/bin/"
           cp -a ops "$p/ops"
           printf '{\n  "version": "0.0.0",\n  "arch": "amd64"\n}\n' > "$p/VERSION.json"
           tar czf "$p.tar.gz" "$p"
-      - run: sudo KABUL=evet bash tests/ops/kurulum.sh guide-edge_kaynak_amd64.tar.gz
+      - run: bash tests/ops/deneme.sh guide-edge_kaynak_amd64.tar.gz
+      - run: sudo KABUL=evet SAHA=$PWD/target/debug/field bash tests/ops/kurulum.sh guide-edge_kaynak_amd64.tar.gz

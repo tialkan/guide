@@ -41,10 +41,10 @@ fn need_target(target: &str) -> R<()> {
     }
 }
 
-fn build_lib(target: &str, o: &Opts, env: &[(String, String)]) -> R<PathBuf> {
+fn build_lib(target: &str, o: &Opts, env: &[(String, String)], rustflags: &[&str]) -> R<PathBuf> {
     need_target(target)?;
-    let mut c = cargo();
-    c.args(["build", "-p", CRATE, "--lib", "--target", target]);
+    let mut c = dist_cargo("build", target, rustflags)?;
+    c.args(["-p", CRATE, "--lib", "--target", target]);
     if o.profile == "release" {
         c.arg("--release");
     }
@@ -60,16 +60,15 @@ fn build_lib(target: &str, o: &Opts, env: &[(String, String)]) -> R<PathBuf> {
 /// Host cdylib (bindgen library mode reads the UniFFI metadata from it) → generated sources.
 fn bindings(language: &str, out: &Path) -> R<()> {
     run({
-        let mut c = cargo();
-        c.args(["build", "-p", CRATE, "--lib"]);
+        let mut c = cargo("build");
+        c.args(["-p", CRATE, "--lib"]);
         c
     })?;
     let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
     let lib = target_dir().join("debug").join(format!("lib{LIB}.{ext}"));
     std::fs::create_dir_all(out).ctx("çıktı dizini")?;
-    let mut c = cargo();
+    let mut c = cargo("run");
     c.args([
-        "run",
         "-q",
         "-p",
         CRATE,
@@ -116,7 +115,7 @@ pub fn ios(args: &[String]) -> R<()> {
     let mut xc = Command::new("xcodebuild");
     xc.arg("-create-xcframework");
     for t in IOS_TARGETS {
-        let dir = build_lib(t, &o, &[])?;
+        let dir = build_lib(t, &o, &[], &[])?;
         xc.arg("-library").arg(dir.join(format!("lib{LIB}.a")));
         xc.arg("-headers").arg(&headers);
     }
@@ -189,19 +188,22 @@ pub fn android(args: &[String]) -> R<()> {
             ),
             (format!("CC_{key}"), cc.display().to_string()),
             (format!("AR_{key}"), bin.join("llvm-ar").display().to_string()),
-            // 16 KB page-size devices (Android 15+, Play requirement for targetSdk 35+).
-            (
-                format!("CARGO_TARGET_{}_RUSTFLAGS", key.to_uppercase()),
-                "-C link-arg=-Wl,-z,max-page-size=16384".into(),
-            ),
         ];
-        let dir = build_lib(target, &o, &env)?;
+        // 16 KB page-size devices (Android 15+, Play requirement for targetSdk 35+).
+        let dir = build_lib(target, &o, &env, &["-C", "link-arg=-Wl,-z,max-page-size=16384"])?;
         let dest = app.join("jniLibs").join(abi);
         std::fs::create_dir_all(&dest).ctx("jniLibs")?;
         std::fs::copy(dir.join(format!("lib{LIB}.so")), dest.join(format!("lib{LIB}.so"))).ctx(".so")?;
     }
     bindings("kotlin", &app.join("java"))?;
     fix_kotlin_message(&app.join("java/uniffi").join(LIB).join(format!("{LIB}.kt")))?;
+    // The APK carries the licence notices as an asset (NOTICE.md, tedarik-5).
+    let work = target_dir().join("mobile/android");
+    crate::pkg::android_licences(&work)?;
+    let assets = app.join("assets");
+    std::fs::create_dir_all(&assets).ctx("assets")?;
+    let file = crate::pkg::COMBINED;
+    std::fs::copy(work.join("LICENSES").join(file), assets.join(file)).ctx(file)?;
     println!("mobile:android tamam ({}): {}", o.profile, app.display());
     Ok(())
 }
