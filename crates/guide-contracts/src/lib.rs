@@ -1191,4 +1191,8 @@ pub struct LdapSyncReport {
     pub provisioned: u32,
     pub disabled: u32,
     pub role_changes: u32,
+    /// Entries of the member list without a readable identity, name or group. Above 0, accounts
+    /// missing from the list were left open.
+    #[serde(default)]
+    pub unreadable: u32,
 }

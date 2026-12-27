@@ -114,6 +114,8 @@ Loglar dosya içeriği, parola, belirteç veya anahtar içermez ([data-inventory
 - Aynı anda tek eşitleme çalışır. Süren varken ikinci istek 409 `ldap_sync_running` alır; bitmesini bekleyin.
 
 ## Yönetici parolası
+- Grubun bir üyesinin kimliği, adı ya da grubu okunamıyorsa (servis hesabının okuma izni eksik) o eşitlemede listede görünmeyen hesaplar **kapatılmaz**. Panel
+  "Bazı grup üyelerinin bilgisi okunamadı" der, `ldap` ölçümünde son hata `ldap_sync_incomplete` olur. İzni düzeltip yeniden eşitleyin. Dizinde kapalı görünen hesap yine kapanır.
 
 Tek yönetici parolasını yitirirse düğümün konsolundan yenisi verilir (0.1.2 ve sonrası): `ge admin:set-password --username admin`.
 Komut parolayı sorar, işlemi denetim izine yazar ve o yöneticinin açık oturumlarını kapatır. Dizin hesabının parolası dizinde değişir.
