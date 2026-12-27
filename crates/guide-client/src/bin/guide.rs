@@ -174,6 +174,8 @@ enum ChatCmd {
     },
     /// Gruptan ayrıl.
     Leave { conversation: String },
+    /// Okunamayan yerel mesaj deposunu kurtar: okunabilen kayıtlar kalır, bozuk dosya saklanır.
+    Recover,
 }
 
 fn read_password(prompt: &str) -> std::io::Result<String> {
@@ -976,6 +978,21 @@ async fn chat(g: &Guide, out: &Out, cmd: ChatCmd) -> Result<(), ClientError> {
             let conv = resolve_conv(g, &conversation).await?;
             g.leave_conversation(conv).await?;
             out.emit(json!({"left": conv}), || "Konuşmadan ayrıldınız".into());
+        }
+        ChatCmd::Recover => {
+            let r = g.recover_local_store().await?;
+            out.emit(
+                json!({"kept": r.kept, "skipped": r.skipped, "savedAs": r.saved_as}),
+                || match &r.saved_as {
+                    None => "Yerel mesaj deposu sağlam. Hiçbir şey değişmedi.".into(),
+                    Some(p) => format!(
+                        "{} kayıt kurtarıldı, {} kayıt okunamadı. Eski dosya burada duruyor: {}",
+                        r.kept,
+                        r.skipped,
+                        p.display()
+                    ),
+                },
+            );
         }
     }
     Ok(())

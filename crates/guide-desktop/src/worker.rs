@@ -592,7 +592,7 @@ async fn refresh(g: &Guide, o: &Out) {
             let journal = g.received().unwrap_or_default();
             o.emit(Evt::Lists { inbox, outbox, journal });
             if let Ok(st) = g.local_state() {
-                o.emit(Evt::TransferMeta(st.transfers.into_values().collect()));
+                o.emit(Evt::TransferMeta(st.transfers.values().cloned().collect()));
             }
         }
         (Err(e), _) | (_, Err(e)) => o.err(&e),

@@ -342,6 +342,25 @@ async fn the_journal_forgets_the_name_of_a_delivered_file() {
     assert_eq!(l[0].file_hash, Some("ab".repeat(32)));
 }
 
+#[tokio::test]
+async fn a_damaged_store_is_recovered_on_request_and_wiped_with_its_copies() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let path = g.profile.local_store_path();
+    let sent = |name: &str| TransferMeta::new(Uuid::new_v4(), LocalDirection::Out, name.into(), now_rfc3339());
+    g.record_transfer(sent("a")).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, [b"bozuk\n", &good[..]].concat()).unwrap();
+    assert_eq!(g.local_state().unwrap_err().code(), "LOCAL_STORE");
+    let r = g.recover_local_store().await.unwrap();
+    assert_eq!((r.kept, r.skipped), (1, 1));
+    assert_eq!(g.local_state().unwrap().transfers.len(), 1);
+    let copy = r.saved_as.unwrap();
+    assert!(copy.exists());
+    g.wipe_local_messages(false).await.unwrap();
+    assert!(!copy.exists() && g.local_state().unwrap().transfers.is_empty());
+}
+
 fn names_in(dir: &Path) -> Vec<String> {
     let mut v: Vec<_> = std::fs::read_dir(dir)
         .unwrap()

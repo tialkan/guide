@@ -424,7 +424,7 @@ impl GuideCore {
         self.run(|i| async move {
             let g = i.live().await?;
             let (inbox, outbox) = (g.inbox().await?, g.outbox().await?);
-            let meta = g.local_state().map(|s| s.transfers).unwrap_or_default();
+            let meta = g.local_state().map(|s| s.transfers.clone()).unwrap_or_default();
             let map = |v: Vec<_>, d| {
                 v.into_iter()
                     .map(|t: guide_contracts::TransferView| {

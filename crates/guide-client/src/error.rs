@@ -53,6 +53,10 @@ pub enum ClientError {
     KeyStoreUnavailable(String),
     #[error("anahtar deposu hatası: {0}")]
     KeyStore(String),
+    /// The encrypted message store has unreadable records or lost its key. Nothing is repaired
+    /// without the user's word (`Guide::recover_local_store`).
+    #[error("yerel mesaj deposu okunamıyor: {0}")]
+    LocalStore(String),
     #[error("TLS yapılandırma hatası: {0}")]
     Tls(String),
     /// The device certificate (or the issuing CA above it) is past its end: the edge refuses the
@@ -211,6 +215,9 @@ impl ClientError {
             Self::Profile(_) => "Profili `guide init --edge <adres> --ca <yol>` ile kurun.",
             Self::KeyStoreUnavailable(_) => KEYSTORE_HELP,
             Self::KeyStore(_) => "Anahtar deposuna erişilemedi. Anahtar Zinciri erişim iznini kontrol edin.",
+            Self::LocalStore(_) => {
+                "`guide chat recover` okunabilen mesajları geri getirir ve bozuk dosyayı kenarda saklar. Bu arada gelen mesajlar sunucuda bekler."
+            }
             Self::Tls(_) => "CA dosyasını ve cihaz sertifikasını kontrol edin (`guide import-cert`).",
             Self::CertExpired => {
                 "Cihaz sertifikasının süresi doldu. Yöneticinizden yeni kayıt kodu isteyin ve `guide enroll --reenroll` ile cihazı yeniden kaydedin."
@@ -280,6 +287,9 @@ impl ClientError {
             Self::ProfileInUse => {
                 "Bu profili kullanan diğer GUIDE penceresini ya da komut satırı aracını kapatın; uygulama kendiliğinden devam eder."
             }
+            Self::LocalStore(_) => {
+                "Bu cihazdaki mesaj geçmişinin bir kısmı okunamıyor. Yeni mesajlar sunucuda bekliyor. Yöneticinize haber verin."
+            }
             Self::State(_) => "Aktarım bu işlem için uygun durumda değil. Listeyi yenileyin.",
             _ => return None,
         })
@@ -293,6 +303,7 @@ impl ClientError {
             Self::Profile(_) => "PROFILE".into(),
             Self::KeyStoreUnavailable(_) => "KEYSTORE_UNAVAILABLE".into(),
             Self::KeyStore(_) => "KEYSTORE".into(),
+            Self::LocalStore(_) => "LOCAL_STORE".into(),
             Self::Tls(_) => "TLS".into(),
             Self::CertExpired => "CERT_EXPIRED".into(),
             Self::TooLarge { .. } => "TOO_LARGE".into(),
@@ -421,6 +432,7 @@ mod tests {
             ClientError::Profile("x".into()),
             ClientError::KeyStoreUnavailable("x".into()),
             ClientError::KeyStore("x".into()),
+            ClientError::LocalStore("x".into()),
             ClientError::Tls("x".into()),
             ClientError::CertExpired,
             ClientError::TrustRequired(vec![]),

@@ -19,7 +19,8 @@ use crate::keystore::{
     ITEM_TLS_CSR_NEXT, ITEM_TLS_KEY, ITEM_TLS_KEY_NEXT, KeyStore,
 };
 use crate::localstore::{
-    LocalDirection, LocalRecord, LocalState, LocalStore, ReceiptCheck, SenderTrust, StoredMessage, TransferMeta, later,
+    LocalDirection, LocalRecord, LocalState, LocalStore, ReceiptCheck, Recovery, SenderTrust, StoredMessage,
+    TransferMeta, later, set_aside_copies,
 };
 use crate::messaging::{self, Approvals, Me, Peers, SyncReport};
 use crate::profile::{Config, Profile, TrustDecision, TrustStatus, TrustStore};
@@ -2572,6 +2573,15 @@ impl Guide {
         Ok(s)
     }
 
+    /// Bring the local store back after [`ClientError::LocalStore`], when the user asks for it: the
+    /// readable records stay, the damaged file is kept next to the store.
+    pub async fn recover_local_store(&self) -> Result<Recovery> {
+        let _messages = self.msg_lock.lock().await;
+        let mut open = self.local.lock().unwrap_or_else(|p| p.into_inner());
+        *open = None;
+        LocalStore::recover(&self.profile.local_store_path(), &*self.store)
+    }
+
     /// Erase the message history and transfer records of this device. The key goes first: whatever
     /// a failure (or the storage hardware) leaves of the files is unreadable from then on. Confirmed
     /// devices stay unless `forget_devices`. Nothing changes on the edge, and unfinished transfers
@@ -2587,6 +2597,7 @@ impl Guide {
             self.profile.cursors_path(),
             self.profile.journal_path(),
         ];
+        files.extend(set_aside_copies(&self.profile.local_store_path()));
         if forget_devices {
             files.extend([self.profile.trust_path(), self.profile.peers_path()]);
         }
@@ -2609,7 +2620,7 @@ impl Guide {
         Ok(self.local_state()?.failed.len())
     }
 
-    pub fn local_state(&self) -> Result<LocalState> {
+    pub fn local_state(&self) -> Result<Arc<LocalState>> {
         self.local_store()?.load()
     }
 
@@ -2619,7 +2630,7 @@ impl Guide {
 
     /// Change the stored record of a transfer; without one nothing happens.
     fn update_transfer(&self, id: Uuid, change: impl FnOnce(&mut TransferMeta)) -> Result<()> {
-        match self.local_state()?.transfers.remove(&id) {
+        match self.local_state()?.transfers.get(&id).cloned() {
             Some(mut m) => {
                 change(&mut m);
                 self.record_transfer(m)
@@ -2634,7 +2645,7 @@ impl Guide {
         new: impl FnOnce() -> TransferMeta,
         change: impl FnOnce(&mut TransferMeta),
     ) -> Result<()> {
-        let mut m = self.local_state()?.transfers.remove(&id).unwrap_or_else(new);
+        let mut m = self.local_state()?.transfers.get(&id).cloned().unwrap_or_else(new);
         change(&mut m);
         self.record_transfer(m)
     }

@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::api::{ApiClient, DeviceKeysView, MessageBatch};
 use crate::error::{ClientError, PendingTrust, Result};
 use crate::fsutil::{now_rfc3339, write_atomic};
-use crate::localstore::{LocalRecord, LocalState, LocalStore, SenderTrust, StoredMessage};
+use crate::localstore::{LocalRecord, LocalStore, SenderTrust, StoredMessage};
 use crate::profile::{TrustStatus, TrustStore};
 
 /// The edge calls messaging needs (implemented by [`ApiClient`]; faked in tests).
@@ -448,7 +448,7 @@ pub async fn ingest<A: MessageApi>(
         });
     }
     let views = batch.messages;
-    let st: LocalState = local.load()?;
+    let st = local.load()?;
     let trust = TrustStore::load(trust_path)?;
     let mut recs = vec![];
     let mut ack = vec![];
@@ -553,6 +553,8 @@ pub async fn ingest<A: MessageApi>(
             }
         }
     }
+    // The store changes its copy in place when nobody else holds it.
+    drop(st);
     // Durable before ack: a crash here re-delivers, never loses.
     local.append(&recs)?;
     if !ack.is_empty() {

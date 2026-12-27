@@ -5,7 +5,13 @@
 //! `base64url(nonce[12] || AES-256-GCM(key, nonce, JSON(record), aad="guide.local.v1"))`.
 //! The 32-byte key lives only in the OS-protected KeyStore (item `local-store-key`).
 //! One fsynced write per batch; a torn last line (crash mid-write) is ignored on load and cut off
-//! before the next append.
+//! before the next append. A complete last line that cannot be decrypted is cut off then as well,
+//! after a copy of the whole file was put aside. Damage anywhere else stops the store until
+//! [`LocalStore::recover`] is called: it is never repaired silently, because it may be tampering.
+//!
+//! The folded state stays in memory while the store is open, in plain text, so that a new message
+//! does not decrypt the whole history again. It is valid as long as the file keeps its identity,
+//! length and modification time.
 //!
 //! State changes (read marks, delivery counts, conversation views) add lines, so opening the store
 //! rewrites it once enough lines are superseded: the folded state is sealed again under fresh
@@ -13,10 +19,10 @@
 //! Appends and the rewrite exclude each other through `local.enc.lock`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -25,8 +31,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ClientError, Result};
-use crate::fsutil::{open_private_rw, parse_rfc3339, write_atomic};
+use crate::fsutil::{create_private, fsync_dir, open_private_rw, parse_rfc3339, write_atomic};
 use crate::keystore::{ITEM_LOCAL_STORE, KeyStore};
+use crate::publish::identity_of;
 
 const AAD: &[u8] = b"guide.local.v1";
 
@@ -320,6 +327,44 @@ impl LocalState {
 pub struct LocalStore {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
+    cache: Mutex<Option<Cache>>,
+    /// Lines decrypted so far.
+    #[cfg(test)]
+    opened: std::sync::atomic::AtomicUsize,
+}
+
+/// The folded file as it was when it looked like `stamp`.
+struct Cache {
+    stamp: Stamp,
+    state: Arc<LocalState>,
+}
+
+/// Changes whenever another process appends to the file or replaces it.
+#[derive(Debug, Clone, PartialEq)]
+struct Stamp {
+    identity: Option<(u64, u64)>,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn stamp(f: &std::fs::File) -> std::io::Result<Stamp> {
+    let m = f.metadata()?;
+    Ok(Stamp {
+        identity: identity_of(f),
+        len: m.len(),
+        modified: m.modified().ok(),
+    })
+}
+
+/// What [`LocalStore::recover`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovery {
+    /// Records that are in the store now.
+    pub kept: usize,
+    /// Records that could not be read.
+    pub skipped: usize,
+    /// Where the damaged file was put. `None`: nothing was damaged and nothing changed.
+    pub saved_as: Option<PathBuf>,
 }
 
 /// Two `Guide`s in one process may share a store (a session being replaced), and not every
@@ -346,6 +391,51 @@ impl std::fmt::Debug for LocalStore {
 
 fn b64(b: &[u8]) -> String {
     guide_crypto::b64(b)
+}
+
+fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    data.strip_suffix(b"\n").unwrap_or(data).split(|b| *b == b'\n')
+}
+
+/// Copies of damaged stores next to `path` (`local.enc.bozuk-<time>`).
+pub(crate) fn set_aside_copies(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return vec![];
+    };
+    let prefix = format!("{name}.bozuk-");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Write `data`, the content of a damaged store, durably to a new file next to it.
+fn set_aside(path: &Path, data: &[u8]) -> Result<PathBuf> {
+    let now = time::OffsetDateTime::now_utc();
+    let format = time::macros::format_description!("[year][month][day]-[hour][minute][second]");
+    let day = now.format(format).map_err(|e| ClientError::Other(e.to_string()))?;
+    for k in 0..1000 {
+        let mut name = path.to_owned().into_os_string();
+        name.push(format!(".bozuk-{day}"));
+        if k > 0 {
+            name.push(format!("-{k}"));
+        }
+        let to = PathBuf::from(name);
+        let mut f = match create_private(&to) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            r => r?,
+        };
+        if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&to);
+            return Err(e.into());
+        }
+        fsync_dir(path.parent().unwrap_or(Path::new(".")))?;
+        return Ok(to);
+    }
+    Err(ClientError::Other("bozuk yerel depo kenara kopyalanamadı".into()))
 }
 
 /// Length up to and including the last newline: anything after it is a torn write.
@@ -377,14 +467,9 @@ impl LocalStore {
             None => {
                 if path.exists() {
                     // Never silently replace the key of existing data.
-                    return Err(ClientError::KeyStore(
-                        "yerel mesaj deposunun anahtarı anahtar deposunda yok".into(),
-                    ));
+                    return Err(ClientError::LocalStore("anahtarı anahtar deposunda yok".into()));
                 }
-                let mut a = Zeroizing::new([0u8; 32]);
-                getrandom::fill(&mut a[..]).map_err(|e| ClientError::Other(e.to_string()))?;
-                store.put(ITEM_LOCAL_STORE, &a[..])?;
-                a
+                Self::new_key(store)?
             }
         };
         let store = Self::with_key(path, key);
@@ -393,8 +478,68 @@ impl LocalStore {
         Ok(store)
     }
 
+    fn new_key(store: &dyn KeyStore) -> Result<Zeroizing<[u8; 32]>> {
+        let mut a = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut a[..]).map_err(|e| ClientError::Other(e.to_string()))?;
+        store.put(ITEM_LOCAL_STORE, &a[..])?;
+        Ok(a)
+    }
+
     pub fn with_key(path: PathBuf, key: Zeroizing<[u8; 32]>) -> Self {
-        Self { path, key }
+        Self {
+            path,
+            key,
+            cache: Mutex::default(),
+            #[cfg(test)]
+            opened: Default::default(),
+        }
+    }
+
+    /// Bring a store back that [`load`](Self::load) refuses. Only on the user's explicit request.
+    /// The damaged file is put aside as it is; the records that can still be read stay in the
+    /// store. Without its key none can, and the store starts empty under a new one. A key store
+    /// that cannot be reached is an error, never a missing key. No other `LocalStore` of this file
+    /// should be in use.
+    pub fn recover(path: &Path, store: &dyn KeyStore) -> Result<Recovery> {
+        let key = store.get(ITEM_LOCAL_STORE)?;
+        let known = key.as_ref().and_then(|k| <[u8; 32]>::try_from(&k[..]).ok());
+        // Without a usable key every line counts as unreadable, whatever this one is.
+        let old = Self::with_key(path.to_owned(), Zeroizing::new(known.unwrap_or_default()));
+        let _io = IO.lock().unwrap_or_else(|p| p.into_inner());
+        let _file = old.lock_file()?;
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.into()),
+        };
+        // What follows the last newline is a write that never finished, not a record.
+        let whole = &data[..data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)];
+        let (good, bad): (Vec<&[u8]>, Vec<&[u8]>) = lines(whole)
+            .filter(|l| !l.trim_ascii().is_empty())
+            .partition(|l| known.is_some() && old.open_line(l).is_ok());
+        let mut done = Recovery {
+            kept: good.len(),
+            skipped: bad.len(),
+            saved_as: None,
+        };
+        if known.is_some() && bad.is_empty() {
+            return Ok(done);
+        }
+        if !data.is_empty() {
+            done.saved_as = Some(set_aside(path, &data)?);
+        }
+        let mut kept = good.join(&b'\n');
+        if !kept.is_empty() {
+            kept.push(b'\n');
+        }
+        // The file first: a new key never meets records of the old one.
+        if path.exists() {
+            write_atomic(path, &kept)?;
+        }
+        if known.is_none() {
+            Self::new_key(store)?;
+        }
+        Ok(done)
     }
 
     pub fn path(&self) -> &Path {
@@ -415,7 +560,11 @@ impl LocalStore {
         Ok(b64(&out))
     }
 
-    fn open_line(&self, line: &str) -> Result<LocalRecord> {
+    /// `Decode`: the line was written with this key but holds something this version does not know.
+    fn open_line(&self, line: &[u8]) -> Result<LocalRecord> {
+        #[cfg(test)]
+        self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let line = std::str::from_utf8(line).map_err(|_| guide_crypto::CryptoError::Base64)?;
         let raw = guide_crypto::unb64(line.trim())?;
         if raw.len() < 12 + 16 {
             return Err(ClientError::Crypto(guide_crypto::CryptoError::Length));
@@ -448,24 +597,65 @@ impl LocalStore {
         }
         let _io = IO.lock().unwrap_or_else(|p| p.into_inner());
         let _file = self.lock_file()?;
-        let mut o = OpenOptions::new();
-        o.read(true).append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&self.path)?;
-        let len = f.metadata()?.len();
-        let keep = complete_len(&mut f, len)?;
-        if keep < len {
+        // Not in append mode: Windows does not let such a handle cut the file.
+        let mut f = open_private_rw(&self.path)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let before = stamp(&f)?;
+        // Until the write is through, nothing is known about the file.
+        let known = match cache.take() {
+            Some(c) if c.stamp == before => Some(c.state),
+            _ if before.len == 0 => Some(Arc::default()),
+            _ => None,
+        };
+        let mut keep = complete_len(&mut f, before.len)?;
+        if keep < before.len {
             f.set_len(keep)?;
         }
+        let good = self.without_bad_last_line(&mut f, keep)?;
+        if good < keep {
+            f.set_len(good)?;
+            keep = good;
+        }
+        f.seek(SeekFrom::Start(keep))?;
         if let Err(e) = f.write_all(buf.as_bytes()).and_then(|()| f.sync_data()) {
             let _ = f.set_len(keep);
             return Err(e.into());
         }
+        if let Some(mut state) = known {
+            let st = Arc::make_mut(&mut state);
+            for r in recs {
+                st.apply(r.clone());
+            }
+            *cache = Some(Cache {
+                stamp: stamp(&f)?,
+                state,
+            });
+        }
         Ok(())
+    }
+
+    /// Where the next record goes in a file of `len` bytes that ends in a newline: before the last
+    /// line if that one is damaged, which would make the store unreadable once it is in the
+    /// middle. The file as it is gets copied aside first.
+    fn without_bad_last_line(&self, f: &mut std::fs::File, len: u64) -> Result<u64> {
+        let start = complete_len(f, len.saturating_sub(1))?;
+        let mut line = vec![0u8; (len - start) as usize];
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut line)?;
+        match self.open_line(&line) {
+            _ if line.trim_ascii().is_empty() => return Ok(len),
+            Ok(_) => return Ok(len),
+            // Written by a newer version: neither damaged nor to be buried under older records.
+            Err(ClientError::Decode(e)) => return Err(ClientError::LocalStore(e)),
+            Err(_) => {}
+        }
+        let mut data = vec![0u8; len as usize];
+        f.seek(SeekFrom::Start(0))?;
+        f.read_exact(&mut data)?;
+        // More damage, or another key altogether: that is for `recover`.
+        self.fold(&data)?;
+        set_aside(&self.path, &data)?;
+        Ok(start)
     }
 
     /// Exclude other processes. `None` where the platform has no file locks. A separate file,
@@ -476,41 +666,54 @@ impl LocalStore {
         let f = open_private_rw(Path::new(&name))?;
         match f.lock() {
             Ok(()) => Ok(Some(f)),
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Load and fold every record. A damaged last line (torn write) is skipped; damage
-    /// anywhere else is reported, never ignored.
-    pub fn load(&self) -> Result<LocalState> {
+    /// Every record, folded. A damaged last line (torn write) is skipped; damage anywhere else is
+    /// reported, never ignored. The file is only read when it changed since the last time.
+    pub fn load(&self) -> Result<Arc<LocalState>> {
         let _io = IO.lock().unwrap_or_else(|p| p.into_inner());
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => Ok(self.fold(&text)?.state),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LocalState::default()),
-            Err(e) => Err(e.into()),
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut f = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                *cache = None;
+                return Ok(Arc::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // Taken before reading: what another process adds meanwhile makes the next load read again.
+        let now = stamp(&f)?;
+        if let Some(c) = cache.as_ref().filter(|c| c.stamp == now) {
+            return Ok(c.state.clone());
         }
+        *cache = None;
+        let mut data = vec![];
+        f.read_to_end(&mut data)?;
+        let state = Arc::new(self.fold(&data)?.state);
+        *cache = Some(Cache {
+            stamp: now,
+            state: state.clone(),
+        });
+        Ok(state)
     }
 
-    fn fold(&self, text: &str) -> Result<Folded> {
+    fn fold(&self, data: &[u8]) -> Result<Folded> {
         let mut out = Folded {
             state: LocalState::default(),
-            lines: text.lines().count(),
+            lines: lines(data).count(),
             bad_last_line: false,
         };
-        for (i, l) in text.lines().enumerate() {
-            if l.trim().is_empty() {
+        for (i, l) in lines(data).enumerate() {
+            if l.trim_ascii().is_empty() {
                 continue;
             }
             match self.open_line(l) {
                 Ok(r) => out.state.apply(r),
-                Err(_) if i + 1 == out.lines => out.bad_last_line = text.ends_with('\n'),
-                Err(e) => {
-                    return Err(ClientError::Other(format!(
-                        "yerel mesaj deposu bozuk (satır {}): {e}",
-                        i + 1
-                    )));
-                }
+                Err(_) if i + 1 == out.lines => out.bad_last_line = data.ends_with(b"\n"),
+                Err(e) => return Err(ClientError::LocalStore(format!("satır {} bozuk ({e})", i + 1))),
             }
         }
         Ok(out)
@@ -528,26 +731,39 @@ impl LocalStore {
             return Ok(false);
         }
         self.remove_interrupted_rewrites();
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut f = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        let old = self.fold(&text)?;
+        let now = stamp(&f)?;
+        let mut data = vec![];
+        f.read_to_end(&mut data)?;
+        drop(f);
+        let old = self.fold(&data)?;
+        let mut keep = |stamp, state| {
+            *cache = Some(Cache {
+                stamp,
+                state: Arc::new(state),
+            })
+        };
         let records = old.state.records();
         let superseded = old.lines.saturating_sub(records.len());
         if old.bad_last_line || superseded < COMPACT_MIN_LINES || superseded * 4 < old.lines {
+            keep(now, old.state);
             return Ok(false);
         }
-        let mut new = String::with_capacity(text.len());
+        let mut new = String::with_capacity(data.len());
         for r in &records {
             new.push_str(&self.seal(r)?);
             new.push('\n');
         }
-        if self.fold(&new)?.state != old.state {
+        if self.fold(new.as_bytes())?.state != old.state {
             return Err(ClientError::Other("yerel mesaj deposu sıkıştırılamadı".into()));
         }
         write_atomic(&self.path, new.as_bytes())?;
+        keep(stamp(&std::fs::File::open(&self.path)?)?, old.state);
         Ok(true)
     }
 
@@ -572,6 +788,7 @@ impl LocalStore {
 mod tests {
     use super::*;
     use crate::keystore::mem::MemKeyStore;
+    use std::fs::OpenOptions;
 
     fn msg(conv: Uuid, text: &str, at: &str, outgoing: bool) -> StoredMessage {
         StoredMessage {
@@ -696,10 +913,10 @@ mod tests {
         }
         s.append(&recs).unwrap();
         let st = s.load().unwrap();
-        (path, st)
+        (path, (*st).clone())
     }
 
-    fn lines(path: &Path) -> Vec<String> {
+    fn lines_of(path: &Path) -> Vec<String> {
         std::fs::read_to_string(path)
             .unwrap()
             .lines()
@@ -712,14 +929,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("guide-compact-{}", Uuid::new_v4()));
         let ks = MemKeyStore::default();
         let (path, before) = grown(&dir, &ks);
-        let old = lines(&path);
+        let old = lines_of(&path);
         // Left by a rewrite that was cut short.
         let stale = dir.join(".local.enc.yarim.tmp");
         std::fs::write(&stale, b"yarim").unwrap();
 
         let s = LocalStore::open(path.clone(), &ks).unwrap();
-        assert_eq!(s.load().unwrap(), before);
-        let new = lines(&path);
+        assert_eq!(*s.load().unwrap(), before);
+        let new = lines_of(&path);
         assert_eq!(new.len(), before.records().len());
         assert!(new.len() < old.len());
         assert!(!stale.exists());
@@ -738,7 +955,7 @@ mod tests {
 
         // Nothing left to gain: the next open keeps the file as it is.
         LocalStore::open(path.clone(), &ks).unwrap();
-        assert_eq!(lines(&path), new);
+        assert_eq!(lines_of(&path), new);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -779,8 +996,8 @@ mod tests {
         // Torn tail: a write that never finished. It goes, everything before it stays.
         std::fs::write(&path, format!("{good}yarim")).unwrap();
         let s = LocalStore::open(path.clone(), &ks).unwrap();
-        assert_eq!(s.load().unwrap(), before);
-        assert!(lines(&path).len() < good.lines().count());
+        assert_eq!(*s.load().unwrap(), before);
+        assert!(lines_of(&path).len() < good.lines().count());
         // A complete but unreadable last line, damage in the middle, or another key: untouched.
         for bad in [format!("{good}AAAA\n"), format!("AAAA\n{good}")] {
             std::fs::write(&path, &bad).unwrap();
@@ -793,6 +1010,207 @@ mod tests {
         let s = LocalStore::open(path.clone(), &other).unwrap();
         assert!(s.load().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn decrypted(s: &LocalStore) -> usize {
+        s.opened.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn store_dir(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("guide-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("local.enc");
+        (dir, path)
+    }
+
+    fn add(s: &LocalStore, text: &str) {
+        let m = msg(Uuid::nil(), text, "2026-12-16T10:00:00Z", false);
+        s.append(&[LocalRecord::Message(m)]).unwrap();
+    }
+
+    fn texts(s: &LocalStore) -> Vec<String> {
+        let mut v: Vec<_> = s.load().unwrap().messages.values().map(|m| m.text.clone()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_damaged_last_line_is_put_aside_before_the_next_record() {
+        let (dir, path) = store_dir("bad-last");
+        let ks = MemKeyStore::default();
+        for damage in [&b"AAAA\n"[..], b"\xff\xfe\n"] {
+            let s = LocalStore::open(path.clone(), &ks).unwrap();
+            add(&s, "a");
+            let mut bad = std::fs::read(&path).unwrap();
+            bad.extend_from_slice(damage);
+            std::fs::write(&path, &bad).unwrap();
+            add(&s, "b");
+            // Also for a store that never saw the damage.
+            assert_eq!(texts(&LocalStore::open(path.clone(), &ks).unwrap()), ["a", "b"]);
+            assert_eq!(texts(&s), ["a", "b"]);
+            let copies = set_aside_copies(&path);
+            assert_eq!(copies.len(), 1);
+            assert_eq!(std::fs::read(&copies[0]).unwrap(), bad);
+            std::fs::remove_file(&copies[0]).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn appending_never_cuts_what_another_key_or_a_newer_version_wrote() {
+        let (dir, path) = store_dir("not-damage");
+        let ks = MemKeyStore::default();
+        let s = LocalStore::open(path.clone(), &ks).unwrap();
+        add(&s, "a");
+        add(&s, "b");
+        let before = std::fs::read(&path).unwrap();
+        let other = LocalStore::with_key(path.clone(), Zeroizing::new([9; 32]));
+        let m = LocalRecord::Message(msg(Uuid::nil(), "c", "2026-12-16T10:00:00Z", false));
+        let r = other.append(std::slice::from_ref(&m));
+        assert!(matches!(r, Err(ClientError::LocalStore(_))), "{r:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Sealed with the right key, but not a record this version knows.
+        let aead = Aes256Gcm::new_from_slice(&s.key[..]).unwrap();
+        let n: Nonce<_> = [7u8; 12].into();
+        let msg = br#"{"t":"yeniTur"}"#;
+        let ct = aead.encrypt(&n, Payload { msg, aad: AAD }).unwrap();
+        let newer = [&before[..], b64(&[&[7u8; 12][..], &ct].concat()).as_bytes(), b"\n"].concat();
+        std::fs::write(&path, &newer).unwrap();
+        let r = s.append(&[m]);
+        assert!(matches!(r, Err(ClientError::LocalStore(_))), "{r:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+        assert!(set_aside_copies(&path).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_keeps_the_readable_records_and_runs_only_when_asked() {
+        let (dir, path) = store_dir("recover");
+        let ks = MemKeyStore::default();
+        let s = LocalStore::open(path.clone(), &ks).unwrap();
+        for t in ["a", "b", "c", "d"] {
+            add(&s, t);
+        }
+        let healthy = LocalStore::recover(&path, &ks).unwrap();
+        assert_eq!((healthy.kept, healthy.skipped, healthy.saved_as), (4, 0, None));
+        let mut l = lines_of(&path);
+        l[1] = "bozuk".into();
+        let bad = l.join("\n") + "\n";
+        std::fs::write(&path, &bad).unwrap();
+        // Opening, loading and appending leave it as it is.
+        let s = LocalStore::open(path.clone(), &ks).unwrap();
+        assert!(matches!(s.load(), Err(ClientError::LocalStore(_))));
+        add(&s, "e");
+        assert!(s.load().is_err());
+        let now = std::fs::read(&path).unwrap();
+        assert!(now.starts_with(bad.as_bytes()));
+
+        let r = LocalStore::recover(&path, &ks).unwrap();
+        assert_eq!((r.kept, r.skipped), (4, 1));
+        assert_eq!(std::fs::read(r.saved_as.unwrap()).unwrap(), now);
+        assert_eq!(texts(&s), ["a", "c", "d", "e"]);
+
+        // The key is gone: nothing can be read, nothing is thrown away.
+        let empty = MemKeyStore::default();
+        assert!(matches!(
+            LocalStore::open(path.clone(), &empty),
+            Err(ClientError::LocalStore(_))
+        ));
+        let r = LocalStore::recover(&path, &empty).unwrap();
+        assert_eq!((r.kept, r.skipped), (0, 4));
+        let s = LocalStore::open(path.clone(), &empty).unwrap();
+        add(&s, "yeni");
+        assert_eq!(texts(&s), ["yeni"]);
+        assert_eq!(set_aside_copies(&path).len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_message_does_not_decrypt_the_history_again() {
+        let (dir, path) = store_dir("cache");
+        let ks = MemKeyStore::default();
+        let s = LocalStore::open(path.clone(), &ks).unwrap();
+        let old: Vec<_> = (0..50_000)
+            .map(|i| LocalRecord::Message(msg(Uuid::nil(), &i.to_string(), "2026-12-16T10:00:00Z", false)))
+            .collect();
+        s.append(&old).unwrap();
+        decrypted(&s);
+        add(&s, "yeni");
+        assert_eq!(s.load().unwrap().messages.len(), 50_001);
+        assert!(decrypted(&s) <= 3);
+        // Another store opens it once, not once per question.
+        let t = LocalStore::open(path.clone(), &ks).unwrap();
+        for _ in 0..3 {
+            assert_eq!(t.load().unwrap().messages.len(), 50_001);
+        }
+        assert_eq!(decrypted(&t), 50_001);
+        // What is in memory is what is in the file.
+        assert_eq!(s.load().unwrap(), t.load().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs in the other process of the next test.
+    #[test]
+    #[ignore]
+    fn other_process() {
+        let path = PathBuf::from(std::env::var_os("GUIDE_TEST_STORE").expect("started by the test below"));
+        let s = LocalStore::with_key(path, Zeroizing::new([5; 32]));
+        (0..40).for_each(|i| add(&s, &format!("b{i:02}")));
+    }
+
+    #[test]
+    fn two_processes_append_to_one_store() {
+        let (dir, path) = store_dir("processes");
+        let s = LocalStore::with_key(path.clone(), Zeroizing::new([5; 32]));
+        add(&s, "a");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "localstore::tests::other_process", "--ignored"])
+            .env("GUIDE_TEST_STORE", &path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut own = 0;
+        while child.try_wait().unwrap().is_none() {
+            add(&s, "a");
+            own += 1;
+            s.load().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(child.wait().unwrap().success());
+        let all = texts(&s);
+        assert_eq!(all.iter().filter(|t| *t == "a").count(), own + 1);
+        assert_eq!(all.iter().filter(|t| t.starts_with('b')).count(), 40);
+        let fresh = LocalStore::with_key(path, Zeroizing::new([5; 32]));
+        assert_eq!(s.load().unwrap(), fresh.load().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two stores of one file, as two processes have them.
+    #[test]
+    fn records_of_another_store_are_seen() {
+        let (dir, path) = store_dir("two");
+        let ks = MemKeyStore::default();
+        let (a, b) = (
+            LocalStore::open(path.clone(), &ks).unwrap(),
+            LocalStore::open(path.clone(), &ks).unwrap(),
+        );
+        for (s, t) in [(&a, "1"), (&b, "2"), (&b, "3"), (&a, "4"), (&b, "5")] {
+            add(s, t);
+        }
+        assert_eq!(texts(&a), ["1", "2", "3", "4", "5"]);
+        assert_eq!(a.load().unwrap(), b.load().unwrap());
+        // Replaced by a file of the same length: another history, not the one in memory.
+        let l = lines_of(&path);
+        std::fs::write(dir.join("x"), format!("{}\n{}\n", l[4], l[..4].join("\n"))).unwrap();
+        std::fs::rename(dir.join("x"), &path).unwrap();
+        decrypted(&a);
+        a.load().unwrap();
+        assert_eq!(decrypted(&a), 5);
+        std::fs::remove_file(&path).unwrap();
+        assert!(a.load().unwrap().messages.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
