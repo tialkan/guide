@@ -153,6 +153,16 @@ impl Profile {
 pub struct ProfileLock(#[allow(dead_code)] Option<std::fs::File>);
 
 impl Profile {
+    /// The user whose messages are on this device, when `username` is someone else: another person
+    /// must not take over the history. `None` once it is erased.
+    pub fn other_user(&self, username: &str) -> Result<Option<String>> {
+        if !self.local_store_path().exists() {
+            return Ok(None);
+        }
+        let owner = self.load_config()?.username;
+        Ok(owner.filter(|o| o.trim().to_lowercase() != username.trim().to_lowercase()))
+    }
+
     /// `ProfileInUse` when another holder exists. The file itself means nothing and stays behind.
     pub fn lock(&self) -> Result<ProfileLock> {
         let f = open_private_rw(&self.dir.join("profile.lock"))?;
@@ -287,6 +297,20 @@ impl TrustStore {
                 name: Some(e.display_name.clone()).filter(|n| !n.is_empty()),
             },
         );
+    }
+
+    /// Held from reading the file to writing it, and never while waiting for the network. Whoever
+    /// also needs `Peers::writing` takes that one first.
+    pub(crate) fn writing() -> std::sync::MutexGuard<'static, ()> {
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        WRITING.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// [`TrustStore::check`] for each of `devices`, on the file as it is now.
+    pub fn confirm_in(path: &Path, devices: &[&DirectoryEntry], d: TrustDecision) -> Result<()> {
+        let _writing = Self::writing();
+        let mut store = Self::load(path)?;
+        devices.iter().try_for_each(|e| store.check(path, e, d))
     }
 
     /// TOFU: verify the directory fingerprint matches the keys, then require explicit

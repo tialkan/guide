@@ -8,8 +8,8 @@ gerekmez; her şey tek bir klasörde durur ve tek komutla kaldırılır. Üretim
 
 - Linux sunucu: Raspberry Pi 5 (Raspberry Pi OS 64 bit) ya da x86_64 bir Linux makine veya sanal makine (glibc 2.34 ve üstü).
 - Aynı ağda iki bilgisayar (masaüstü uygulaması için). Biri Android telefon da olabilir.
-  **Android paketi (0.1.1) hata ayıklama derlemesidir:** USB hata ayıklaması açık ve kilidi açılmış telefona bağlanan kişi uygulamanın verisini okuyabilir. Bu paketle gerçek belge
-  göndermeyin, telefonda USB hata ayıklamayı kapalı tutun, deneme bitince uygulamayı kaldırın.
+  **Android paketi deneme içindir:** 0.1.2 sürüm derlemesidir ve hata ayıklamaya kapalıdır, ama geliştirme anahtarıyla imzalıdır. Bu paketle gerçek belge
+  göndermeyin, deneme bitince uygulamayı kaldırın.
 - Sunucuda `openssl`, `curl` ve `sha256sum`. Raspberry Pi OS'ta ve Debian'da hazır gelir.
 
 Örnek değerler: sunucu adresi `192.168.1.50`, deneme ağı `192.168.1.0/24`.
@@ -17,13 +17,13 @@ gerekmez; her şey tek bir klasörde durur ve tek komutla kaldırılır. Üretim
 ## 1. Paketi indirin, doğrulayın ve açın
 
 ```sh
-curl -LO https://github.com/tialkan/guide/releases/download/v0.1.1/guide-edge_0.1.1_arm64.tar.gz
-curl -LO https://github.com/tialkan/guide/releases/download/v0.1.1/SHA256SUMS.txt
+curl -LO https://github.com/tialkan/guide/releases/download/v0.1.2/guide-edge_0.1.2_arm64.tar.gz
+curl -LO https://github.com/tialkan/guide/releases/download/v0.1.2/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
-tar xzf guide-edge_0.1.1_arm64.tar.gz
+tar xzf guide-edge_0.1.2_arm64.tar.gz
 ```
 
-Beklenen: `guide-edge_0.1.1_arm64.tar.gz: OK`. Bu satır yoksa devam etmeyin. x86_64 sunucuda dosya adındaki `arm64` yerine `amd64` yazın.
+Beklenen: `guide-edge_0.1.2_arm64.tar.gz: OK`. Bu satır yoksa devam etmeyin. x86_64 sunucuda dosya adındaki `arm64` yerine `amd64` yazın.
 Kurulum betiği paketin içindedir, ayrıca indirilmez.
 
 ## 2. Kurulumu çalıştırın
@@ -31,10 +31,10 @@ Kurulum betiği paketin içindedir, ayrıca indirilmez.
 Arşivin durduğu klasörden:
 
 ```sh
-ADRES=192.168.1.50 AG=192.168.1.0/24 bash guide-edge_0.1.1_arm64/ops/ilk-deneme.sh
+ADRES=192.168.1.50 AG=192.168.1.0/24 bash guide-edge_0.1.2_arm64/ops/ilk-deneme.sh
 ```
 
-x86_64 sunucuda: `PAKET=guide-edge_0.1.1_amd64 ADRES=192.168.1.50 AG=192.168.1.0/24 bash guide-edge_0.1.1_amd64/ops/ilk-deneme.sh`.
+x86_64 sunucuda: `PAKET=guide-edge_0.1.2_amd64 ADRES=192.168.1.50 AG=192.168.1.0/24 bash guide-edge_0.1.2_amd64/ops/ilk-deneme.sh`.
 0.1.2 ve sonrasında `PAKET` gerekmez ve arşiv yanında durmasa da olur. Betik paketi `~/guide-deneme` altına koyar,
 paket içindeki her dosyanın özetini denetler, ayar dosyasını ve anahtarları üretir, deneme için bir kök
 ve ara sertifika otoritesi, sunucu sertifikası ve yönetici tarayıcı sertifikası çıkarır, veritabanını hazırlar.

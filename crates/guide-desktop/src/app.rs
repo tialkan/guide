@@ -1729,6 +1729,10 @@ impl App {
                 }
             });
         }
+        // Another user cannot enroll before these are gone.
+        if self.wiz.has_messages && secondary(ui, "Bu cihazdaki mesajları sil…", !self.wiz.busy) {
+            self.ask = Some(Ask::Wipe { forget_devices: false });
+        }
         ui.add_space(10.0);
         egui::CollapsingHeader::new("Gelişmiş: elle CSR ve sertifika")
             .default_open(self.wiz.advanced || manual)
@@ -3838,6 +3842,27 @@ mod tests {
         })));
         w.state_mut().handle(Evt::LoggedOut);
         assert!(w.state().wiz.locked_out);
+    }
+
+    /// Enrolling as someone else is refused while they are there.
+    #[test]
+    fn old_messages_can_be_erased_before_an_enrollment() {
+        let (mut a, mut cmds) = app();
+        a.handle(Evt::Step {
+            step: Step::Enroll,
+            csr: None,
+            username: Some("ayse".into()),
+            fingerprint: None,
+            cert_expired: false,
+            has_messages: true,
+        });
+        let mut w = window(a);
+        w.run();
+        w.get_by_label("Bu cihazdaki mesajları sil…").click();
+        w.run();
+        w.get_by_label("Mesajları sil").click();
+        w.run();
+        assert!(matches!(drain(&mut cmds)[..], [Cmd::Wipe { forget_devices: false }]));
     }
 
     #[test]

@@ -158,7 +158,7 @@ Windows ACL ayrıntısı:
 FAT ve exFAT birimlerde hard link yoktur. macOS'ta üzerine yazmayan yeniden adlandırma da çalışmaz (40 MB'lık
 exFAT ve FAT disk görüntülerinde denendi, 27.12.2026). Dosya orada yeni bir ada kopyalanır ve özeti geri okunarak
 denetlenir. Kopya bitene kadar iki kat yer gerekir; istemci bunu indirmeden önce hesaba katar. Kopya yarıda
-kesilirse alma günlüğü yarım dosyayı bilir, sonraki açılışta silinir ve baştan yazılır. Hedef klasör her
+kesilirse alma günlüğü yarım dosyayı bilir, sonraki açılışta silinir ve baştan yazılır. Dosyanın kendisinin olduğundan emin olamazsa silmez, yeni dosyayı yanına kaydeder. Hedef klasör her
 indirmeden önce küçük bir dosyayla denenir. Windows ve Linux'ta gerçek FAT/exFAT birimi denenmedi.
 
 Alınan dosya gönderenin yazdığı adla değil, temizlenmiş adla kaydedilir: görünmez karakterler atılır, art arda

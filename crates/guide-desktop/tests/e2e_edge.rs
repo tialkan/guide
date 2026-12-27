@@ -298,6 +298,18 @@ async fn an_expired_device_enrolls_again(edge: &mut Edge, admin: &Admin, alice: 
     assert_eq!(alice.error(), "OTHER_USER");
     assert!(keys() == before && alice.profile.cert_path().exists());
 
+    // The old keys are gone after a wrong code. The history still belongs to the same user.
+    alice.reenroll("kod".into(), "alice");
+    alice.error();
+    assert_eq!(alice.step(), (Step::Enroll, false, true));
+    alice.w.send(Cmd::EnrollCsr {
+        code: "kod".into(),
+        user: "mehmet".into(),
+        pass: Zeroizing::new("parola".into()),
+        device: "yeni".into(),
+    });
+    assert_eq!(alice.error(), "OTHER_USER");
+
     let code = admin.enrollment_code(&alice.user_id).await.unwrap();
     alice.reenroll(code, "alice");
     alice.approved(admin).await;

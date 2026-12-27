@@ -209,7 +209,15 @@ impl Drop for LeaseRenewal {
 struct HeldLease {
     lease: Arc<Mutex<LeaseView>>,
     lost: Arc<AtomicBool>,
-    _renew: LeaseRenewal,
+    renew: LeaseRenewal,
+}
+
+impl HeldLease {
+    /// Stop renewing. No renewal is under way afterwards, so the edge can let the permit run out.
+    async fn stop(&mut self) {
+        self.renew.0.abort();
+        let _ = (&mut self.renew.0).await;
+    }
 }
 
 /// One driver per outgoing transfer in this process, by spool directory: a send, `resume` and
@@ -316,36 +324,66 @@ fn receipt_is_final(e: &ClientError) -> bool {
 }
 
 /// The transfers of a file share in progress, on disk until its message is sent. A share cut short
-/// (process ended, task aborted) leaves the marker behind; `close_cut_shares` then cancels its
-/// transfers, which no message will ever name.
+/// (process ended, task aborted) leaves the marker behind, and so does one whose message may or may
+/// not have arrived; `close_cut_shares` settles both.
 struct ShareMarker {
     path: PathBuf,
-    ids: Vec<Uuid>,
+    share: ShareOnDisk,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ShareOnDisk {
     pid: u32,
     ids: Vec<Uuid>,
+    /// `None`: written up to v0.1.1, which kept nothing but the transfers.
+    #[serde(default)]
+    conversation: Option<Uuid>,
+    /// Our newest message in the conversation before this one.
+    #[serde(default)]
+    before: Option<Uuid>,
+    /// The message naming the transfers, written before it is sent.
+    #[serde(default)]
+    message: Option<SealedMessage>,
+}
+
+/// What became of the message of a file share.
+enum ShareFate {
+    /// The edge has it, so its transfers belong to a chat. With the local copy, if there is one.
+    Sent(Option<Box<StoredMessage>>),
+    Unsent,
+    Unknown,
 }
 
 /// Shares running in this process.
 static SHARES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 impl ShareMarker {
-    fn new(tmp: &Path) -> Self {
+    fn new(tmp: &Path, conversation: Uuid, before: Option<Uuid>) -> Self {
         let path = tmp.join(format!("share-{}.json", Uuid::new_v4()));
         SHARES.lock().unwrap().push(path.clone());
-        Self { path, ids: vec![] }
+        let share = ShareOnDisk {
+            pid: std::process::id(),
+            ids: vec![],
+            conversation: Some(conversation),
+            before,
+            message: None,
+        };
+        Self { path, share }
     }
 
     fn add(&mut self, id: Uuid) -> Result<()> {
-        self.ids.push(id);
-        let on_disk = ShareOnDisk {
-            pid: std::process::id(),
-            ids: self.ids.clone(),
-        };
-        let json = serde_json::to_vec(&on_disk).map_err(|e| ClientError::Other(e.to_string()))?;
+        self.share.ids.push(id);
+        self.write()
+    }
+
+    /// `message` is about to go out.
+    fn sending(&mut self, message: &SealedMessage) -> Result<()> {
+        self.share.message = Some(message.clone());
+        self.write()
+    }
+
+    fn write(&self) -> Result<()> {
+        let json = serde_json::to_vec(&self.share).map_err(|e| ClientError::Other(e.to_string()))?;
         Ok(crate::fsutil::write_atomic(&self.path, &json)?)
     }
 
@@ -353,21 +391,54 @@ impl ShareMarker {
         let _ = std::fs::remove_file(&self.path);
     }
 
-    /// The ids of a marker nobody works on any more.
-    fn cut_short(path: &Path) -> Option<Vec<Uuid>> {
+    /// A marker nobody works on any more.
+    fn cut_short(path: &Path) -> Option<ShareOnDisk> {
         let m: ShareOnDisk = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         let running = if m.pid == std::process::id() {
             SHARES.lock().unwrap().iter().any(|p| p == path)
         } else {
             process_alive(m.pid)
         };
-        (!running).then_some(m.ids)
+        (!running).then_some(m)
     }
 }
 
 impl Drop for ShareMarker {
     fn drop(&mut self) {
         SHARES.lock().unwrap().retain(|p| *p != self.path);
+    }
+}
+
+/// The edge may have done what was asked although this came back.
+fn answer_lost(e: &ClientError) -> bool {
+    matches!(e, ClientError::Network(_) | ClientError::Decode(_)) || e.status().is_some_and(|s| s >= 500)
+}
+
+/// The local copy of a message this device sent. `counts`: devices that have it, and all of them.
+fn sent_message(
+    h: &MessageHeader,
+    plain: MessagePlain,
+    keys: &DeviceKeys,
+    received_at: String,
+    counts: (u64, u64),
+) -> StoredMessage {
+    StoredMessage {
+        message_id: h.message_id,
+        conversation_id: h.conversation_id,
+        sender_user_id: h.sender_user_id,
+        sender_device_id: h.sender_device_id,
+        sent_at: h.sent_at.clone(),
+        received_at,
+        text: plain.text,
+        reply_to: plain.reply_to,
+        transfer_ids: plain.transfer_ids,
+        outgoing: true,
+        sender_trust: SenderTrust::Known,
+        sender_fingerprint: Some(keys.fingerprint()),
+        delivered_devices: counts.0,
+        recipient_devices: counts.1,
+        read_users: 0,
+        recipient_users: 0,
     }
 }
 
@@ -704,8 +775,8 @@ impl Guide {
         }
     }
 
-    /// Check the leaf pairs with the key in `key_item`, then write leaf + issuing CA (root
-    /// excluded) to the profile.
+    /// Check that the leaf pairs with the key in `key_item` and was signed by the CA in `chain`,
+    /// then write leaf + issuing CA (root excluded) to the profile.
     fn install_certificate(&self, key_item: &str, leaf: &str, chain: &str) -> Result<String> {
         let presented = tls::presented_chain(leaf, chain)?;
         let key = self
@@ -714,6 +785,7 @@ impl Guide {
             .ok_or_else(|| ClientError::Tls("TLS anahtarı yok".into()))?;
         let ca = std::fs::read(&self.config.ca_path)?;
         tls::client_config(&ca, Some((presented.as_bytes(), &key)))?;
+        tls::check_issuer(&presented, chain, &ca)?;
         crate::fsutil::write_atomic(&self.profile.cert_path(), presented.as_bytes())?;
         tls::cert_fingerprint(presented.as_bytes())
     }
@@ -850,7 +922,8 @@ impl Guide {
     /// pending renewal are discarded with its device keys, and new ones are generated: what was
     /// sealed to the revoked device is not served to the new one, and the local history has its
     /// own key (`local-store-key`), which stays. Continue with [`Guide::wait_enrollment`] as for a first
-    /// enrollment; the administrator compares the new key fingerprint.
+    /// enrollment; the administrator compares the new key fingerprint. After a refusal
+    /// [`Guide::enroll_csr`] tries again with a new code.
     pub async fn reenroll(
         &mut self,
         code: &str,
@@ -858,6 +931,7 @@ impl Guide {
         password: &str,
         device_name: &str,
     ) -> Result<EnrollResult> {
+        self.same_user(username)?;
         for item in [
             ITEM_DEVICE_KEYS,
             ITEM_DEVICE_KEYS_PREVIOUS,
@@ -885,6 +959,14 @@ impl Guide {
         self.enroll_csr(code, username, password, device_name).await
     }
 
+    /// Every enrollment asks this first, also the one after a failed [`Guide::reenroll`].
+    fn same_user(&self, username: &str) -> Result<()> {
+        match self.profile.other_user(username)? {
+            None => Ok(()),
+            name => Err(ClientError::OtherUser { name }),
+        }
+    }
+
     async fn enroll_bound(
         &mut self,
         code: &str,
@@ -894,6 +976,7 @@ impl Guide {
         bound_fp: &str,
         csr: Option<String>,
     ) -> Result<serde_json::Value> {
+        self.same_user(username)?;
         let keys = self.ensure_device_keys().await?;
         let ch = self.api.challenge().await?;
         let sig = keys.sign(&guide_crypto::enroll_challenge_bytes(&ch.challenge, bound_fp)?);
@@ -938,17 +1021,28 @@ impl Guide {
         if matches!(self.renew_if_due().await, Ok(true)) {
             self.api.login(username, password).await?;
         }
-        self.config.username = Some(username.into());
-        self.whoami().await
+        let before = self.config.username.replace(username.into());
+        let me = self.whoami().await;
+        if let Err(ClientError::OtherUser { .. }) = me {
+            self.config.username = before;
+        }
+        me
     }
 
     pub async fn logout(&self) -> Result<()> {
         self.api.logout().await
     }
 
-    /// `GET /me`; also records user/device ids in config.json.
+    /// `GET /me`; also records user/device ids in config.json. A session of someone else than the
+    /// user whose messages are here is ended.
     pub async fn whoami(&mut self) -> Result<MeView> {
         let me = self.api.me().await?;
+        let other = self.config.user_id.is_some_and(|u| u != me.user_id);
+        if other && self.profile.local_store_path().exists() {
+            let _ = self.api.logout().await;
+            let name = self.profile.load_config()?.username;
+            return Err(ClientError::OtherUser { name });
+        }
         let changed = self.config.user_id != Some(me.user_id)
             || (me.device_id.is_some() && self.config.device_id != me.device_id);
         self.config.user_id = Some(me.user_id);
@@ -1017,8 +1111,7 @@ impl Guide {
         path: &Path,
         conversation: Option<Uuid>,
     ) -> Result<SendHandle> {
-        let tp = self.profile.trust_path();
-        TrustStore::load(&tp)?.check(&tp, to, trust)?;
+        TrustStore::confirm_in(&self.profile.trust_path(), &[to], trust)?;
         let size = spool::check_source(path)?;
         let file_name = path
             .file_name()
@@ -1099,7 +1192,78 @@ impl Guide {
         }
     }
 
-    /// Cancel the transfers of file shares that were cut short before their message was sent.
+    /// The edge knows whether it has the message; the local store may have missed it. Only a definite
+    /// answer counts, as the transfers of a message that arrived must not be cancelled.
+    async fn share_fate(&self, share: &ShareOnDisk) -> ShareFate {
+        /// The most rows `GET /conversations/{id}/receipts` gives, newest first.
+        const RECEIPTS_LIMIT: usize = 200;
+        let Ok(state) = self.local_state() else {
+            return ShareFate::Unknown;
+        };
+        let told = |state: &LocalState| {
+            let names = |m: &&StoredMessage| share.ids.iter().any(|id| m.transfer_ids.contains(id));
+            state.messages.values().find(names).cloned()
+        };
+        if let Some(m) = told(&state) {
+            return ShareFate::Sent(Some(Box::new(m)));
+        }
+        let conv = match (share.conversation, &share.message) {
+            (Some(_), None) => return ShareFate::Unsent,
+            (Some(conv), _) => Some(conv),
+            (None, _) => share.ids.iter().find_map(|id| state.transfers.get(id)?.conversation_id),
+        };
+        let Some(conv) = conv else { return ShareFate::Unknown };
+        let Ok(receipts) = self.api.receipts(conv).await else {
+            return ShareFate::Unknown;
+        };
+        if receipts.conversation_id != conv {
+            return ShareFate::Unknown;
+        }
+        let rows = receipts.receipts;
+        let whole = rows.len() < RECEIPTS_LIMIT;
+        let listed = |id: Uuid| rows.iter().any(|r| r.message_id == id);
+        let Some(sealed) = &share.message else {
+            // Which message it was is not known. One that this device cannot name may be the one.
+            let whole = whole && self.sync_conversation(conv).await.is_ok();
+            let Ok(state) = self.local_state() else {
+                return ShareFate::Unknown;
+            };
+            return match told(&state) {
+                Some(m) => ShareFate::Sent(Some(Box::new(m))),
+                None if whole && rows.iter().all(|r| state.messages.contains_key(&r.message_id)) => ShareFate::Unsent,
+                None => ShareFate::Unknown,
+            };
+        };
+        if !listed(sealed.body.header.message_id) {
+            // A full list is only an answer when it goes back to before this message.
+            return match whole || share.before.is_some_and(listed) {
+                true => ShareFate::Unsent,
+                false => ShareFate::Unknown,
+            };
+        }
+        // The edge's copy carries the time it arrived; it is gone once everyone has it.
+        let _ = self.sync_conversation(conv).await;
+        let stored = self.local_state().ok().and_then(|s| told(&s));
+        ShareFate::Sent(stored.or_else(|| self.restore_sent(sealed)).map(Box::new))
+    }
+
+    /// Store a message of this device from its sealed copy.
+    fn restore_sent(&self, sealed: &SealedMessage) -> Option<StoredMessage> {
+        let (keys, me) = (self.keys().ok()?, self.my_device().ok()?);
+        let plain = guide_crypto::message::open_message(sealed, &keys.sign_public_b64(), &keys, me).ok()?;
+        let h = &sealed.body.header;
+        let m = sent_message(
+            h,
+            plain,
+            &keys,
+            h.sent_at.clone(),
+            (0, sealed.body.recipients.len() as u64),
+        );
+        self.keep_sent(&m);
+        Some(m)
+    }
+
+    /// Settle file shares that were cut short: without a message their transfers are cancelled.
     async fn close_cut_shares(&self) -> Vec<(Uuid, Result<String>)> {
         let mut out = vec![];
         let files = std::fs::read_dir(self.profile.tmp_dir())
@@ -1111,21 +1275,35 @@ impl Guide {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("share-") && n.ends_with(".json"));
-            let Some(ids) = is_marker.then(|| ShareMarker::cut_short(&path)).flatten() else {
+            let Some(share) = is_marker.then(|| ShareMarker::cut_short(&path)).flatten() else {
                 continue;
             };
-            let Ok(state) = self.local_state() else { continue };
-            // Cut short only after the message went out: nothing to undo.
-            let told = |id: &Uuid| state.messages.values().any(|m| m.transfer_ids.contains(id));
-            if !ids.iter().any(told) {
-                for id in ids {
-                    self.abandon(id, true).await;
-                    out.push((id, Ok("yarım kalan paylaşım iptal edildi; yeniden paylaşın".into())));
+            match self.share_fate(&share).await {
+                ShareFate::Sent(_) => {}
+                ShareFate::Unsent => {
+                    for id in share.ids {
+                        self.abandon(id, true).await;
+                        out.push((id, Ok("yarım kalan paylaşım iptal edildi; yeniden paylaşın".into())));
+                    }
                 }
+                // Asked again next time, as long as there is something to cancel.
+                ShareFate::Unknown if self.any_open(&share.ids).await => continue,
+                ShareFate::Unknown => {}
             }
             let _ = std::fs::remove_file(&path);
         }
         out
+    }
+
+    async fn any_open(&self, transfers: &[Uuid]) -> bool {
+        for id in transfers {
+            match self.api.get_transfer(*id).await {
+                Ok(v) if v.state.is_terminal() => {}
+                Err(e) if e.is_permanent_transfer_error() => {}
+                _ => return true,
+            }
+        }
+        false
     }
 
     /// Cancel sends that were created on the edge but never sealed (crash, or given up offline);
@@ -1641,7 +1819,7 @@ impl Guide {
             .sender_entry(h.sender_device_id, h.sender_user_id, h.sender_key_version)
             .await?;
         let path = self.profile.trust_path();
-        let mut store = TrustStore::load(&path)?;
+        let store = TrustStore::load(&path)?;
         let status = store.compare(entry.device_id, entry.user_id, &entry.fingerprint);
         let approved = approvals
             .iter()
@@ -1649,12 +1827,16 @@ impl Guide {
         match status {
             TrustStatus::Known => {}
             _ if approved => {
+                if !self.name_sender(&mut entry).await {
+                    entry.display_name.clear();
+                }
+                // Read again: the user may have confirmed something while the name was fetched.
+                let _writing = TrustStore::writing();
+                let mut store = TrustStore::load(&path)?;
                 // A file sealed under an older key must not take the place of a newer confirmed one.
                 let held = store.devices.get(&entry.device_id);
-                if held.is_none_or(|t| t.key_version <= entry.key_version) {
-                    if !self.name_sender(&mut entry).await {
-                        entry.display_name.clear();
-                    }
+                let older = held.is_some_and(|t| t.key_version > entry.key_version);
+                if !older && store.compare(entry.device_id, entry.user_id, &entry.fingerprint) != TrustStatus::Known {
                     store.confirm(&entry);
                     store.save(&path)?;
                 }
@@ -1830,8 +2012,8 @@ impl Guide {
                         progress,
                     )
                     .await;
-                    // A gap longer than the permit: ask for a new one and go on behind the chunks
-                    // that are already here.
+                    // A short gap leaves the permit as it is. After a longer one, ask for a new
+                    // permit. Either way go on behind the chunks that are already here.
                     let cut = |e: &ClientError| {
                         held.lost.load(Ordering::SeqCst)
                             || e.is_api_code("lease_lost")
@@ -1841,6 +2023,11 @@ impl Guide {
                     match r {
                         Err(e) if again < LEASE_RETRIES && !matches!(e, ClientError::Crypto(_)) && cut(&e) => {
                             again += 1;
+                            if matches!(e, ClientError::Network(_)) && !held.lost.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            // The edge gives no second permit while this one is being renewed.
+                            held.stop().await;
                             match self.lease_again(id, me).await {
                                 Ok(l) => held = self.hold_lease(id, kind, l),
                                 // Closed in the meantime.
@@ -2201,7 +2388,7 @@ impl Guide {
         let lease = Arc::new(Mutex::new(lease));
         let lost = Arc::new(AtomicBool::new(false));
         HeldLease {
-            _renew: self.spawn_lease_renewal(id, kind, lease.clone(), lost.clone()),
+            renew: self.spawn_lease_renewal(id, kind, lease.clone(), lost.clone()),
             lease,
             lost,
         }
@@ -2616,6 +2803,8 @@ impl Guide {
             self.profile.journal_path(),
         ];
         files.extend(set_aside_copies(&self.profile.local_store_path()));
+        let _peers = forget_devices.then(Peers::writing);
+        let _trust = forget_devices.then(TrustStore::writing);
         if forget_devices {
             files.extend([self.profile.trust_path(), self.profile.peers_path()]);
         }
@@ -2745,7 +2934,9 @@ impl Guide {
     /// Conversations with locally tracked unread counts, newest activity first.
     pub async fn conversations(&self) -> Result<Vec<ChatSummary>> {
         let list = self.api.conversations().await?;
-        let st = self.local_state().unwrap_or_default();
+        let stored = self.local_state();
+        let readable = stored.is_ok();
+        let st = stored.unwrap_or_default();
         let changed: Vec<LocalRecord> = list
             .iter()
             .filter(|v| {
@@ -2759,17 +2950,16 @@ impl Guide {
                 LocalRecord::Conversation(v)
             })
             .collect();
-        // Before the new list replaces the stored one, which may show an earlier membership.
-        if let Ok(me) = self.my_user() {
-            let _ = self.note_peers(|p| {
+        // The new list replaces the stored one, which may show an earlier membership, only once that
+        // is on record.
+        if readable && let Ok(me) = self.my_user() {
+            let noted = self.note_peers(|p| {
                 list.iter().fold(false, |changed, v| {
                     let first = st.conversations.get(&v.conversation_id).unwrap_or(v);
                     p.note(first, me) | p.note(v, me) | changed
                 })
             });
-        }
-        if let Ok(l) = self.local_store() {
-            let _ = l.append(&changed);
+            let _ = noted.and_then(|()| self.local_store()?.append(&changed));
         }
         let mut out: Vec<ChatSummary> = list
             .into_iter()
@@ -2801,6 +2991,19 @@ impl Guide {
             peers.save(&path)?;
         }
         Ok(())
+    }
+
+    /// The people of `conv` as this device saw them before there was a `peers.json` (v0.1.1): a
+    /// chat that is only new to that file is not seen for the first time.
+    fn recall_peers(&self, conv: Uuid) -> Result<()> {
+        if Peers::load(&self.profile.peers_path())?.knows(conv) {
+            return Ok(());
+        }
+        let me = self.my_user()?;
+        match self.local_state()?.conversations.get(&conv) {
+            Some(v) => self.note_peers(|p| !p.knows(conv) && p.note(v, me)),
+            None => Ok(()),
+        }
     }
 
     pub async fn create_direct(&self, user_id: Uuid) -> Result<ConversationView> {
@@ -2868,7 +3071,9 @@ impl Guide {
                 r => {
                     let v = r?;
                     // Adding someone here is the user's approval of them.
-                    let _ = self.note_peers(|p| p.joined(id, &add));
+                    let _ = self
+                        .recall_peers(id)
+                        .and_then(|()| self.note_peers(|p| p.joined(id, &add)));
                     return Ok(v);
                 }
             }
@@ -2914,44 +3119,29 @@ impl Guide {
         transfer_ids: Vec<Uuid>,
         approvals: &Approvals,
     ) -> Result<StoredMessage> {
-        let keys = self.keys()?;
-        let me = self.me(&keys)?;
         let plain = MessagePlain {
             text: text.to_owned(),
             reply_to,
             transfer_ids,
         };
-        let (v, sealed) =
-            messaging::send_sealed(&*self.api, &self.profile.trust_path(), &me, approvals, conv, &plain).await?;
-        let m = StoredMessage {
-            message_id: v.message_id,
-            conversation_id: conv,
-            sender_user_id: me.user_id,
-            sender_device_id: me.device_id,
-            sent_at: sealed.body.header.sent_at.clone(),
-            received_at: v.received_at.clone(),
-            text: plain.text,
-            reply_to: plain.reply_to,
-            transfer_ids: plain.transfer_ids,
-            outgoing: true,
-            sender_trust: SenderTrust::Known,
-            sender_fingerprint: Some(keys.fingerprint()),
-            delivered_devices: v.delivered_devices,
-            recipient_devices: v.recipient_devices,
-            read_users: 0,
-            recipient_users: 0,
-        };
-        // The edge has accepted it: a local write error must not look like a failed send (the user
-        // would send it twice). The next `sync_conversation` stores the message from the edge.
-        let _ = self.local_store().and_then(|local| {
-            local.append(&[
-                LocalRecord::Message(m.clone()),
-                LocalRecord::Read {
-                    conversation_id: conv,
-                    up_to: v.received_at.clone(),
-                },
-            ])
-        });
+        self.send_plain(conv, plain, approvals, &mut |_| Ok(())).await
+    }
+
+    async fn send_plain(
+        &self,
+        conv: Uuid,
+        plain: MessagePlain,
+        approvals: &Approvals,
+        before_post: &mut (dyn FnMut(&SealedMessage) -> Result<()> + Send),
+    ) -> Result<StoredMessage> {
+        let keys = self.keys()?;
+        let me = self.me(&keys)?;
+        self.recall_peers(conv)?;
+        let trust = self.profile.trust_path();
+        let (v, sealed) = messaging::send_sealed(&*self.api, &trust, &me, approvals, conv, &plain, before_post).await?;
+        let counts = (v.delivered_devices, v.recipient_devices);
+        let m = sent_message(&sealed.body.header, plain, &keys, v.received_at, counts);
+        self.keep_sent(&m);
         self.emit(Progress::MessageSent {
             conversation_id: conv,
             message_id: m.message_id,
@@ -2959,11 +3149,24 @@ impl Guide {
         Ok(m)
     }
 
+    /// The edge has accepted `m`: a local write error must not look like a failed send (the user
+    /// would send it twice). The next `sync_conversation` stores the message from the edge.
+    fn keep_sent(&self, m: &StoredMessage) {
+        let read = LocalRecord::Read {
+            conversation_id: m.conversation_id,
+            up_to: m.received_at.clone(),
+        };
+        let _ = self
+            .local_store()
+            .and_then(|local| local.append(&[LocalRecord::Message(m.clone()), read]));
+    }
+
     /// Check a conversation's device set for fingerprints that need confirmation, without sending.
     pub async fn conversation_trust(&self, conv: Uuid) -> Result<Vec<PendingTrust>> {
         let keys = self.keys()?;
         let me = self.me(&keys)?;
-        let devs = self.api.conversation_devices(conv).await?;
+        self.recall_peers(conv)?;
+        let devs = messaging::devices_of(&*self.api, conv).await?;
         match messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, &[], false).await {
             Ok(()) => Ok(vec![]),
             Err(ClientError::TrustRequired(p)) => Ok(p),
@@ -2987,12 +3190,20 @@ impl Guide {
         let keys = self.keys()?;
         let my_device = self.my_device()?;
         let me = self.me(&keys)?;
-        let devs = self.api.conversation_devices(conv).await?;
+        self.recall_peers(conv)?;
+        let devs = messaging::devices_of(&*self.api, conv).await?;
         messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, approvals, true).await?;
         let targets: Vec<&DirectoryEntry> = devs.devices.iter().filter(|d| d.device_id != my_device).collect();
+        if targets.is_empty() {
+            return Err(ClientError::NoRecipientDevice);
+        }
         let (mut created, mut missed) = (vec![], vec![]);
         let mut failure: Option<ClientError> = None;
-        let mut marker = ShareMarker::new(&self.profile.tmp_dir());
+        let before = self.local_state().ok().and_then(|st| {
+            let last = st.conversation(conv).into_iter().rfind(|m| m.outgoing)?;
+            Some(last.message_id)
+        });
+        let mut marker = ShareMarker::new(&self.profile.tmp_dir(), conv, before);
         for d in &targets {
             if failure.as_ref().is_some_and(|e| !concerns_one_device(e)) {
                 missed.push((*d).clone());
@@ -3052,9 +3263,31 @@ impl Guide {
         } else {
             text.to_owned()
         };
-        let shared = match self.send_message(conv, &text, None, ids.clone(), approvals).await {
+        let plain = MessagePlain {
+            text,
+            reply_to: None,
+            transfer_ids: ids.clone(),
+        };
+        let sent = self
+            .send_plain(conv, plain, approvals, &mut |m| marker.sending(m))
+            .await;
+        let shared = match sent {
             Ok(message) => Ok(SharedFile { message, missed }),
             Err(e) => {
+                if marker.share.message.is_some() {
+                    match self.share_fate(&marker.share).await {
+                        ShareFate::Sent(Some(message)) => {
+                            marker.finish();
+                            return Ok(SharedFile {
+                                message: *message,
+                                missed,
+                            });
+                        }
+                        ShareFate::Unsent if !answer_lost(&e) => {}
+                        // It may still arrive: `close_cut_shares` settles it.
+                        _ => return Err(e),
+                    }
+                }
                 for id in ids {
                     self.abandon(id, online(Some(&e))).await;
                 }

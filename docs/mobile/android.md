@@ -127,5 +127,5 @@ Kurulum adımları:
 - **Dosyalar sekmesinden gönderim iki seçim:** iOS'taki gibi FAB → kişi → dosya; dosya seçilince gönderim başlar. Sohbet içinden de iki dokunuş: ataş ve dosya. Emülatörde elle denenmedi (yalnız `assembleDebug`).
 - **Release APK:** anahtar verilmezse imzasızdır, R8 kapalıdır. Cihaza kurulmadı.
 - **27.12.2026 değişiklikleri:** bu çalışmada Android SDK yoktu. Kod gerçek Gradle ile derlenmedi, emülatörde ve cihazda denenmedi. İlk gerçek derleme CI'dadır.
-- **v0.1.1 ve öncesinin APK'sı** hata ayıklamaya açık geliştirme derlemesidir. Kurumun anahtarıyla imzalı APK onun üzerine kurulmaz; eski uygulama kaldırılır ve telefon yeniden kaydedilir.
+- **v0.1.1 ve öncesinin APK'sı** hata ayıklamaya açık geliştirme derlemesidir. 0.1.2'nin deneme APK'sı sürüm derlemesidir ve aynı geliştirme anahtarıyla imzalandığı için onun üzerine kurulur. Kurumun anahtarıyla imzalı APK onun üzerine kurulmaz; eski uygulama kaldırılır ve telefon yeniden kaydedilir.
 - **Kurum adı ve sertifika ekranı:** yeni tasarımın ekran görüntüsü yok (cihaz kayıtlıyken yeniden kurulum gerekir).

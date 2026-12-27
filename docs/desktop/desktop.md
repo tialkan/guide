@@ -39,7 +39,7 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
    Elle akışla kaydedilmiş cihazda yoklama yoktur; "Durumu yenile" = `login`.
 4. **Sertifika**: APPROVED olunca yaprak + ara CA profile yazılır (TLS'de ikisi sunulur), sertifika izi gösterilir.
 5. **Giriş**. Sertifika ömrünün üçte ikisi geçtiyse istemci girişte kendisi yeniler ve aynı parolayla yeniden girer. Sertifika bitmiş ya da cihaz iptal
-   edilmişse "Bu cihazı yeniden kaydet" sunulur: önce sunucu yoklanır, yeni kod istenir, eski mesajlar kalır. Başka kullanıcı adı reddedilir (`OTHER_USER`).
+   edilmişse "Bu cihazı yeniden kaydet" sunulur: önce sunucu yoklanır, yeni kod istenir, eski mesajlar kalır. Yerel mesajlar durdukça başka kullanıcı adı her kayıtta ve girişte reddedilir (`OTHER_USER`); kayıt adımındaki "Bu cihazdaki mesajları sil…" ile geçmiş silinince kabul edilir.
    Giriş → sekmeler (Gönder, Gelen, Giden, Mesajlar, Ayarlar). Oturum açılamazsa "Mesajları çevrimdışı görüntüle" (veya `--offline-messages`) yerel şifreli kopyayı salt okunur açar.
    Çıkış önce sorar. Oturum bu cihazda hemen kapanır; sunucuya en çok 5 sn ulaşılmaya çalışılır, ulaşılamazsa bu yazılır. Çıkışta mesajları ve istenirse
    onaylanmış cihazları silme seçeneği vardır, varsayılan silmemektir.

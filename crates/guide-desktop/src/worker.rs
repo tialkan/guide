@@ -359,19 +359,11 @@ pub fn derive_step(p: &Profile) -> Step {
 
 /// Another person must not take over the history of this profile.
 fn same_user(p: &Profile, user: &str) -> Result<(), UiError> {
-    let Some(old) = p.load_config().ok().and_then(|c| c.username) else {
-        return Ok(());
-    };
-    if old.to_lowercase() == user.trim().to_lowercase() || !p.local_store_path().exists() {
-        return Ok(());
+    match p.other_user(user) {
+        Ok(None) => Ok(()),
+        Ok(name) => Err((&ClientError::OtherUser { name }).into()),
+        Err(e) => Err((&e).into()),
     }
-    Err(UiError {
-        code: "OTHER_USER".into(),
-        suggestion: format!(
-            "Bu cihazda {old} kullanıcısının mesajları duruyor. Aynı kullanıcı adıyla devam edin ya da önce bu mesajları silin."
-        ),
-        ..UiError::msg(format!("bu cihazda {old} kullanıcısının mesajları duruyor"))
-    })
 }
 
 /// Does the edge answer at all? Asked without the client certificate, which may be the problem.

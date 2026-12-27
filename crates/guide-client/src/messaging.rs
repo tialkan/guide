@@ -6,6 +6,7 @@
 //! - `conversation_version` / `recipients_mismatch`: nothing was stored. Re-read the
 //!   devices, re-run TOFU, seal again with a **new** `messageId` (the contract answers
 //!   "same messageId + different body → 409", so a new body never reuses an id), once.
+//! - `409 recipient_without_device`: nobody else could read it. Final.
 //! - any other `409` (id collision): one more try with a new id and fresh devices.
 //! - transport retries inside `ApiClient` resend the byte-identical sealed message (same
 //!   id, same body → `200` with the same view), so a lost response never duplicates.
@@ -86,6 +87,7 @@ pub type Approvals = [(Uuid, String)];
 /// for exactly the listed fingerprint. All pending devices are returned together. A
 /// declined device is never silently dropped (the edge requires the exact set).
 pub fn check_devices(trust_path: &Path, devices: &[DirectoryEntry], me: &Me<'_>, approvals: &Approvals) -> Result<()> {
+    let _writing = TrustStore::writing();
     let mut store = TrustStore::load(trust_path)?;
     let (pending, changed) = examine(&mut store, devices, me, approvals, &|_| false)?;
     if changed {
@@ -186,6 +188,11 @@ impl Peers {
         WRITING.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Whether the people of `conv` are on record.
+    pub fn knows(&self, conv: Uuid) -> bool {
+        self.direct.contains_key(&conv) || self.groups.contains_key(&conv)
+    }
+
     /// Record a conversation seen for the first time. A known one only loses the people who left
     /// the group: they are shown again if they come back. `true`: something changed.
     pub fn note(&mut self, v: &ConversationView, me: Uuid) -> bool {
@@ -224,7 +231,7 @@ impl Peers {
     /// The user founded the group `id` with these people (and `me`). A conversation already known
     /// under this id stays what it is.
     pub fn founded(&mut self, id: Uuid, me: Uuid, users: &[Uuid]) -> bool {
-        let new = !self.direct.contains_key(&id) && !self.groups.contains_key(&id);
+        let new = !self.knows(id);
         if new {
             self.groups.insert(id, users.iter().copied().chain([me]).collect());
         }
@@ -241,9 +248,21 @@ impl Peers {
     }
 }
 
+/// The devices of `conv`, and of no other conversation the edge may answer with.
+pub async fn devices_of<A: MessageApi>(api: &A, conv: Uuid) -> Result<ConversationDevices> {
+    let devs = api.devices(conv).await?;
+    if devs.conversation_id != conv {
+        return Err(ClientError::State(
+            "sunucu başka bir konuşmanın cihazlarını döndürdü".into(),
+        ));
+    }
+    Ok(devs)
+}
+
 /// [`check_devices`] for a conversation: also the people behind the devices. In a direct chat every
 /// device must belong to the user or to the person first seen there, or nothing is sent; someone new
-/// in a group is reported once like an unconfirmed device. Nothing is written without `save`.
+/// in a group is reported once like an unconfirmed device. `save` is for sending: it writes what was
+/// approved, and somebody else must then have a device to read it with.
 pub async fn check_conversation<A: MessageApi>(
     api: &A,
     trust_path: &Path,
@@ -254,8 +273,7 @@ pub async fn check_conversation<A: MessageApi>(
 ) -> Result<()> {
     let id = devs.conversation_id;
     let path = peers_path(trust_path);
-    let seen = |p: &Peers| p.direct.contains_key(&id) || p.groups.contains_key(&id);
-    let first = if seen(&Peers::load(&path)?) {
+    let first = if Peers::load(&path)?.knows(id) {
         None
     } else {
         Some(api.conversation(id).await?)
@@ -271,7 +289,7 @@ pub async fn check_conversation<A: MessageApi>(
             ));
         }
         noted = peers.note(&v, me.user_id);
-        if !seen(&peers) && v.members.len() > 1 {
+        if !peers.knows(id) && v.members.len() > 1 {
             let stranger = v.members.iter().rfind(|m| m.user_id != me.user_id);
             return Err(ClientError::ForeignDevice {
                 name: stranger.map(|m| m.display_name.clone()).unwrap_or_default(),
@@ -289,6 +307,7 @@ pub async fn check_conversation<A: MessageApi>(
         }
     }
     let newcomer = |user: Uuid| user != me.user_id && known.as_ref().is_some_and(|k| !k.contains(&user));
+    let _trust = TrustStore::writing();
     let mut store = TrustStore::load(trust_path)?;
     let (pending, changed) = examine(&mut store, &devs.devices, me, approvals, &newcomer)?;
     if save {
@@ -305,6 +324,9 @@ pub async fn check_conversation<A: MessageApi>(
         if noted {
             peers.save(&path)?;
         }
+        if devs.devices.iter().all(|e| e.user_id == me.user_id) {
+            return Err(ClientError::NoRecipientDevice);
+        }
     }
     if pending.is_empty() {
         Ok(())
@@ -318,7 +340,8 @@ fn is_reseal_conflict(e: &ClientError) -> bool {
 }
 
 /// Seal and post with the re-seal rule in the module docs. Returns the edge view and the
-/// sealed message actually accepted.
+/// sealed message actually accepted. `before_post` gets every message before it goes out; its error
+/// ends the send.
 pub async fn send_sealed<A: MessageApi>(
     api: &A,
     trust_path: &Path,
@@ -326,16 +349,12 @@ pub async fn send_sealed<A: MessageApi>(
     approvals: &Approvals,
     conv: Uuid,
     plain: &MessagePlain,
+    before_post: &mut (dyn FnMut(&SealedMessage) -> Result<()> + Send),
 ) -> Result<(MessageView, SealedMessage)> {
     let mut attempts = 0;
     loop {
         // Version and keys come from the same snapshot.
-        let devs = api.devices(conv).await?;
-        if devs.conversation_id != conv {
-            return Err(ClientError::State(
-                "sunucu başka bir konuşmanın cihazlarını döndürdü".into(),
-            ));
-        }
+        let devs = devices_of(api, conv).await?;
         check_conversation(api, trust_path, &devs, me, approvals, true).await?;
         let recipients: Vec<RecipientKey> = devs
             .devices
@@ -357,6 +376,7 @@ pub async fn send_sealed<A: MessageApi>(
             sent_at: now_rfc3339(),
         };
         let sealed = seal_message(header, plain, &recipients, me.keys)?;
+        before_post(&sealed)?;
         match api.post(conv, &sealed).await {
             Ok(v) => return Ok((v, sealed)),
             Err(e) if attempts < 2 && e.status() == Some(409) => {
@@ -378,6 +398,8 @@ pub struct SyncReport {
     pub failed: Vec<(Uuid, String)>,
     /// Left unread and unacknowledged for a newer version of this client: `(id, code)`.
     pub skipped: Vec<(Uuid, String)>,
+    /// A message was put off because the edge did not hand out its sender's key just now.
+    pub unfinished: bool,
 }
 
 impl SyncReport {
@@ -385,6 +407,7 @@ impl SyncReport {
         self.new_messages.extend(r.new_messages);
         self.failed.extend(r.failed);
         self.skipped.extend(r.skipped);
+        self.unfinished |= r.unfinished;
         for c in r.conversations {
             if !self.conversations.contains(&c) {
                 self.conversations.push(c);
@@ -435,6 +458,9 @@ pub async fn ingest<A: MessageApi>(
     source: Source,
     batch: MessageBatch,
 ) -> Result<SyncReport> {
+    /// The sender's key could not be had this time, or the edge no longer has it.
+    const RETRY: &str = "RETRY";
+    const NO_KEY: &str = "NO_KEY";
     let (keys, my_device) = (me.keys, me.device_id);
     let unreadable = batch
         .unreadable
@@ -506,8 +532,11 @@ pub async fn ingest<A: MessageApi>(
                         Ok(fp) if kv.fingerprint.as_deref().is_none_or(|f| f == fp) => Ok((kv.sign_public_key, fp)),
                         _ => Err("SENDER_KEY_MISMATCH".to_owned()),
                     },
-                    // Transient: leave unacked, retry on the next pass.
-                    Err(e) => return Err(format!("RETRY:{}", e.code())),
+                    // Leave unacked, retry on the next pass.
+                    Err(e) => {
+                        let gone = e.is_permanent_transfer_error() || matches!(e, ClientError::NotFound(_));
+                        return Err(if gone { NO_KEY } else { RETRY }.to_owned());
+                    }
                 };
                 e.insert(r);
             }
@@ -543,7 +572,8 @@ pub async fn ingest<A: MessageApi>(
                     rep.conversations.push(v.conversation_id);
                 }
             }
-            Err(code) if code.starts_with("RETRY:") => {}
+            Err(code) if code == NO_KEY => {}
+            Err(code) if code == RETRY => rep.unfinished = true,
             Err(code) => {
                 recs.push(LocalRecord::Failed {
                     message_id: id,
@@ -612,6 +642,8 @@ pub async fn sync_conversation<A: MessageApi>(
     let known = !cursors.is_empty();
     let start = cursors.get(&conv).cloned();
     let mut after = start.clone();
+    // Where the next pass starts: never behind a page with a message that was put off.
+    let mut done = start.clone();
     let mut all = SyncReport::default();
     for _ in 0..1000 {
         let page = match api.page(conv, after.clone()).await {
@@ -626,15 +658,18 @@ pub async fn sync_conversation<A: MessageApi>(
         all.merge(ingest(api, local, trust_path, me, Source::Page, page).await?);
         let stuck = last.is_none() || last == after;
         after = last.or(after);
+        if !all.unfinished {
+            done = after.clone();
+        }
         if !more || stuck {
             break;
         }
     }
     // Gone since they were read: records were lost or erased, and with them what the cursors mean.
     let forgotten = known && !path.exists();
-    if after != start
+    if done != start
         && !forgotten
-        && let Some(c) = after
+        && let Some(c) = done
     {
         cursors.insert(conv, c);
         // Lost cursors only cost a longer pull next time.
@@ -648,6 +683,17 @@ mod tests {
     use super::*;
     use crate::api::message_cursor;
     use std::sync::Mutex;
+
+    async fn send_sealed<A: MessageApi>(
+        api: &A,
+        trust_path: &Path,
+        me: &Me<'_>,
+        approvals: &Approvals,
+        conv: Uuid,
+        plain: &MessagePlain,
+    ) -> Result<(MessageView, SealedMessage)> {
+        super::send_sealed(api, trust_path, me, approvals, conv, plain, &mut |_| Ok(())).await
+    }
 
     fn entry(user: Uuid, dev: Uuid, k: &DeviceKeys, name: &str) -> DirectoryEntry {
         DirectoryEntry {
@@ -678,6 +724,8 @@ mod tests {
         stored: Mutex<Vec<MessageView>>,
         posts: Mutex<Vec<Uuid>>,
         acked: Mutex<Vec<Uuid>>,
+        /// Requests for sender keys that still fail before one is answered.
+        outage: Mutex<usize>,
         keys: Vec<(Uuid, DeviceKeysView)>,
     }
 
@@ -743,7 +791,11 @@ mod tests {
             let mut want: Vec<Uuid> = self.devices.lock().unwrap().iter().map(|d| d.device_id).collect();
             want.sort();
             let got: Vec<Uuid> = m.body.recipients.iter().map(|r| r.device_id).collect();
-            let r = if m.body.header.conversation_version != *self.version.lock().unwrap() {
+            let sender = m.body.header.sender_user_id;
+            let alone = self.devices.lock().unwrap().iter().all(|d| d.user_id == sender);
+            let r = if alone {
+                Err(conflict("recipient_without_device"))
+            } else if m.body.header.conversation_version != *self.version.lock().unwrap() {
                 Err(conflict("conversation_version"))
             } else if got != want {
                 Err(conflict("recipients_mismatch"))
@@ -780,7 +832,15 @@ mod tests {
         }
         fn sender_keys(&self, device: Uuid, _v: u32) -> impl Future<Output = Result<DeviceKeysView>> + Send {
             let k = self.keys.iter().find(|(d, _)| *d == device).map(|(_, k)| k.clone());
-            async move { k.ok_or_else(|| ClientError::NotFound("key".into())) }
+            let mut outage = self.outage.lock().unwrap();
+            let down = *outage > 0;
+            *outage = outage.saturating_sub(1);
+            async move {
+                match down {
+                    true => Err(ClientError::Network("kesildi".into())),
+                    false => k.ok_or_else(|| ClientError::NotFound("key".into())),
+                }
+            }
         }
         fn ack(&self, ids: Vec<Uuid>) -> impl Future<Output = Result<()>> + Send {
             self.acked.lock().unwrap().extend(ids);
@@ -822,6 +882,7 @@ mod tests {
             stored: Mutex::default(),
             posts: Mutex::default(),
             acked: Mutex::default(),
+            outage: Mutex::default(),
             keys: [&w.alice, &w.bob, &w.bob2, &w.carol]
                 .iter()
                 .map(|(_, d, k)| {
@@ -951,11 +1012,31 @@ mod tests {
         assert_eq!(sealed.body.recipients.len(), 3, "own device included");
     }
 
+    /// Bob's only device is revoked: before our look at the group, and between it and the message.
+    #[tokio::test]
+    async fn a_message_nobody_could_read_is_not_tried_again() {
+        let w = world();
+        let tp = w.dir.join("trust.json");
+        let a = entry(w.alice.0, w.alice.1, &w.alice.2, "Alice");
+        let b = entry(w.bob.0, w.bob.1, &w.bob.2, "Bob");
+        let me = me(&w.alice);
+        let yes = [(w.bob.1, w.bob.2.fingerprint())];
+        let fe = edge(&w, vec![a.clone(), b]);
+        *fe.race.lock().unwrap() = Some((3, vec![a]));
+        for posts in [1, 0] {
+            let r = send_sealed(&fe, &tp, &me, &yes, fe.conv, &plain("x")).await;
+            assert_eq!(r.unwrap_err().code(), "RECIPIENT_WITHOUT_DEVICE");
+            assert_eq!(std::mem::take(&mut *fe.posts.lock().unwrap()).len(), posts);
+        }
+    }
+
     #[tokio::test]
     async fn persistent_conflict_is_bounded() {
         let w = world();
         let a = entry(w.alice.0, w.alice.1, &w.alice.2, "Alice");
-        let fe = edge(&w, vec![a.clone()]);
+        let b = entry(w.bob.0, w.bob.1, &w.bob.2, "Bob");
+        let fe = edge(&w, vec![a, b]);
+        let yes = [(w.bob.1, w.bob.2.fingerprint())];
         let me = Me {
             user_id: w.alice.0,
             device_id: w.alice.1,
@@ -989,7 +1070,7 @@ mod tests {
                 self.0.ack(ids)
             }
         }
-        let e = send_sealed(&Always(&fe), &w.dir.join("t.json"), &me, &[], fe.conv, &plain("x"))
+        let e = send_sealed(&Always(&fe), &w.dir.join("t.json"), &me, &yes, fe.conv, &plain("x"))
             .await
             .unwrap_err();
         assert!(e.is_api_code("conversation_version"));
@@ -1130,6 +1211,51 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// The history is pulled again after it was erased here: acknowledged long ago, so the pages are
+    /// the only source.
+    #[tokio::test]
+    async fn a_page_with_a_message_put_off_is_pulled_again() {
+        let w = world();
+        let mut fe = edge(&w, vec![]);
+        fe.limits.1 = 2;
+        let all = letters(&w, fe.conv, 0, 6);
+        *fe.stored.lock().unwrap() = all.clone();
+        let local = store(&w.dir.join("bob"));
+        let tp = w.dir.join("bob/trust.json");
+        let sync = async || sync_conversation(&fe, &local, &tp, &me(&w.bob), fe.conv).await.unwrap();
+        // The first message has no key yet; the second one asks again and gets it.
+        *fe.outage.lock().unwrap() = 1;
+        let first = sync().await.new_messages;
+        assert_eq!(first.len(), 5, "the rest does not wait");
+        assert_eq!(sync().await.new_messages, [all[0].message_id]);
+        assert_eq!(local.load().unwrap().conversation(fe.conv).len(), 6);
+        // Nothing is open any more: the next pull starts behind the last page.
+        *fe.pages.lock().unwrap() = 0;
+        assert!(sync().await.new_messages.is_empty());
+        assert_eq!(*fe.pages.lock().unwrap(), 1);
+    }
+
+    /// The edge knows the sender's key no more: that does not hold the history for good.
+    #[tokio::test]
+    async fn a_sender_key_that_is_gone_does_not_hold_the_history() {
+        let w = world();
+        let mut fe = edge(&w, vec![]);
+        fe.limits.1 = 2;
+        fe.keys.clear();
+        *fe.stored.lock().unwrap() = letters(&w, fe.conv, 0, 6);
+        let local = store(&w.dir.join("bob"));
+        let tp = w.dir.join("bob/trust.json");
+        // Cursors count only next to a store.
+        let code = "VIEW_MISMATCH".into();
+        let message_id = Uuid::new_v4();
+        local.append(&[LocalRecord::Failed { message_id, code }]).unwrap();
+        for pages in [3, 1] {
+            *fe.pages.lock().unwrap() = 0;
+            sync_conversation(&fe, &local, &tp, &me(&w.bob), fe.conv).await.unwrap();
+            assert_eq!(*fe.pages.lock().unwrap(), pages);
+        }
     }
 
     /// The edge serves a key of its own for this very device and signs with it.

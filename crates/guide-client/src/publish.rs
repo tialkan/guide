@@ -3,7 +3,7 @@
 //! file its name without ever replacing another one.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use guide_crypto::MAX_FILE_NAME_BYTES;
@@ -175,7 +175,7 @@ pub struct Published {
 }
 
 /// Called when a file is about to be written under its final name, with that path and the
-/// identity of the still empty file.
+/// identity of the still empty file; once more when that changes with the first byte.
 pub type BeforeCopy<'a> = &'a mut dyn FnMut(&Path, Option<(u64, u64)>) -> Result<()>;
 
 /// The two atomic ways to give the temp file its name. Both fail with `AlreadyExists` when the
@@ -228,12 +228,22 @@ fn publish_as(tmp: &Path, dir: &Path, name: &str, steps: &Steps, before_copy: Be
                     Err(e) if taken(&e) => continue,
                     r => r?,
                 };
-                let copied =
-                    before_copy(&target, identity_of(&to)).and_then(|()| copy_verified(&mut from, to, &target));
+                let mut own = identity_of(&to);
+                let copied = before_copy(&target, own).and_then(|()| {
+                    copy_verified(&mut from, to, &target, &mut |id| {
+                        if id == own {
+                            return Ok(());
+                        }
+                        own = id;
+                        before_copy(&target, id)
+                    })
+                });
                 match copied {
                     Ok(m) => marked = m,
                     Err(e) => {
-                        let _ = std::fs::remove_file(&target);
+                        if own.is_some() && identity(&target) == own {
+                            let _ = std::fs::remove_file(&target);
+                        }
                         return Err(e);
                     }
                 }
@@ -245,9 +255,20 @@ fn publish_as(tmp: &Path, dir: &Path, name: &str, steps: &Steps, before_copy: Be
     Err(ClientError::Other("uygun dosya adı bulunamadı".into()))
 }
 
-/// Fill the new, empty file `to` at `target` and read it back. Returns whether it could be marked.
-fn copy_verified(from: &mut File, mut to: File, target: &Path) -> Result<bool> {
+/// Fill the new, empty file `to` at `target` and read it back. `started` gets its identity as soon
+/// as it holds something: FAT and exFAT number a file by its first cluster. Returns whether it
+/// could be marked.
+fn copy_verified(
+    from: &mut File,
+    mut to: File,
+    target: &Path,
+    started: &mut dyn FnMut(Option<(u64, u64)>) -> Result<()>,
+) -> Result<bool> {
     let marked = mark_received(target).is_ok();
+    std::io::copy(&mut (&*from).take(1), &mut to)?;
+    started(identity_of(&to))?;
+    from.rewind()?;
+    to.rewind()?;
     let want = digest(from, &mut to)?;
     to.sync_all()?;
     drop(to);
@@ -272,9 +293,9 @@ fn digest(from: &mut File, to: &mut dyn Write) -> std::io::Result<Vec<u8>> {
 }
 
 /// After a restart: the copy of `tmp` that was being written to `path` (what `before_copy` was
-/// given). `Some` when it is complete. An incomplete one is removed, but only while it is the very
-/// file this device created there, or holds nothing but the beginning of `tmp`: on FAT and exFAT
-/// the identity of a file changes as it grows.
+/// given). `Some` when it is complete. An incomplete one is removed only when it is the very file
+/// this device created there and holds nothing but the beginning of `tmp`. Anything else may be the
+/// user's own: it stays, and `tmp` is saved beside it.
 pub fn settle_copy(
     path: &Path,
     created: Option<(u64, u64)>,
@@ -286,7 +307,7 @@ pub fn settle_copy(
         return Some(path.to_owned());
     }
     let same_file = created.is_some() && identity(path) == created;
-    if same_file || starts_like(path, tmp).unwrap_or(false) {
+    if same_file && starts_like(path, tmp).unwrap_or(false) {
         let _ = std::fs::remove_file(path);
     }
     None
@@ -573,12 +594,16 @@ mod tests {
                 std::fs::write(&path, b"baska").unwrap();
                 assert_eq!(settle(Some((0, 0))), None);
                 assert!(path.exists());
-                // Cut short: known by its identity or by its content.
-                for (left, id) in [("??", id), ("ye", Some((0, 0))), ("", None)] {
+                // Written into since, or another file that only begins alike: kept.
+                for (left, id) in [("baska", id), ("ye", Some((0, 0))), ("", None)] {
                     std::fs::write(&path, left).unwrap();
                     assert_eq!(settle(id), None);
-                    assert!(!path.exists(), "{left:?}");
+                    assert_eq!(std::fs::read(&path).unwrap(), left.as_bytes());
                 }
+                // Cut short: the very file, holding the beginning of ours.
+                std::fs::write(&path, "ye").unwrap();
+                assert_eq!(settle(id), None);
+                assert!(!path.exists());
             }
             std::fs::remove_dir_all(&d).unwrap();
         }
@@ -596,6 +621,24 @@ mod tests {
         });
         assert!(r.is_err());
         assert!(!d.join("a (1).txt").exists() && tmp.exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The copy fails, and by then someone else's file has the name.
+    #[test]
+    fn a_failed_copy_removes_only_its_own_file() {
+        let (d, tmp) = waiting("copy-other");
+        let steps = Steps {
+            link: refused,
+            rename: refused,
+        };
+        let r = publish_as(&tmp, &d, "a.txt", &steps, &mut |path, _| {
+            std::fs::rename(path, d.join("tasinan.txt"))?;
+            std::fs::write(path, b"baska")?;
+            Err(ClientError::Other("günlük".into()))
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(d.join("a (1).txt")).unwrap(), b"baska");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -720,7 +763,7 @@ mod tests {
             println!("identities: temp {id:?}, new {copied:?}, final {:?}", identity(&p.path));
             assert_eq!(std::fs::read(&p.path).unwrap(), b"yeni");
             if kept.is_some() {
-                std::fs::write(&p.path, b"ye").unwrap();
+                File::options().write(true).open(&p.path).unwrap().set_len(2).unwrap();
                 settle_copy(&p.path, copied.unwrap(), &tmp, 4, "");
                 println!("cut copy removed: {}", !p.path.exists());
             }

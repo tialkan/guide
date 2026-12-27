@@ -210,6 +210,11 @@ impl std::fmt::Debug for ApiClient {
 }
 
 impl ApiClient {
+    #[cfg(test)]
+    pub(crate) fn try_once(&mut self) {
+        self.max_attempts = 1;
+    }
+
     pub fn new(edge_url: &str, tls: Arc<rustls::ClientConfig>) -> Result<Self> {
         let url =
             reqwest::Url::parse(edge_url).map_err(|e| ClientError::Profile(format!("sunucu adresi geçersiz: {e}")))?;
