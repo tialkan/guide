@@ -1566,7 +1566,7 @@ impl App {
             Some(Step::Login) if self.wiz.approved.is_some() => 3,
             Some(Step::Login) => 4,
         };
-        // Automatic polling while the administrator has not decided (edge limit 30/min/address).
+        // Automatic polling while the administrator has not decided.
         if current == 2 && !self.wiz.manual_wait && !self.wiz.rejected && !self.wiz.busy {
             let due = self.wiz.last_poll.is_none_or(|t| t.elapsed().as_secs() >= 3);
             if due {

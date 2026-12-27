@@ -477,6 +477,32 @@ async fn watch_outlasts_a_refused_address() {
     assert!(end.unwrap().unwrap_err().ends_session());
 }
 
+/// Two computers wait behind one address and the edge asks one of them to slow down.
+#[tokio::test]
+async fn waiting_for_the_approval_outlasts_a_busy_edge() {
+    let mut e = Edge::new().await;
+    e.guide.store.put(ITEM_ENROLLMENT_ID, b"E").unwrap();
+    e.guide.store.put(ITEM_POLL_SECRET, b"S").unwrap();
+    const POLL: &str = "GET /devices/enrollment/E";
+    let busy = json!({"code": "rate_limited", "requestId": "r", "retryable": true});
+    e.on(POLL, 429, busy);
+    let (answers, seen) = (e.answers.clone(), e.seen.clone());
+    tokio::spawn(async move {
+        while seen.lock().unwrap().iter().filter(|l| l.starts_with(POLL)).count() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let answer = json!({"state": "REJECTED"});
+        answers.lock().unwrap().push((POLL.into(), 200, answer));
+    });
+    let step = Duration::from_millis(10);
+    let end = e.guide.wait_enrollment(step, Duration::from_secs(60)).await;
+    assert_eq!(end.unwrap(), EnrollmentState::Rejected);
+    // An answer that will not change ends the wait.
+    e.guide.store.put(ITEM_ENROLLMENT_ID, b"X").unwrap();
+    e.guide.store.put(ITEM_POLL_SECRET, b"S").unwrap();
+    assert!(e.guide.wait_enrollment(step, Duration::from_secs(60)).await.is_err());
+}
+
 /// Refuses the next `n` writes.
 struct Flaky(MemKeyStore, Shared<u32>);
 

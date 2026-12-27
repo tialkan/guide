@@ -669,19 +669,43 @@ struct CsrEnrollmentRow {
     chain_pem: Option<String>,
 }
 
-/// Poll requests per source address and minute (the endpoint needs no client certificate).
-const POLLS_PER_MINUTE: u32 = 30;
+/// Requests without a client certificate that named no known enrollment or renewal, per source
+/// address and minute.
+const MISSES_PER_MINUTE: u32 = 30;
+/// All enrollment polls of one address and minute. An app polls 20 times a minute and a whole
+/// institution may wait behind one NAT address, so a poll with the right secret is not a miss.
+const POLLS_PER_MINUTE: u32 = 1200;
 
-static POLLS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (i64, u32)>>> =
-    std::sync::LazyLock::new(Default::default);
+#[derive(Default)]
+struct PollBudget(std::collections::HashMap<std::net::IpAddr, (i64, u32, u32)>);
+
+impl PollBudget {
+    fn entry(&mut self, ip: std::net::IpAddr, minute: i64) -> &mut (i64, u32, u32) {
+        self.0.retain(|_, (m, ..)| *m == minute);
+        self.0.entry(ip).or_insert((minute, 0, 0))
+    }
+
+    fn poll(&mut self, ip: std::net::IpAddr, minute: i64) -> bool {
+        let (_, polls, misses) = self.entry(ip, minute);
+        *polls += 1;
+        *polls <= POLLS_PER_MINUTE && *misses < MISSES_PER_MINUTE
+    }
+
+    fn miss(&mut self, ip: std::net::IpAddr, minute: i64) {
+        self.entry(ip, minute).2 += 1;
+    }
+}
+
+static POLLS: std::sync::LazyLock<std::sync::Mutex<PollBudget>> = std::sync::LazyLock::new(Default::default);
 
 fn poll_allowed(ip: std::net::IpAddr) -> bool {
-    let now = now_ms() / 60_000;
-    let mut polls = POLLS.lock().unwrap();
-    polls.retain(|_, (minute, _)| *minute == now);
-    let entry = polls.entry(ip).or_insert((now, 0));
-    entry.1 += 1;
-    entry.1 <= POLLS_PER_MINUTE
+    POLLS.lock().unwrap().poll(ip, now_ms() / 60_000)
+}
+
+/// The answer for an unknown id or a wrong secret; it counts against the address.
+fn poll_missed(ip: std::net::IpAddr) -> ApiErr {
+    POLLS.lock().unwrap().miss(ip, now_ms() / 60_000);
+    ApiErr::not_found()
 }
 
 /// `GET /devices/enrollment/{enrollmentId}` with the one-time poll secret (ADR 0005 step 9).
@@ -695,10 +719,10 @@ pub async fn enrollment_status(peer: &Peer, enrollment_id: &str, secret: &str) -
     )
     .select_one_as::<CsrEnrollmentRow>()
     .await?
-    .ok_or(ApiErr::not_found())?;
+    .ok_or_else(|| poll_missed(peer.0.ip))?;
     let given = sha256_b64(secret.as_bytes());
     if !constant_eq(given.as_bytes(), row.poll_secret_hash.as_bytes()) {
-        return Err(ApiErr::not_found());
+        return Err(poll_missed(peer.0.ip));
     }
     let state = match row.state.as_str() {
         "APPROVED" => EnrollmentState::Approved,
@@ -829,6 +853,8 @@ pub async fn recover_renewal(peer: &Peer, input: CertificateRecoverRequest) -> A
     if !poll_allowed(peer.0.ip) {
         return Err(ApiErr::rate_limited());
     }
+    // Checking a signature is work: every request counts, not only the refused ones.
+    poll_missed(peer.0.ip);
     let ca = super::pki_issuing::require()?;
     let csr_fp = guide_pki::csr_fingerprint(&input.csr).map_err(|_| ApiErr::not_found())?;
     let device = input.device_id.to_string();
@@ -1215,4 +1241,25 @@ pub async fn sign_public_key(device: &str, version: i64) -> laravel::Result<Opti
     db::query!("SELECT sign_public_key FROM device_keys WHERE device_id = {device} AND version = {version}")
         .scalar::<String>()
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_behind_one_address_wait_together_and_guesses_stay_limited() {
+        let (office, other) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let mut budget = PollBudget::default();
+        assert!((0..50 * 20).all(|_| budget.poll(office, 1)), "50 waiting devices");
+        assert!((0..200).all(|_| budget.poll(office, 1)));
+        assert!(!budget.poll(office, 1));
+        assert!(budget.poll(office, 2));
+        for _ in 0..MISSES_PER_MINUTE {
+            assert!(budget.poll(other, 2));
+            budget.miss(other, 2);
+        }
+        assert!(!budget.poll(other, 2) && budget.poll(office, 2));
+        assert!(budget.poll(other, 3));
+    }
 }

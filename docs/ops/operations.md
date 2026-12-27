@@ -89,8 +89,8 @@ kurumun e-posta ya da izleme komutu konabilir. Bildirimin kime gideceğine kurum
 - Bir istemci sertifikası en çok 32 bağlantı tutar. Süren TLS el sıkışmaları ayrı sayılır (256).
 - Sertifikalı yerler doluysa yeni bağlantı bekletilmeden kapatılır; istemci yeniden dener.
 - **Toplu kayıt:** Çok sayıda cihaz aynı NAT adresinin arkasından birlikte kaydedilecekse `GUIDE_MAX_ANONYMOUS_PER_IP` değerini geçici olarak yükseltin.
-  Onay bekleme yoklaması ayrıca adres başına dakikada 30 istekle sınırlıdır ve ayarı yoktur. Bekleyen her uygulama 3 saniyede bir (dakikada 20) yoklar;
-  aynı adresin arkasında iki cihaz birlikte beklerse sınır aşılır ve fazlası 429 alır. Kayıt kaybolmaz. Cihazları sırayla kaydedip onaylayın ya da onaydan sonra yeniden yoklayın.
+  Onay bekleme yoklaması adres başına dakikada 1200 istekle sınırlıdır: aynı adresin arkasında 60 uygulama birlikte bekleyebilir.
+  Bilinmeyen kayıt numarası ya da yanlış sır ise adres başına dakikada 30 denemeden sonra 429 alır.
 
 ## Log
 

@@ -689,13 +689,16 @@ impl Guide {
         Ok(st.state)
     }
 
-    /// Poll until APPROVED/REJECTED or `timeout` (edge limit: 30 polls/min per address).
+    /// Poll until APPROVED/REJECTED or `timeout`. A refusal that passes (no network, 429, 503)
+    /// does not end the wait: the administrator may need hours.
     pub async fn wait_enrollment(&mut self, interval: Duration, timeout: Duration) -> Result<EnrollmentState> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let s = self.poll_enrollment().await?;
-            if s != EnrollmentState::Pending || tokio::time::Instant::now() + interval > deadline {
-                return Ok(s);
+            let last = tokio::time::Instant::now() + interval > deadline;
+            match self.poll_enrollment().await {
+                Ok(EnrollmentState::Pending) if !last => {}
+                Err(e) if e.is_retryable() && !last => {}
+                end => return end,
             }
             tokio::time::sleep(interval).await;
         }
