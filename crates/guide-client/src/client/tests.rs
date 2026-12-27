@@ -1129,3 +1129,222 @@ async fn a_login_as_someone_else_does_not_open_the_history() {
     e.guide.login("mehmet", "p").await.unwrap();
     assert_eq!(e.guide.config.user_id, Some(other));
 }
+
+/// The message of a file share, sealed for both devices of the chat.
+fn share_message(e: &Edge, conv: Uuid, ids: &[Uuid]) -> SealedMessage {
+    let [me, _] = e.pair();
+    let to = e.pair().map(|d| guide_crypto::message::RecipientKey {
+        device_id: d.device_id,
+        key_version: 1,
+        wrap_public_key: d.wrap_public_key,
+    });
+    let header = MessageHeader {
+        protocol: PROTOCOL_VERSION,
+        message_id: Uuid::new_v4(),
+        conversation_id: conv,
+        conversation_version: 3,
+        sender_user_id: me.user_id,
+        sender_device_id: me.device_id,
+        sender_key_version: 1,
+        sent_at: "2026-12-16T10:00:00Z".into(),
+    };
+    let plain = MessagePlain {
+        text: "ektedir".into(),
+        reply_to: None,
+        transfer_ids: ids.to_vec(),
+    };
+    guide_crypto::message::seal_message(header, &plain, &to, &key("recipient")).unwrap()
+}
+
+fn view_of(m: &SealedMessage) -> MessageView {
+    let h = &m.body.header;
+    MessageView {
+        message_id: h.message_id,
+        conversation_id: h.conversation_id,
+        sender_user_id: h.sender_user_id,
+        sender_device_id: h.sender_device_id,
+        received_at: "2026-12-16T10:00:01Z".into(),
+        expires_at: "2099-01-01T00:00:00Z".into(),
+        sealed: m.clone(),
+        delivered_devices: 0,
+        recipient_devices: 2,
+    }
+}
+
+impl Edge {
+    /// What the edge says about our messages in `conv`.
+    fn receipts(&self, conv: Uuid, listed: &[Uuid]) {
+        let row = |id: &Uuid| json!({"messageId": id, "deliveredDevices": 0, "recipientDevices": 2, "readUsers": 0, "recipientUsers": 1});
+        let rows: Vec<Value> = listed.iter().map(row).collect();
+        let r = json!({"conversationId": conv, "readsVisible": false, "receipts": rows});
+        self.on(&format!("GET /conversations/{conv}/receipts"), 200, r);
+    }
+
+    fn page(&self, conv: Uuid, messages: &[MessageView]) {
+        let p = json!({"messages": messages, "nextCursor": null});
+        self.on(&format!("GET /conversations/{conv}/messages"), 200, p);
+    }
+
+    /// Left behind by a process that ended while it shared a file.
+    fn cut_share(&self, marker: Value) -> PathBuf {
+        let path = self
+            .guide
+            .profile
+            .tmp_dir()
+            .join(format!("share-{}.json", Uuid::new_v4()));
+        std::fs::write(&path, marker.to_string()).unwrap();
+        path
+    }
+
+    fn cancelled(&self) -> bool {
+        self.asked(&format!("POST /transfers/{}/cancel", self.id))
+    }
+}
+
+const GONE_PID: u32 = 99_999_999;
+
+/// The process ended between the edge's answer and the local store.
+#[tokio::test]
+async fn a_share_whose_message_arrived_keeps_its_files() {
+    let e = Edge::new().await;
+    let conv = e.chat();
+    let m = share_message(&e, conv, &[e.id]);
+    let id = m.body.header.message_id;
+    e.receipts(conv, &[id]);
+    // Read by everyone already: the edge has only the receipt left.
+    e.page(conv, &[]);
+    let marker = e.cut_share(json!({"pid": GONE_PID, "ids": [e.id], "conversation": conv, "message": m}));
+    e.guide.resume().await;
+    assert!(!e.cancelled() && !marker.exists());
+    let st = e.guide.local_state().unwrap();
+    assert_eq!(
+        (st.messages[&id].text.as_str(), st.messages[&id].outgoing),
+        ("ektedir", true)
+    );
+    assert_eq!(st.messages[&id].transfer_ids, [e.id]);
+}
+
+#[tokio::test]
+async fn a_share_is_undone_only_when_the_edge_does_not_have_its_message() {
+    let e = Edge::new().await;
+    let conv = e.chat();
+    let m = share_message(&e, conv, &[e.id]);
+    let marker = e.cut_share(json!({"pid": GONE_PID, "ids": [e.id], "conversation": conv, "message": m}));
+    // No answer, and a list that ends before it gets back to that time.
+    let others: Vec<Uuid> = (0..200).map(|_| Uuid::new_v4()).collect();
+    e.guide.resume().await;
+    e.receipts(conv, &others);
+    e.guide.resume().await;
+    assert!(!e.cancelled() && marker.exists());
+    e.receipts(conv, &others[..3]);
+    e.guide.resume().await;
+    assert!(e.cancelled() && !marker.exists());
+}
+
+#[tokio::test]
+async fn a_share_cut_short_before_its_message_is_undone_without_asking() {
+    let e = Edge::new().await;
+    let conv = e.chat();
+    let marker = e.cut_share(json!({"pid": GONE_PID, "ids": [e.id], "conversation": conv}));
+    e.guide.resume().await;
+    assert!(e.cancelled() && !marker.exists());
+}
+
+/// v0.1.1 wrote the transfers alone.
+#[tokio::test]
+async fn an_older_marker_is_settled_from_the_chat() {
+    let e = Edge::new().await;
+    let conv = e.chat();
+    let marker = e.cut_share(json!({"pid": GONE_PID, "ids": [e.id]}));
+    let meta = TransferMeta {
+        conversation_id: Some(conv),
+        ..TransferMeta::new(e.id, LocalDirection::Out, "a.txt".into(), now_rfc3339())
+    };
+    e.guide.record_transfer(meta).unwrap();
+    e.guide.resume().await;
+    assert!(!e.cancelled() && marker.exists(), "the edge said nothing");
+    // A message of ours that this device does not know: it may be the one.
+    let m = share_message(&e, conv, &[e.id]);
+    e.receipts(conv, &[m.body.header.message_id]);
+    e.page(conv, &[]);
+    e.guide.resume().await;
+    assert!(!e.cancelled() && marker.exists());
+    e.page(conv, &[view_of(&m)]);
+    e.guide.resume().await;
+    assert!(!e.cancelled() && !marker.exists());
+    // Another share: every message of ours is known here and none names its file.
+    let unsent = TransferView {
+        transfer_id: Uuid::new_v4(),
+        ..e.view()
+    };
+    let id = unsent.transfer_id;
+    e.on(&format!("GET /transfers/{id}"), 200, json!(unsent));
+    let meta = TransferMeta {
+        conversation_id: Some(conv),
+        ..TransferMeta::new(id, LocalDirection::Out, "b.txt".into(), now_rfc3339())
+    };
+    e.guide.record_transfer(meta).unwrap();
+    let marker = e.cut_share(json!({"pid": GONE_PID, "ids": [id]}));
+    e.guide.resume().await;
+    assert!(e.asked(&format!("POST /transfers/{id}/cancel")) && !marker.exists());
+}
+
+/// The edge stores the message and the connection breaks before the answer.
+#[tokio::test]
+async fn a_lost_answer_to_the_message_does_not_undo_the_share() {
+    for stored in [true, false] {
+        let mut e = Edge::new().await;
+        Arc::get_mut(&mut e.guide.api).unwrap().try_once();
+        let conv = e.chat();
+        let h = e.f.env.body.header.clone();
+        let made = TransferView {
+            sender_user_id: h.recipient_user_id,
+            sender_device_id: h.recipient_device_id,
+            recipient_user_id: h.sender_user_id,
+            recipient_device_id: h.sender_device_id,
+            ..e.view()
+        };
+        e.on(&format!("GET /transfers/{}", e.id), 200, json!(made));
+        e.page(conv, &[]);
+        let kept: Arc<Shared<Option<Uuid>>> = Default::default();
+        e.react(move |line, body| {
+            if line == "POST /transfers" {
+                return Some(answer(201, json!(made)).into_bytes());
+            }
+            if line == format!("POST /conversations/{conv}/messages") {
+                let m: SealedMessage = serde_json::from_str(body).unwrap();
+                *kept.lock().unwrap() = stored.then_some(m.body.header.message_id);
+                return Some(vec![]);
+            }
+            if line == format!("GET /conversations/{conv}/receipts") {
+                let rows: Vec<Value> = kept.lock().unwrap().iter()
+                    .map(|id| json!({"messageId": id, "deliveredDevices": 0, "recipientDevices": 2, "readUsers": 0, "recipientUsers": 1}))
+                    .collect();
+                let r = json!({"conversationId": conv, "readsVisible": false, "receipts": rows});
+                return Some(answer(200, r).into_bytes());
+            }
+            None
+        });
+        let src = e.f.root.join("src.bin");
+        let r = e.guide.share_file_in_conversation(conv, &src, "", &[]).await;
+        assert!(!e.cancelled(), "{:?}", e.seen);
+        let markers = || {
+            names_in(&e.guide.profile.tmp_dir())
+                .iter()
+                .filter(|n| n.starts_with("share-"))
+                .count()
+        };
+        if stored {
+            let shared = r.unwrap().message;
+            assert_eq!(shared.transfer_ids, [e.id]);
+            assert!(e.guide.local_state().unwrap().messages.contains_key(&shared.message_id));
+            assert_eq!(markers(), 0);
+        } else {
+            // It could still be under way. Settled at the next connection.
+            assert_eq!(r.unwrap_err().code(), "NETWORK");
+            assert_eq!(markers(), 1);
+            e.guide.resume().await;
+            assert!(e.cancelled() && markers() == 0);
+        }
+    }
+}

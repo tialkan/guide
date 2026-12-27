@@ -339,7 +339,8 @@ fn is_reseal_conflict(e: &ClientError) -> bool {
 }
 
 /// Seal and post with the re-seal rule in the module docs. Returns the edge view and the
-/// sealed message actually accepted.
+/// sealed message actually accepted. `before_post` gets every message before it goes out; its error
+/// ends the send.
 pub async fn send_sealed<A: MessageApi>(
     api: &A,
     trust_path: &Path,
@@ -347,6 +348,7 @@ pub async fn send_sealed<A: MessageApi>(
     approvals: &Approvals,
     conv: Uuid,
     plain: &MessagePlain,
+    before_post: &mut (dyn FnMut(&SealedMessage) -> Result<()> + Send),
 ) -> Result<(MessageView, SealedMessage)> {
     let mut attempts = 0;
     loop {
@@ -373,6 +375,7 @@ pub async fn send_sealed<A: MessageApi>(
             sent_at: now_rfc3339(),
         };
         let sealed = seal_message(header, plain, &recipients, me.keys)?;
+        before_post(&sealed)?;
         match api.post(conv, &sealed).await {
             Ok(v) => return Ok((v, sealed)),
             Err(e) if attempts < 2 && e.status() == Some(409) => {
@@ -679,6 +682,17 @@ mod tests {
     use super::*;
     use crate::api::message_cursor;
     use std::sync::Mutex;
+
+    async fn send_sealed<A: MessageApi>(
+        api: &A,
+        trust_path: &Path,
+        me: &Me<'_>,
+        approvals: &Approvals,
+        conv: Uuid,
+        plain: &MessagePlain,
+    ) -> Result<(MessageView, SealedMessage)> {
+        super::send_sealed(api, trust_path, me, approvals, conv, plain, &mut |_| Ok(())).await
+    }
 
     fn entry(user: Uuid, dev: Uuid, k: &DeviceKeys, name: &str) -> DirectoryEntry {
         DirectoryEntry {
