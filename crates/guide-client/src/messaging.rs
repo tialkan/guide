@@ -187,6 +187,11 @@ impl Peers {
         WRITING.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Whether the people of `conv` are on record.
+    pub fn knows(&self, conv: Uuid) -> bool {
+        self.direct.contains_key(&conv) || self.groups.contains_key(&conv)
+    }
+
     /// Record a conversation seen for the first time. A known one only loses the people who left
     /// the group: they are shown again if they come back. `true`: something changed.
     pub fn note(&mut self, v: &ConversationView, me: Uuid) -> bool {
@@ -225,7 +230,7 @@ impl Peers {
     /// The user founded the group `id` with these people (and `me`). A conversation already known
     /// under this id stays what it is.
     pub fn founded(&mut self, id: Uuid, me: Uuid, users: &[Uuid]) -> bool {
-        let new = !self.direct.contains_key(&id) && !self.groups.contains_key(&id);
+        let new = !self.knows(id);
         if new {
             self.groups.insert(id, users.iter().copied().chain([me]).collect());
         }
@@ -267,8 +272,7 @@ pub async fn check_conversation<A: MessageApi>(
 ) -> Result<()> {
     let id = devs.conversation_id;
     let path = peers_path(trust_path);
-    let seen = |p: &Peers| p.direct.contains_key(&id) || p.groups.contains_key(&id);
-    let first = if seen(&Peers::load(&path)?) {
+    let first = if Peers::load(&path)?.knows(id) {
         None
     } else {
         Some(api.conversation(id).await?)
@@ -284,7 +288,7 @@ pub async fn check_conversation<A: MessageApi>(
             ));
         }
         noted = peers.note(&v, me.user_id);
-        if !seen(&peers) && v.members.len() > 1 {
+        if !peers.knows(id) && v.members.len() > 1 {
             let stranger = v.members.iter().rfind(|m| m.user_id != me.user_id);
             return Err(ClientError::ForeignDevice {
                 name: stranger.map(|m| m.display_name.clone()).unwrap_or_default(),

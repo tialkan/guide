@@ -957,3 +957,104 @@ fn confirmations_from_two_threads_are_both_kept() {
     });
     assert_eq!(TrustStore::load(&path).unwrap().devices.len(), 80);
 }
+
+/// As the edge describes a direct chat between us and `other`.
+fn direct_view(e: &Edge, conv: Uuid, other: &DirectoryEntry) -> ConversationView {
+    let member = |d: &DirectoryEntry| MemberView {
+        user_id: d.user_id,
+        display_name: d.display_name.clone(),
+        role: MemberRole::Member,
+    };
+    ConversationView {
+        conversation_id: conv,
+        kind: ConversationKind::Direct,
+        title: None,
+        members: vec![member(&e.pair()[0]), member(other)],
+        version: 3,
+        created_at: "2026-12-01T00:00:00Z".into(),
+        last_message_at: None,
+        unread: 0,
+    }
+}
+
+/// A profile of v0.1.1: the chat is known from the message store alone, and by now the edge lists
+/// another confirmed person in it.
+#[tokio::test]
+async fn a_chat_known_from_an_older_version_stays_with_its_person() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let conv = e.chat();
+    let [me, peer] = e.pair();
+    let carol = listed(Uuid::new_v4(), Uuid::new_v4(), &DeviceKeys::generate());
+    let mut trust = TrustStore::load(&g.profile.trust_path()).unwrap();
+    trust.confirm(&carol);
+    trust.save(&g.profile.trust_path()).unwrap();
+    std::fs::remove_file(g.profile.peers_path()).unwrap();
+    let cached = LocalRecord::Conversation(direct_view(&e, conv, &peer));
+    g.local_store().unwrap().append(&[cached]).unwrap();
+    e.on(
+        &format!("GET /conversations/{conv}"),
+        200,
+        json!(direct_view(&e, conv, &carol)),
+    );
+    e.lists(conv, conv, &[me, carol]);
+
+    let src = e.f.root.join("src.bin");
+    let codes = async || {
+        [
+            g.conversation_trust(conv).await.unwrap_err().code(),
+            g.send_message(conv, "selam", None, vec![], &[])
+                .await
+                .unwrap_err()
+                .code(),
+            g.share_file_in_conversation(conv, &src, "", &[])
+                .await
+                .unwrap_err()
+                .code(),
+        ]
+    };
+    assert_eq!(codes().await, ["FOREIGN_DEVICE"; 3]);
+
+    // Whom the chat belonged to cannot be read: that is no first sight either.
+    let _ = std::fs::remove_file(g.profile.peers_path());
+    let store = g.profile.local_store_path();
+    let good = std::fs::read(&store).unwrap();
+    std::fs::write(&store, [b"bozuk\n", &good[..]].concat()).unwrap();
+    assert_eq!(codes().await, ["LOCAL_STORE"; 3]);
+    assert!(
+        !e.asked("POST /conversations") && !e.asked("POST /transfers"),
+        "{:?}",
+        e.seen
+    );
+
+    // Nothing is known here: the chat is taken as it is first seen.
+    std::fs::remove_file(&store).unwrap();
+    assert!(g.conversation_trust(conv).await.unwrap().is_empty());
+    let _ = g.send_message(conv, "selam", None, vec![], &[]).await;
+    assert!(e.asked("POST /conversations"));
+}
+
+/// The list replaces what this device remembers only once the people in it are on record.
+#[tokio::test]
+async fn the_list_of_chats_does_not_erase_who_was_known() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let conv = Uuid::new_v4();
+    let carol = listed(Uuid::new_v4(), Uuid::new_v4(), &DeviceKeys::generate());
+    let first = direct_view(&e, conv, &e.pair()[1]);
+    g.local_store()
+        .unwrap()
+        .append(&[LocalRecord::Conversation(first.clone())])
+        .unwrap();
+    e.on("GET /conversations", 200, json!([direct_view(&e, conv, &carol)]));
+    std::fs::write(g.profile.peers_path(), b"bozuk").unwrap();
+    assert_eq!(g.conversations().await.unwrap().len(), 1);
+    assert_eq!(g.local_state().unwrap().conversations[&conv].members, first.members);
+    std::fs::remove_file(g.profile.peers_path()).unwrap();
+    g.conversations().await.unwrap();
+    assert!(
+        !Peers::load(&g.profile.peers_path())
+            .unwrap()
+            .chosen(conv, carol.user_id)
+    );
+}

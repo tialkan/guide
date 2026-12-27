@@ -2764,7 +2764,9 @@ impl Guide {
     /// Conversations with locally tracked unread counts, newest activity first.
     pub async fn conversations(&self) -> Result<Vec<ChatSummary>> {
         let list = self.api.conversations().await?;
-        let st = self.local_state().unwrap_or_default();
+        let stored = self.local_state();
+        let readable = stored.is_ok();
+        let st = stored.unwrap_or_default();
         let changed: Vec<LocalRecord> = list
             .iter()
             .filter(|v| {
@@ -2778,17 +2780,16 @@ impl Guide {
                 LocalRecord::Conversation(v)
             })
             .collect();
-        // Before the new list replaces the stored one, which may show an earlier membership.
-        if let Ok(me) = self.my_user() {
-            let _ = self.note_peers(|p| {
+        // The new list replaces the stored one, which may show an earlier membership, only once that
+        // is on record.
+        if readable && let Ok(me) = self.my_user() {
+            let noted = self.note_peers(|p| {
                 list.iter().fold(false, |changed, v| {
                     let first = st.conversations.get(&v.conversation_id).unwrap_or(v);
                     p.note(first, me) | p.note(v, me) | changed
                 })
             });
-        }
-        if let Ok(l) = self.local_store() {
-            let _ = l.append(&changed);
+            let _ = noted.and_then(|()| self.local_store()?.append(&changed));
         }
         let mut out: Vec<ChatSummary> = list
             .into_iter()
@@ -2820,6 +2821,19 @@ impl Guide {
             peers.save(&path)?;
         }
         Ok(())
+    }
+
+    /// The people of `conv` as this device saw them before there was a `peers.json` (v0.1.1): a
+    /// chat that is only new to that file is not seen for the first time.
+    fn recall_peers(&self, conv: Uuid) -> Result<()> {
+        if Peers::load(&self.profile.peers_path())?.knows(conv) {
+            return Ok(());
+        }
+        let me = self.my_user()?;
+        match self.local_state()?.conversations.get(&conv) {
+            Some(v) => self.note_peers(|p| !p.knows(conv) && p.note(v, me)),
+            None => Ok(()),
+        }
     }
 
     pub async fn create_direct(&self, user_id: Uuid) -> Result<ConversationView> {
@@ -2887,7 +2901,9 @@ impl Guide {
                 r => {
                     let v = r?;
                     // Adding someone here is the user's approval of them.
-                    let _ = self.note_peers(|p| p.joined(id, &add));
+                    let _ = self
+                        .recall_peers(id)
+                        .and_then(|()| self.note_peers(|p| p.joined(id, &add)));
                     return Ok(v);
                 }
             }
@@ -2935,6 +2951,7 @@ impl Guide {
     ) -> Result<StoredMessage> {
         let keys = self.keys()?;
         let me = self.me(&keys)?;
+        self.recall_peers(conv)?;
         let plain = MessagePlain {
             text: text.to_owned(),
             reply_to,
@@ -2982,6 +2999,7 @@ impl Guide {
     pub async fn conversation_trust(&self, conv: Uuid) -> Result<Vec<PendingTrust>> {
         let keys = self.keys()?;
         let me = self.me(&keys)?;
+        self.recall_peers(conv)?;
         let devs = messaging::devices_of(&*self.api, conv).await?;
         match messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, &[], false).await {
             Ok(()) => Ok(vec![]),
@@ -3006,6 +3024,7 @@ impl Guide {
         let keys = self.keys()?;
         let my_device = self.my_device()?;
         let me = self.me(&keys)?;
+        self.recall_peers(conv)?;
         let devs = messaging::devices_of(&*self.api, conv).await?;
         messaging::check_conversation(&*self.api, &self.profile.trust_path(), &devs, &me, approvals, true).await?;
         let targets: Vec<&DirectoryEntry> = devs.devices.iter().filter(|d| d.device_id != my_device).collect();
