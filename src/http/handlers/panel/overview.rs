@@ -5,8 +5,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{age, bytes, decimal, int, local, local_iso, mask, route_icon, route_label, transfer_icon, transfer_state};
-use crate::services::health;
+use crate::services::health::{self, CertificateEnd};
 use crate::services::support::now_ms;
+use crate::services::{backup, pki_issuing};
 
 const UNMEASURED: &str = "Ölçülemiyor";
 
@@ -45,7 +46,7 @@ fn stat_icon(label: &str) -> &'static str {
         "Bellek kullanımı" => "metric-ram",
         "Sıcaklık" => "metric-temperature",
         "Temizlik gecikmesi" => "metric-cleanup",
-        "Konuşma" => "chat-group",
+        "Sohbet" => "chat-group",
         "Saklanan mesaj" => "chat-encrypted",
         "Teslim bekleyen" => "message-delivered-partial",
         _ => "",
@@ -182,6 +183,16 @@ pub async fn index() -> laravel::Result<Response> {
     ));
 
     let messaging = messaging_counts().await?;
+    let upkeep = upkeep().await?;
+    let alerts: Vec<&Value> = upkeep
+        .iter()
+        .filter(|r| r["tone"] == "warn" || r["tone"] == "err")
+        .collect();
+    let alert_tone = if alerts.iter().any(|r| r["tone"] == "err") {
+        "err"
+    } else {
+        "warn"
+    };
     let (ready, checks) = health::ready().await;
     let checks: Vec<Value> = [
         ("database", "Veritabanı"),
@@ -207,9 +218,92 @@ pub async fn index() -> laravel::Result<Response> {
         .unwrap_or_default();
     Ok(view(
         "panel::admin.overview",
-        data! { section => "overview", failed => false, stats, messaging, ready, checks, recent, measured },
+        data! { section => "overview", failed => false, stats, upkeep, alerts, alert_tone, messaging, ready, checks, recent, measured },
     )
     .into_response())
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+fn upkeep_row(label: &str, tone: &str, state: impl Into<String>, detail: impl Into<String>) -> Value {
+    json!({"label": label, "tone": tone, "state": state.into(), "detail": detail.into()})
+}
+
+/// One certificate: an early warning, red from a week before the end. Device certificates live 90
+/// days and are cut to the end of their CA, so that one has to be replaced sooner.
+fn certificate_row(label: &str, name: &str, end: Option<&CertificateEnd>) -> Value {
+    let Some(end) = end else {
+        return upkeep_row(label, "warn", "Okunamadı", "Dosyanın yerini ve iznini denetleyin.");
+    };
+    let (Some(at), Some(days)) = (end.not_after, end.days_left) else {
+        return upkeep_row(
+            label,
+            "mute",
+            "Bitişi bilinmiyor",
+            "Yönetici yeniden oturum açınca görünür.",
+        );
+    };
+    let warn = if name == "issuingCa" { 120 } else { 90 };
+    let (tone, state) = match days {
+        d if d < 0 => ("err", "Süresi doldu".to_string()),
+        0 => ("err", "Bir günden az kaldı".to_string()),
+        d if d <= 7 => ("err", format!("{d} gün kaldı")),
+        d if d <= warn => ("warn", format!("{d} gün kaldı")),
+        d => ("ok", format!("{} gün kaldı", int(d))),
+    };
+    upkeep_row(label, tone, state, format!("Bitiş {}", local(at, false)))
+}
+
+/// What stops the node one day if nobody looks after it: certificates, backups, the directory.
+async fn upkeep() -> laravel::Result<Vec<Value>> {
+    let ends = health::certificate_ends().await?;
+    // The edge signs no certificates without an issuing CA; only a configured one can be missing.
+    let signs = !matches!(pki_issuing::load(), Ok(None));
+    let mut rows = Vec::new();
+    for (name, label, expected) in [
+        ("server", "Sunucu sertifikası", true),
+        ("clientCa", "İstemci CA", true),
+        ("issuingCa", "Sertifika veren CA", signs),
+        ("issuingRoot", "Sertifika veren CA'nın kökü", signs),
+        ("adminBrowser", "Yönetici sertifikası (ilk bitecek olan)", false),
+    ] {
+        let end = ends.iter().find(|c| c.name == name);
+        if expected || end.is_some() {
+            rows.push(certificate_row(label, name, end));
+        }
+    }
+    let now = now_ms();
+    rows.push(match backup::last_success().await? {
+        None => upkeep_row(
+            "Son yedek",
+            "warn",
+            "Düzenli yedek yok",
+            "Bu düğümde alınmış yedek kaydı bulunamadı.",
+        ),
+        Some(at) => upkeep_row(
+            "Son yedek",
+            if now - at > 2 * DAY_MS { "warn" } else { "ok" },
+            format!("{} önce", age(now - at)),
+            local(at, false),
+        ),
+    });
+    let ldap = super::settings::ldap_view().await;
+    let detail = match (ldap["configured"].as_bool(), ldap["tone"].as_str()) {
+        (Some(true), _) => format!(
+            "Son eşitleme: {} · {}",
+            ldap["last_sync"].as_str().unwrap_or("—"),
+            ldap["last_result"].as_str().unwrap_or("—")
+        ),
+        (_, Some("err")) => ldap["last_result"].as_str().unwrap_or_default().into(),
+        _ => String::new(),
+    };
+    rows.push(upkeep_row(
+        "Kurum dizini (LDAP)",
+        ldap["tone"].as_str().unwrap_or("mute"),
+        ldap["state"].as_str().unwrap_or("—"),
+        detail,
+    ));
+    Ok(rows)
 }
 
 /// Aggregate messaging counts only: no conversation titles, members or bodies (ADR 0003).
@@ -229,7 +323,7 @@ async fn messaging_counts() -> laravel::Result<Vec<Stat>> {
     .await?
     .unwrap_or(0);
     Ok(vec![
-        stat("Konuşma", int(conversations), ""),
+        stat("Sohbet", int(conversations), ""),
         stat("Saklanan mesaj", int(stored), "şifreli"),
         stat("Teslim bekleyen", int(pending), "cihaz teslimi"),
     ])
