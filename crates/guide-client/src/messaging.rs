@@ -388,6 +388,8 @@ pub struct SyncReport {
     pub failed: Vec<(Uuid, String)>,
     /// Left unread and unacknowledged for a newer version of this client: `(id, code)`.
     pub skipped: Vec<(Uuid, String)>,
+    /// A message was put off because the edge did not hand out its sender's key just now.
+    pub unfinished: bool,
 }
 
 impl SyncReport {
@@ -395,6 +397,7 @@ impl SyncReport {
         self.new_messages.extend(r.new_messages);
         self.failed.extend(r.failed);
         self.skipped.extend(r.skipped);
+        self.unfinished |= r.unfinished;
         for c in r.conversations {
             if !self.conversations.contains(&c) {
                 self.conversations.push(c);
@@ -445,6 +448,9 @@ pub async fn ingest<A: MessageApi>(
     source: Source,
     batch: MessageBatch,
 ) -> Result<SyncReport> {
+    /// The sender's key could not be had this time, or the edge no longer has it.
+    const RETRY: &str = "RETRY";
+    const NO_KEY: &str = "NO_KEY";
     let (keys, my_device) = (me.keys, me.device_id);
     let unreadable = batch
         .unreadable
@@ -516,8 +522,11 @@ pub async fn ingest<A: MessageApi>(
                         Ok(fp) if kv.fingerprint.as_deref().is_none_or(|f| f == fp) => Ok((kv.sign_public_key, fp)),
                         _ => Err("SENDER_KEY_MISMATCH".to_owned()),
                     },
-                    // Transient: leave unacked, retry on the next pass.
-                    Err(e) => return Err(format!("RETRY:{}", e.code())),
+                    // Leave unacked, retry on the next pass.
+                    Err(e) => {
+                        let gone = e.is_permanent_transfer_error() || matches!(e, ClientError::NotFound(_));
+                        return Err(if gone { NO_KEY } else { RETRY }.to_owned());
+                    }
                 };
                 e.insert(r);
             }
@@ -553,7 +562,8 @@ pub async fn ingest<A: MessageApi>(
                     rep.conversations.push(v.conversation_id);
                 }
             }
-            Err(code) if code.starts_with("RETRY:") => {}
+            Err(code) if code == NO_KEY => {}
+            Err(code) if code == RETRY => rep.unfinished = true,
             Err(code) => {
                 recs.push(LocalRecord::Failed {
                     message_id: id,
@@ -622,6 +632,8 @@ pub async fn sync_conversation<A: MessageApi>(
     let known = !cursors.is_empty();
     let start = cursors.get(&conv).cloned();
     let mut after = start.clone();
+    // Where the next pass starts: never behind a page with a message that was put off.
+    let mut done = start.clone();
     let mut all = SyncReport::default();
     for _ in 0..1000 {
         let page = match api.page(conv, after.clone()).await {
@@ -636,15 +648,18 @@ pub async fn sync_conversation<A: MessageApi>(
         all.merge(ingest(api, local, trust_path, me, Source::Page, page).await?);
         let stuck = last.is_none() || last == after;
         after = last.or(after);
+        if !all.unfinished {
+            done = after.clone();
+        }
         if !more || stuck {
             break;
         }
     }
     // Gone since they were read: records were lost or erased, and with them what the cursors mean.
     let forgotten = known && !path.exists();
-    if after != start
+    if done != start
         && !forgotten
-        && let Some(c) = after
+        && let Some(c) = done
     {
         cursors.insert(conv, c);
         // Lost cursors only cost a longer pull next time.
@@ -688,6 +703,8 @@ mod tests {
         stored: Mutex<Vec<MessageView>>,
         posts: Mutex<Vec<Uuid>>,
         acked: Mutex<Vec<Uuid>>,
+        /// Requests for sender keys that still fail before one is answered.
+        outage: Mutex<usize>,
         keys: Vec<(Uuid, DeviceKeysView)>,
     }
 
@@ -790,7 +807,15 @@ mod tests {
         }
         fn sender_keys(&self, device: Uuid, _v: u32) -> impl Future<Output = Result<DeviceKeysView>> + Send {
             let k = self.keys.iter().find(|(d, _)| *d == device).map(|(_, k)| k.clone());
-            async move { k.ok_or_else(|| ClientError::NotFound("key".into())) }
+            let mut outage = self.outage.lock().unwrap();
+            let down = *outage > 0;
+            *outage = outage.saturating_sub(1);
+            async move {
+                match down {
+                    true => Err(ClientError::Network("kesildi".into())),
+                    false => k.ok_or_else(|| ClientError::NotFound("key".into())),
+                }
+            }
         }
         fn ack(&self, ids: Vec<Uuid>) -> impl Future<Output = Result<()>> + Send {
             self.acked.lock().unwrap().extend(ids);
@@ -832,6 +857,7 @@ mod tests {
             stored: Mutex::default(),
             posts: Mutex::default(),
             acked: Mutex::default(),
+            outage: Mutex::default(),
             keys: [&w.alice, &w.bob, &w.bob2, &w.carol]
                 .iter()
                 .map(|(_, d, k)| {
@@ -1140,6 +1166,51 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// The history is pulled again after it was erased here: acknowledged long ago, so the pages are
+    /// the only source.
+    #[tokio::test]
+    async fn a_page_with_a_message_put_off_is_pulled_again() {
+        let w = world();
+        let mut fe = edge(&w, vec![]);
+        fe.limits.1 = 2;
+        let all = letters(&w, fe.conv, 0, 6);
+        *fe.stored.lock().unwrap() = all.clone();
+        let local = store(&w.dir.join("bob"));
+        let tp = w.dir.join("bob/trust.json");
+        let sync = async || sync_conversation(&fe, &local, &tp, &me(&w.bob), fe.conv).await.unwrap();
+        // The first message has no key yet; the second one asks again and gets it.
+        *fe.outage.lock().unwrap() = 1;
+        let first = sync().await.new_messages;
+        assert_eq!(first.len(), 5, "the rest does not wait");
+        assert_eq!(sync().await.new_messages, [all[0].message_id]);
+        assert_eq!(local.load().unwrap().conversation(fe.conv).len(), 6);
+        // Nothing is open any more: the next pull starts behind the last page.
+        *fe.pages.lock().unwrap() = 0;
+        assert!(sync().await.new_messages.is_empty());
+        assert_eq!(*fe.pages.lock().unwrap(), 1);
+    }
+
+    /// The edge knows the sender's key no more: that does not hold the history for good.
+    #[tokio::test]
+    async fn a_sender_key_that_is_gone_does_not_hold_the_history() {
+        let w = world();
+        let mut fe = edge(&w, vec![]);
+        fe.limits.1 = 2;
+        fe.keys.clear();
+        *fe.stored.lock().unwrap() = letters(&w, fe.conv, 0, 6);
+        let local = store(&w.dir.join("bob"));
+        let tp = w.dir.join("bob/trust.json");
+        // Cursors count only next to a store.
+        let code = "VIEW_MISMATCH".into();
+        let message_id = Uuid::new_v4();
+        local.append(&[LocalRecord::Failed { message_id, code }]).unwrap();
+        for pages in [3, 1] {
+            *fe.pages.lock().unwrap() = 0;
+            sync_conversation(&fe, &local, &tp, &me(&w.bob), fe.conv).await.unwrap();
+            assert_eq!(*fe.pages.lock().unwrap(), pages);
+        }
     }
 
     /// The edge serves a key of its own for this very device and signs with it.
