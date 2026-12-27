@@ -610,7 +610,8 @@ mod tests {
         assert!(probe(&d, &steps).unwrap());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         #[cfg(unix)]
-        {
+        // SAFETY: no arguments, cannot fail. Root may write anywhere.
+        if unsafe { libc::geteuid() } != 0 {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
             let e = check_dest_dir(&d).unwrap_err().to_string();
@@ -678,7 +679,14 @@ mod tests {
     #[ignore]
     fn publishing_into_a_real_folder() {
         let d = PathBuf::from(std::env::var_os("GUIDE_DEST_DIR").expect("GUIDE_DEST_DIR"));
-        let d = check_dest_dir(&d).unwrap().dir.join(uuid::Uuid::new_v4().to_string());
+        let list = |d: &Path| -> std::collections::BTreeSet<_> {
+            std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect()
+        };
+        let before = list(&d);
+        let dest = check_dest_dir(&d).unwrap();
+        println!("{dest:?}");
+        assert_eq!(list(&d), before, "the probe leaves nothing");
+        let d = dest.dir.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&d).unwrap();
         std::fs::write(d.join("a.txt"), b"eski").unwrap();
         for (name, steps) in [
@@ -719,13 +727,7 @@ mod tests {
             let _ = std::fs::remove_file(&tmp);
         }
         assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"eski");
-        println!(
-            "{:?}",
-            std::fs::read_dir(&d)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect::<Vec<_>>()
-        );
+        println!("{:?}", list(&d));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

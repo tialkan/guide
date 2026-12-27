@@ -229,8 +229,8 @@ trait Roaming {
 }
 
 /// Read a record; one that roams (written up to v0.1.1) is first replaced by a local one and read
-/// back. If the store refuses the move, the old record stays, is used, and the move is tried again
-/// next time: a device without its keys would be worse.
+/// back. If the store refuses the move or keeps the old kind, the record is used as it is and the
+/// move is tried again next time: a device without its keys would be worse.
 #[cfg(any(target_os = "windows", test))]
 fn read_localized(store: &impl Roaming, item: &str) -> Result<Option<Vec<u8>>> {
     let data = match store.read(item)? {
@@ -363,7 +363,8 @@ mod wincred {
     use super::*;
     use windows_sys::Win32::Foundation::{ERROR_NO_SUCH_LOGON_SESSION, ERROR_NOT_FOUND, FILETIME, GetLastError};
     use windows_sys::Win32::Security::Credentials::{
-        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+        CRED_PERSIST, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
+        CredWriteW,
     };
 
     pub struct Ring {
@@ -420,6 +421,12 @@ mod wincred {
         }
 
         fn write_local(&self, item: &str, data: &[u8]) -> Result<()> {
+            self.write(item, data, CRED_PERSIST_LOCAL_MACHINE)
+        }
+    }
+
+    impl Ring {
+        fn write(&self, item: &str, data: &[u8], persist: CRED_PERSIST) -> Result<()> {
             let (mut target, mut user) = (self.target(item), wide(item));
             let mut blob = Zeroizing::new(data.to_vec());
             let c = CREDENTIALW {
@@ -433,7 +440,7 @@ mod wincred {
                 },
                 CredentialBlobSize: blob.len() as u32,
                 CredentialBlob: blob.as_mut_ptr(),
-                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                Persist: persist,
                 AttributeCount: 0,
                 Attributes: std::ptr::null_mut(),
                 TargetAlias: std::ptr::null_mut(),
@@ -481,6 +488,13 @@ mod wincred {
         for part in ["deneme", "deneme#1", "deneme#2"] {
             assert!(store.0.read(part).unwrap().unwrap().1, "{part}");
         }
+        // As v0.1.1 wrote it.
+        let roaming = windows_sys::Win32::Security::Credentials::CRED_PERSIST_ENTERPRISE;
+        let part = store.0.read("deneme#1").unwrap().unwrap().0;
+        store.0.write("deneme#1", &part, roaming).unwrap();
+        assert!(!store.0.read("deneme#1").unwrap().unwrap().1);
+        assert_eq!(*store.get("deneme").unwrap().unwrap(), secret);
+        assert!(store.0.read("deneme#1").unwrap().unwrap().1);
         store.delete("deneme").unwrap();
         assert!(store.get("deneme").unwrap().is_none());
     }
@@ -686,6 +700,8 @@ mod tests {
         writes: Cell<usize>,
         refuse: Cell<bool>,
         damage: Cell<bool>,
+        /// Writes succeed but leave the record roaming.
+        stubborn: Cell<bool>,
     }
 
     impl Roaming for Vault {
@@ -699,7 +715,9 @@ mod tests {
             }
             self.writes.set(self.writes.get() + 1);
             let n = data.len() - usize::from(self.damage.replace(false));
-            self.items.borrow_mut().insert(item.into(), (data[..n].to_vec(), true));
+            self.items
+                .borrow_mut()
+                .insert(item.into(), (data[..n].to_vec(), !self.stubborn.get()));
             Ok(())
         }
     }
@@ -731,6 +749,9 @@ mod tests {
         vault.refuse.set(true);
         assert_eq!((read(), local()), (s.clone(), 0));
         vault.refuse.set(false);
+        vault.stubborn.set(true);
+        assert_eq!((read(), local()), (s.clone(), 0));
+        vault.stubborn.set(false);
         vault.damage.set(true);
         assert_eq!((read(), local()), (s.clone(), 3));
         let writes = vault.writes.get();
