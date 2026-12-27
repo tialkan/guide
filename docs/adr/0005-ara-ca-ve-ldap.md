@@ -74,3 +74,15 @@ Kılavuz 4.1.1 CA özel anahtarının edge'e konmamasını ister. Mevcut akışt
   - L04: yönetici grubu rolü.
   - L05: devre dışı bırakılan hesabın eşitlemede oturumunun kapanması.
   - L06: düz `ldap://` reddi ve filtre enjeksiyonu kaçışı.
+
+## Ek: ara CA değişimi, kayıt sırası ve dizin eşitlemesi (2026-12-27)
+
+**Ara CA değişimi.**
+- Her ara CA'nın adı benzersizdir (ad, tarih ve anahtar özetinin ilk haneleri). v0.1.1 her ara CA'ya aynı adı veriyordu; aynı adlı değişim kayıtlı cihazları düşürür.
+- CRL yalnız kendi ara CA'sının seri numaralarını içerir (`device_certificates.issuer_fingerprint`). Eski ara CA'dan çıkıp iptal edilen cihazı TLS değil, sunucudaki cihaz durumu denetimi reddeder.
+- Cihaz sertifikası ara CA'dan uzun yaşamaz. Bu yüzden ara CA, bitmesine en az 120 gün kala değiştirilir. Yeni dosyalar için `serve` yeniden başlatılır.
+- Süresi biten ara CA ile onay ve yenileme 503 `issuing_ca_expired` döner. Yenileme sertifikanın ömrünü uzatmayacaksa 409 `renewal_not_longer` döner.
+
+**Kayıt sırası.** Sunucu önce anahtar sahipliği kanıtını ve sınamayı, sonra kayıt kodunu, en son parolayı denetler. Geçersiz kod ile yanlış parola aynı yanıtı alır; yanlış parolada kod harcanmaz.
+
+**Dizin eşitlemesi.** Kullanıcı süzgeci eşitlemede de uygulanır; dışında kalan hesap kapanır. Eşitlemenin kapattığı hesap (`disabled_by = 'ldap'`), kişi dizine dönünce açılır; yöneticinin kilidi kalır. Eşitleme arka planda ve tek kopya çalışır (409 `ldap_sync_running`).

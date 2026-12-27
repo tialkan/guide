@@ -44,3 +44,14 @@
 **Kalan riskler.** Okundu bilgisi iletişim grafiğine "ne zaman okudu" üst verisini ekler. Edge bunu görür, içerik görmez. Kötü niyetli bir edge sahte okundu bildirebilir; okundu bilgisi imzalı değildir ve kanıt niteliği taşımaz (teslim kanıtı makbuzdur).
 
 **Testler.** `tests/guide/read_receipts.rs`: üye bildirir ve gönderen görür (tam teslim sonrası gövde silinmişken de); üye olmayan reddedilir; çıkarılmış üye reddedilir; kurum politikası kapalıyken 403 ve okuma sayısı gizlenir; kullanıcı tercihi kapalıyken göndermez ve görmez; grup sayımı (0/2 → 1/2 → 2/2, sonradan eklenen paydaya girmez); temizlikte süresi dolan okundu kayıtları silinir. Mobil çekirdek: `crates/guide-mobile-core/tests/e2e_edge.rs` okundu akışı.
+
+## Ek: kişi sabitleme ve v2 koşulları (2026-12-27)
+
+**Bugün.** İstemci her sohbetin kişilerini ilk gördüğünde kendi cihazında sabitler (`peers.json`). Edge listeye başka kişinin cihazını koyarsa gönderim `FOREIGN_DEVICE` ile durur. Bu cihazdan gönderilmiş görünen mesaj yalnız cihazın kendi anahtarıyla doğrulanır; uymazsa `OWN_KEY_MISMATCH` olarak ayrılır. Üye listesini yine edge verir; imzalı üyelik v2 işidir.
+
+**Neden v2.** Bugünkü mesajda gönderen sayacı ve önceki mesaja bağ yoktur. Edge bir mesajı saklarsa ya da sırasını değiştirirse alıcı bunu fark etmez. v2'nin kapsamı: gönderen sayacı, önceki mesajın özeti, imzalı üyelik.
+
+**Yayılma koşulları.**
+1. Önce v2 okuyabilen istemciler yayılır. 0.1.2 istemcisi v2'yi okuyamaz ama yeni sürümlü mesajı bozuk saymaz: `UNSUPPORTED_VERSION` olarak atlar, onaylamaz, mesaj sunucuda bekler. v0.1.1 istemcisi yeni alanlı mesajda takılır.
+2. v2 yazma sunucu ayarıyla açılır. İstemci v2'yi ancak sohbetteki bütün cihazlar v2 bildirdiyse yazar.
+3. Geri dönüş ayarı kapatmaktır. Bekleyen v2 mesajları teslim edilene ya da süresi dolana kadar sunucu paketi eski sürüme döndürülmez.

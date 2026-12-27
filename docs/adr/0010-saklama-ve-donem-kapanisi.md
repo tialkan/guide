@@ -12,3 +12,10 @@
 - `audit:checkpoint --export-dir <dizin>`: dizin yoksa hata (oluşturulmaz), dizindeki tüm kontrol noktaları zincire karşı doğrulanır, sorun varsa yazılmaz, yeni dosya atomik yazılır. `audit:verify --checkpoint-dir <dizin>` dizindeki tüm dosyalarla doğrular; okunamayan dosya sorun sayılır. `ops/systemd/guide-audit-export.{service,timer}` günlük çalıştırır; hedef bağlama yoksa `AssertPathIsMountPoint` birimi başarısız kılar.
 
 **Sonuç.** Zincir sürekliliği arşivden sonra da kanıtlanabilir; arşiv dosyası ve dış kontrol noktaları düğüm dışında tutulmalıdır (operatör). DB'ye yazma yetkisi olan biri tetikleyicileri kaldırabilir; bunun tespiti dış kontrol noktalarına dayanır (değişmedi). Diğer sınıflar (oturum, belirteç, aktarım üst verisi, hesap) için süre ve temizlik hâlâ yoktur. Testler: `findings::retention_archives_audit_periods_and_keeps_disposal_records_for_their_period`, `findings::checkpoints_are_exported_off_node_and_verified_as_a_set`.
+
+**Ek (2026-12-27).**
+- `disposal_retention_days` varsayılanı ve alt sınırı 1096 gündür (üç yılın içine 29 Şubat girebilir). Göç 001000 daha kısa ayarı yükseltir. Yönetmelik m.7/3 imha kayıtlarını kapsar; denetim izinin üç yılı teknik ekibin seçimidir ve hukuk görüşü bekler.
+- Dönem kapanışı eksik satırın üzerinden geçmez. Yarıda kesilen kapanış sonraki turda tamamlanır. Var olan arşiv dosyasının üzerine yazılmaz.
+- Oturumlar, yenileme belirteçleri ve panel oturumları artık temizlenir. Aktarım ve mesaj üst verisi ile hesaplar için süre hâlâ yoktur (`docs/security/retention.md`).
+- Kısa ömürlü sınıflarda silinen satır sayısı gün gün toplanır (`purge_counts`) ve ertesi gün `retention.purge` olayıyla denetim izine yazılır.
+- Sistem saati şüpheliyse bu işlerin hiçbiri çalışmaz (`src/transfers/clock.rs`).

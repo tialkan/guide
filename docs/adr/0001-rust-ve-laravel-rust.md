@@ -20,3 +20,10 @@
 **Etki.** G02/G03/G04'teki teknoloji adları değişir, işlevsel gereksinimler değişmez. Kabul testleri aynı kimliklerle (T01–T19) uygulanır; Electron'a özgü ifadeler masaüstü istemcisine karşılık gelir.
 
 **Risk.** laravel-rust beta (1.0 öncesi kırıcı değişiklik olabilir); sürüm `Cargo.lock` ile sabit.
+
+**Ek (2026-12-27): yükseltme kuralı.**
+- Çerçeve 0.3 sürümünde sabittir. Sonraki kırıcı sürümler (0.4 ile 0.7 arası) alınmadı.
+- Her GUIDE sürümünden önce laravel-rust değişiklik günlüğü okunur. Güvenlik düzeltmesi varsa yükseltme ya da geri taşıma o sürüme girer; yoksa neden beklendiği sürüm kaydına yazılır.
+- Yükseltme kendi dalında yapılır ve başka değişiklikle karıştırılmaz.
+- RustSec duyuruları haftada bir ve `Cargo.lock` her değiştiğinde taranır (`.github/workflows/danisma.yml`). Kabul edilen istisnalar gerekçesiyle `deny.toml` içindedir.
+- Derleyici sürümü `rust-toolchain.toml` ile sabittir; yükseltmesi ayrı bir değişikliktir.

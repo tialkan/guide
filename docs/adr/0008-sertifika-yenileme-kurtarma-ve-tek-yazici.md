@@ -53,3 +53,11 @@ içindir; iki düğümün aynı ağ diskini paylaşması desteklenmez (WAL yerel
 - İstemci: `pending_renewal_candidate_is_kept_for_recovery`.
 - Kabul: T02 (yanıt kaybı → aynı sertifika; iptal → yeniden kayıt), T12 (çalışan düğümde ikinci `serve`/`migrate`/`backup:restore` reddi).
 - Kalan risk: 5 dk sonra kaybolan yanıt yönetici onaylı yeniden kayıt gerektirir.
+
+## Ek: yenilemeyi istemci başlatır (2026-12-27)
+
+- Masaüstü, mobil ve komut satırı istemcisi parolalı girişte sertifikanın ömrüne bakar. Üçte ikisi geçtiyse yeniler. Deneme 24 saatte en çok birdir.
+- Yenileme oturumu bitirir. İstemci aynı parolayla kendisi yeniden girer; kullanıcı ikinci kez parola yazmaz.
+- Yenileme başarısız olursa giriş engellenmez. Yarım kalan yenileme önce tamamlanır.
+- Akış istemcidedir, bu yüzden v0.1.1 sunucusuyla da çalışır. Süresi bitmiş sertifika yenilenemez; yeniden kayıt gerekir (§2).
+- Bu yenileme cihazın imza ve sarma anahtarlarını değiştirmez. Sunucudaki anahtar yenileme ucunu (F-22) hiçbir istemci çağırmaz: önce istemcide sürümlü anahtar saklama gerekir, yoksa eski sürüme sarılmış bekleyen içerik açılamaz.
