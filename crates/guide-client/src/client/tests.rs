@@ -471,6 +471,30 @@ async fn a_copy_cut_short_is_replaced_by_the_whole_file() {
     assert_eq!(std::fs::read(&half).unwrap(), whole);
 }
 
+/// Between the crash and the restart the user wrote a file of their own into the unfinished one.
+#[tokio::test]
+async fn a_file_changed_since_the_crash_is_kept_and_ours_saved_beside_it() {
+    let e = Edge::new().await;
+    let whole = std::fs::read(e.f.root.join("src.bin")).unwrap();
+    let (tmp, theirs) = (e.f.dest.join(".guide-x.part"), e.f.dest.join("maaş-bordrosu.pdf"));
+    std::fs::write(&tmp, &whole).unwrap();
+    std::fs::write(&theirs, "notlarım").unwrap();
+    let mut j = e.guide.journal().unwrap();
+    j.put(JournalEntry {
+        file_name: Some("maaş-bordrosu.pdf".into()),
+        temp_path: Some(tmp),
+        final_path: Some(theirs.clone()),
+        temp_identity: publish::identity(&theirs),
+        file_hash: Some(guide_crypto::sha256_b64(&whole)),
+        ..e.entry(Stage::Verified)
+    })
+    .unwrap();
+    let o = e.guide.resume_receive(e.id).await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "notlarım");
+    assert_eq!(names_in(&e.f.dest), ["maaş-bordrosu (1).pdf", "maaş-bordrosu.pdf"]);
+    assert_eq!(std::fs::read(&o.path).unwrap(), whole);
+}
+
 #[tokio::test]
 async fn wiping_leaves_no_history_and_keeps_confirmed_devices() {
     let e = Edge::new().await;
