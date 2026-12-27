@@ -25,9 +25,20 @@ use crate::config::guide::Guide;
 pub struct PeerInfo {
     pub ip: IpAddr,
     pub cert_fingerprint: Option<String>,
-    /// End of that certificate, Unix ms.
+    /// End of that certificate, or of the issuing CA presented with it if that is earlier; Unix ms.
     pub cert_not_after: Option<i64>,
 }
+
+impl PeerInfo {
+    /// TLS compared the dates when the connection started; it may have outlived them since.
+    pub fn cert_expired(&self) -> bool {
+        self.cert_not_after.is_some_and(|end| now_ms() > end)
+    }
+}
+
+/// 401 code for [`PeerInfo::cert_expired`]. The answer also closes the connection, so the client's next
+/// try meets TLS, whose refusal every client version explains as an expired certificate.
+pub const CERT_EXPIRED: &str = "certificate_expired";
 
 /// Request headers the listener strips from client input (and sets itself, informationally).
 pub const PEER_CERT_HEADER: &str = "x-guide-client-cert-fingerprint";
@@ -56,6 +67,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Peer {
             .cloned()
             .ok_or(ApiErr::unauthorized("tls_required"))?;
         check_cidr(info.ip).await?;
+        if info.cert_expired() {
+            return Err(ApiErr::unauthorized(CERT_EXPIRED));
+        }
         // ADR 0005: a revoked certificate is refused here too, whatever the TLS layer decided.
         if let Some(fp) = &info.cert_fingerprint
             && super::pki_issuing::is_revoked(fp).await?

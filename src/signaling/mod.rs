@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::services::auth::Principal;
+use crate::services::auth::{PeerInfo, Principal};
 
 pub const MAX_MESSAGES_PER_SECOND: u32 = 50;
 /// Per-socket outgoing queue; a client that cannot keep up loses hints, not the connection state.
@@ -26,6 +26,9 @@ pub const MAX_CONNECTIONS_PER_USER: usize = 8;
 /// The server pings every socket at this interval; one that sends nothing (not even a pong) for
 /// two intervals is closed. A peer that vanished without FIN would otherwise stay "online".
 pub const PING_EVERY: Duration = Duration::from_secs(25);
+
+/// How often an open socket's session, network and certificate are looked at again.
+const RECHECK_EVERY: Duration = Duration::from_secs(5);
 
 fn ping_every() -> Duration {
     #[cfg(any(test, feature = "testing"))]
@@ -207,7 +210,7 @@ impl Hub {
 }
 
 /// Serve one authorized connection. Runs inside the application context.
-pub async fn run(socket: WebSocket, principal: Principal) {
+pub async fn run(socket: WebSocket, principal: Principal, peer: PeerInfo) {
     let (mut sink, stream) = socket.split();
     let (tx, rx) = mpsc::channel(OUTGOING_QUEUE);
     let Some(id) = hub().register(&principal, tx) else {
@@ -225,6 +228,9 @@ pub async fn run(socket: WebSocket, principal: Principal) {
     tokio::select! {
         () = relay(id, &principal, sink, stream, rx, every, &seen) => {}
         () = silence(&seen, 2 * every) => {}
+        // No `session.revoked`, after which clients ask for the password: it would not help. They
+        // reconnect, and TLS tells them why that fails.
+        () = certificate_end(&peer) => {}
     }
     hub().unregister(id);
 }
@@ -240,6 +246,13 @@ async fn silence(seen: &Mutex<Instant>, limit: Duration) {
     }
 }
 
+/// Resolves once the certificate behind the socket has expired.
+async fn certificate_end(peer: &PeerInfo) {
+    while !peer.cert_expired() {
+        tokio::time::sleep(RECHECK_EVERY).await;
+    }
+}
+
 async fn relay(
     id: u64,
     principal: &Principal,
@@ -250,7 +263,7 @@ async fn relay(
     seen: &Mutex<Instant>,
 ) {
     let mut window = (Instant::now(), 0u32);
-    let mut recheck = tokio::time::interval(Duration::from_secs(5));
+    let mut recheck = tokio::time::interval(RECHECK_EVERY);
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

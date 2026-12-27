@@ -77,6 +77,9 @@ async fn gate(request: &Request) -> Option<(StatusCode, &'static str)> {
     let Some(fingerprint) = peer.cert_fingerprint.as_deref() else {
         return Some((StatusCode::FORBIDDEN, "certificate"));
     };
+    if peer.cert_expired() {
+        return Some((StatusCode::FORBIDDEN, auth::CERT_EXPIRED));
+    }
     match admin_for_certificate(fingerprint).await {
         Ok(Some(_)) => {}
         Ok(None) => return Some((StatusCode::FORBIDDEN, "certificate_unknown")),

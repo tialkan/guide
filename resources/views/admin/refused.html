@@ -1,12 +1,12 @@
 {% extends "panel::layouts.panel" %}
-{% block title %}{% if reason == "certificate" or reason == "certificate_unknown" %}Yönetici sertifikası gerekli{% else %}Erişim reddedildi{% endif %}{% endblock %}
+{% block title %}{% if reason in ["certificate", "certificate_unknown", "certificate_expired"] %}Yönetici sertifikası gerekli{% else %}Erişim reddedildi{% endif %}{% endblock %}
 {% block body %}{% from "panel::partials.ui" import icon, tag, empty %}
 <main id="icerik" class="auth" tabindex="-1">
   <section class="panel" aria-labelledby="baslik">
-    {% if reason == "certificate" or reason == "certificate_unknown" %}
+    {% if reason in ["certificate", "certificate_unknown", "certificate_expired"] %}
     <h1 id="baslik">Yönetici sertifikası gerekli</h1>
     <div class="notice err" role="alert"><strong>{{ icon("certificate") }}Yetkisiz</strong>
-      {% if reason == "certificate" %}Bu tarayıcı bir istemci sertifikası sunmadı.{% else %}Bu tarayıcının sunduğu sertifika etkin bir yöneticiye kayıtlı değil.{% endif %}
+      {% if reason == "certificate" %}Bu tarayıcı bir istemci sertifikası sunmadı.{% elif reason == "certificate_expired" %}Bu tarayıcının sertifikasının süresi doldu.{% else %}Bu tarayıcının sunduğu sertifika etkin bir yöneticiye kayıtlı değil.{% endif %}
       Yönetim paneli yalnız kayıtlı yönetici tarayıcı sertifikasıyla açılır.</div>
     <ol class="steps">
       <li>Kurum sertifika yetkilisinden size verilen yönetici sertifika dosyasını (<code>.p12</code>) alın.</li>

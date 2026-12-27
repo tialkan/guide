@@ -319,14 +319,12 @@ impl Listener {
         };
         drop(handshake);
         let Ok(Ok(tls)) = tls else { return };
-        let certificate = tls.get_ref().1.peer_certificates().and_then(|certs| certs.first());
-        let fingerprint = certificate.map(|der| guide_pki::fingerprint(der));
+        let presented = tls.get_ref().1.peer_certificates().unwrap_or_default();
+        let fingerprint = presented.first().map(|der| guide_pki::fingerprint(der));
         let peer = PeerInfo {
             ip: address.ip(),
             cert_fingerprint: fingerprint.clone(),
-            cert_not_after: certificate
-                .and_then(|der| guide_pki::cert_info(der).ok())
-                .map(|info| info.not_after * 1000),
+            cert_not_after: guide_pki::chain_end(presented).map(|end| end * 1000),
         };
         let gap = self.body_gap;
         let service = self.router.clone().map_request(move |request: Request<Incoming>| {

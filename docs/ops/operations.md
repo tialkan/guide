@@ -155,6 +155,7 @@ yazar; 7 günden sonra her gün yazar. Yönetici sertifikasının bitişi yalnı
 
 ### Ara CA yenileme
 
+  Süre açık bir bağlantı sürerken dolarsa sunucu isteği 401 `certificate_expired` ile reddeder ve bağlantıyı kapatır.
 **Sürüm koşulu:** Bu adımları CA makinesindeki `guide-edge` 0.1.2 ya da daha yeniyse uygulayın. 0.1.1 ve öncesi
 her ara CA'ya aynı adı verir. Aynı adlı yeni ara CA kurulunca **önceden kayıtlı bütün cihazlar TLS bağlantısında reddedilir**
 ve hepsinin yeniden kaydolması gerekir. 0.1.1 ile ara CA'yı değiştirmeyin, önce sürümü yükseltin.

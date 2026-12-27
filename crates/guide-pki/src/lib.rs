@@ -411,6 +411,17 @@ pub fn cert_info(der: &[u8]) -> Result<CertInfo> {
     })
 }
 
+/// Until when a presented chain (leaf first) is good, Unix seconds: the earliest end of the leaf and
+/// the CAs sent with it. A root sent along does not count, since a trust anchor's end is not checked.
+pub fn chain_end(chain: &[CertificateDer<'_>]) -> Option<i64> {
+    let (leaf, above) = chain.split_first()?;
+    let above = above.iter().filter_map(|der| {
+        let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+        (cert.issuer().as_raw() != cert.subject().as_raw()).then(|| cert.validity().not_after.timestamp())
+    });
+    Some(above.fold(cert_info(leaf).ok()?.not_after, i64::min))
+}
+
 /// [`cert_info`] of the first certificate in a PEM bundle.
 pub fn cert_info_pem(pem: &str) -> Result<CertInfo> {
     cert_info(&certs(pem)?[0])

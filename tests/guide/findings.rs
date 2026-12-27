@@ -885,7 +885,8 @@ async fn a_v0_1_1_database_migrates_with_its_data(app: Application) {
         DROP INDEX messages_sender_pending; DROP INDEX refresh_tokens_session;
         DROP INDEX disposal_records_created; DROP INDEX receipts_received; DROP TABLE purge_counts;
         ALTER TABLE users DROP COLUMN disabled_by; ALTER TABLE users DROP COLUMN admin_cert_not_after;
-        ALTER TABLE device_certificates DROP COLUMN issuer_fingerprint; ALTER TABLE login_failures DROP COLUMN refused;
+        ALTER TABLE device_certificates DROP COLUMN issuer_fingerprint;
+        ALTER TABLE certificate_renewals DROP COLUMN chain_pem; ALTER TABLE login_failures DROP COLUMN refused;
         DELETE FROM migrations WHERE migration LIKE '2026_12_28_%';
         UPDATE settings SET disposal_retention_days = 1095;
         INSERT INTO login_failures (username, source_hash, failures, locked_until, updated_at) VALUES ('alice', 'eski', 5, 1, 1);
