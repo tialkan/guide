@@ -726,6 +726,8 @@ struct ContactCard: View {
             .navigationTitle("Kişi").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Kapat") { dismiss() } } }
             .task { await m.refreshContacts(); loaded = true }
+            // The tick belongs to the fingerprint it was given for.
+            .onChange(of: contact?.fingerprint) { _, _ in ticked = false }
         }
     }
 
