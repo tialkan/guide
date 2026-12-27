@@ -344,4 +344,44 @@ async fn cleanup_removes_expired_reads(app: Application) {
     app.travel_back();
     assert_eq!(report.reads_purged, 1);
     assert_eq!(reads_count().await, 0);
+    assert!(purge_events().await.is_empty(), "the day's total is not complete yet");
+    // The next day's first pass writes the total: class and count, nobody's id.
+    app.travel(32.days());
+    app::transfers::cleanup::run_once().await.unwrap();
+    app::transfers::cleanup::run_once().await.unwrap();
+    app.travel_back();
+    let events = purge_events().await;
+    let reads: Vec<_> = events.iter().filter(|e| e["reasonCode"] == "message_reads:1").collect();
+    assert_eq!(reads.len(), 1, "{events:?}");
+    for event in &events {
+        assert_eq!(event["actorRef"], "system");
+        assert!(event.get("deviceRef").is_none() && event.get("transferRef").is_none());
+    }
+}
+
+async fn purge_events() -> Vec<Value> {
+    laravel::db::query!("SELECT event FROM audit_events WHERE type = 'retention.purge' ORDER BY seq")
+        .select_as::<String>()
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect()
+}
+
+/// Turning the policy off deletes the read state at once, and says how much.
+#[laravel::test(app = node)]
+async fn turning_the_policy_off_records_the_deleted_count(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    set_policy(&world, false).await;
+    assert!(purge_events().await.is_empty(), "nothing deleted, nothing written");
+    set_policy(&world, true).await;
+    let (_, direct) = conversation(&alice, "DIRECT", &[&bob], None).await;
+    let message = send(&alice, &direct, "okundu").await;
+    assert_eq!(read(&bob, direct.conversation_id, id_of(&message)).await, 204);
+    set_policy(&world, false).await;
+    let events = purge_events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reasonCode"], "message_reads:1");
 }
