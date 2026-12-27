@@ -18,11 +18,43 @@ Bu kabuk işlevi edge komutlarını servisle aynı ortamda ve `guide` kullanıc�
 | Servis | `systemctl status guide-edge`, `systemctl is-failed guide-edge` | active (running) |
 | Sıcaklık | `vcgencmd measure_temp`, `cat /sys/class/thermal/thermal_zone0/temp` | < 80 °C; kısma için `vcgencmd get_throttled` = 0x0 |
 | Panel | `/admin/` → Genel bakış | kuyruk, disk ve son temizlik |
+| Saat | `timedatectl show -p NTPSynchronized --value` | `yes` ([install.md](install.md#saat)) |
+
+### Başka bir makineden yoklama
+
+Düğümdeki alarmlar yalnız düğümün günlüğüne yazılır; düğüm susarsa onlar da susar. Hazır ucunu kurumun izleme
+sistemi ya da başka bir Linux makine dakikada bir yoklasın. Bu yoklama donan sunucuyu, elektrik kesintisini,
+bağlanmayan veri diskini, dolan diski ve biten sunucu sertifikasını yakalar. Yoklayan makinenin adresi
+`GUIDE_ALLOWED_CIDRS` ve panel politikası içinde olmalıdır. İstemci sertifikası ve parola gerekmez.
+
+`/usr/local/bin/guide-yokla` (yoklayan makinede; `ca.crt` düğümden kopyalanır):
+
+```sh
+#!/bin/sh
+# Üst üste 3 başarısız yoklamada bir kez uyarır, düzelince bir kez haber verir.
+URL=https://guide.kurum.local:8443/api/v1/health/ready
+SAYAC=/var/lib/guide-yokla/hata
+mkdir -p "${SAYAC%/*}"
+N=$(cat "$SAYAC" 2>/dev/null || echo 0)
+if curl -fsS --max-time 10 --cacert /etc/guide-yokla/ca.crt "$URL" >/dev/null 2>&1; then
+  [ "$N" -ge 3 ] && logger -p daemon.notice -t guide-yokla "GUIDE yeniden hazır"
+  echo 0 > "$SAYAC"
+else
+  N=$((N + 1)); echo "$N" > "$SAYAC"
+  [ "$N" -eq 3 ] && logger -p daemon.crit -t guide-yokla "GUIDE hazır değil: $URL"
+fi
+exit 0
+```
+
+`/etc/cron.d/guide-yokla` satırı: `* * * * * root /usr/local/bin/guide-yokla`. `logger` satırlarının yerine
+kurumun e-posta ya da izleme komutu konabilir. Bildirimin kime gideceğine kurum karar verir.
 
 ## Disk alarmı
 
 - `guide-disk-alarm.timer` 5 dakikada bir `ops/disk-alarm.sh` çalıştırır. Serbest alan %20'nin
   altında UYARI, %15'in altında KRİTİK kaydı yazar: `journalctl -t guide-disk-alarm`.
+- Veri diski bağlı değilse edge hiç başlamaz. Betik bu durumda KRİTİK kayıt yazar ve 1 ile çıkar;
+  `systemctl is-failed guide-disk-alarm.service` `failed` döner. 0.1.1 ve öncesinde alarm bu durumda susar.
 - Edge serbest alan `GUIDE_MIN_FREE_PERCENT` (varsayılan %10) altına inince yeni yüklemeleri 507 ile
   reddeder ve `/health/ready` 503 döner (T12: alan yetersizliği yerelde doğrulandı).
 - Yer açmak için önce süresi dolmuş kayıtlar temizlenir: `ge guide:cleanup`. Sonra yedekler
@@ -46,47 +78,120 @@ Loglar dosya içeriği, parola, belirteç veya anahtar içermez ([data-inventory
 
 | Sertifika | Ömür | Yenileme |
 |---|---|---|
-| Cihaz (çalışan) | 90 gün (ara CA keser) | İstemci süre dolmadan kendisi yeniler: `guide renew-cert` veya masaüstü otomatik. Yanıt kaybında 5 dk içinde kurtarma vardır (ADR 0008). Süre kaçarsa yeni kayıt kodu ile `guide enroll --reenroll --code …` |
-| Ara CA (edge) | ≤ 365 gün | Bitmeden 30 gün önce aşağıdaki adımlar |
-| Sunucu | kök CA keser | Aşağıdaki adımlar |
-| Yönetici tarayıcı | kök CA keser | `pki:issue-device --allow-ca-host-key` ile yeni sertifika, ardından `ge admin:set-cert --username admin --cert <yeni.crt>` |
+| Cihaz (çalışan) | 90 gün (ara CA keser) | Sürüme bağlıdır, aşağıdaki "Cihaz sertifikası" bölümüne bakın |
+| Ara CA (edge) | ≤ 365 gün | Bitmesine **en az 120 gün** kala, aşağıdaki adımlar ve sürüm koşuluyla |
+| Sunucu | 397 gün (kök CA keser) | Bitmesine 30 gün kala, aşağıdaki adımlar |
+| Yönetici tarayıcı | 365 gün (kök CA keser) | `pki:issue-device --allow-ca-host-key` ile yeni sertifika, ardından `ge admin:set-cert --username admin --cert <yeni.crt>` |
 | Kök CA | uzun | Çevrimdışı; değişirse tüm zincir yeniden kurulur |
 
-Kalan süre:
-`openssl x509 -noout -enddate -in /etc/guide/pki/issuing-ca.crt`. Aynı komut
-`/var/lib/guide/pki/server.crt` için de çalışır. Bu makinede `cargo xtask doctor` aynı denetimi yapar.
-
-**Ara CA yenileme** (CA makinesinde, ardından edge'de):
+Kalan süre düğümde şu komutla görülür:
 
 ```sh
-# CA makinesi
-./bin/guide-edge pki:issue-intermediate --ca-dir /media/ca-offline --domain guide.kurum.local --days 365 \
-    --out-cert issuing-ca.crt --out-key issuing-ca.key
-# edge
+for f in /etc/guide/pki/issuing-ca.crt /var/lib/guide/pki/server.crt; do sudo openssl x509 -noout -subject -enddate -in $f; done
+```
+
+Yönetici sertifikasının süresini aynı komutla CA makinesindeki `admin-browser.crt` üzerinde denetleyin. Ayda bir bakın ve
+bitiş tarihlerini kurum takvimine yazın. `cargo xtask doctor` yalnız geliştirme makinesindeki `.guide-dev`
+sertifikalarına bakar; üretim düğümünü denetlemez.
+
+### Cihaz sertifikası
+
+- **0.1.1 ve öncesi:** Masaüstü ve mobil uygulamalar sertifikayı kendiliğinden **yenilemez**. Yalnız komut satırı istemcisi
+  `guide renew-cert` ile yeniler. Cihaz, onaydan 90 gün sonra bağlanamaz hale gelir.
+- **0.1.2 ve sonrası:** İstemci, sertifika ömrünün üçte ikisi (60 gün) geçince ilk parolalı girişte kendisi yeniler. Yenileme
+  sunucuda değil istemcide başlar, bu yüzden 0.1.1 sunucusuyla da çalışır. Yanıt yolda kaybolursa sonraki girişte tamamlanır.
+- **Süresi biten cihaz** hiçbir sürümde kendiliğinden dönemez. Panelden yeni kayıt kodu verilir, cihaz
+  yeniden kaydolur ve parmak izi karşılaştırılarak onaylanır. Komut satırında: `guide enroll --reenroll --code …`.
+
+0.1.1 kullanan kurum her cihazın onay tarihini not eder ve 90 gün dolmadan istemcileri yükseltir.
+
+### Ara CA yenileme
+
+**Sürüm koşulu:** Bu adımları CA makinesindeki `guide-edge` 0.1.2 ya da daha yeniyse uygulayın. 0.1.1 ve öncesi
+her ara CA'ya aynı adı verir. Aynı adlı yeni ara CA kurulunca **önceden kayıtlı bütün cihazlar TLS bağlantısında reddedilir**
+ve hepsinin yeniden kaydolması gerekir. 0.1.1 ile ara CA'yı değiştirmeyin, önce sürümü yükseltin.
+
+**Zamanı:** Cihaz sertifikası 90 gün geçerlidir ve ara CA bitince onun kestiği sertifikalar da biter. Bu yüzden ara CA,
+bitmesine **en az 120 gün** kala değiştirilir: 90 gün sertifika ömrü, 30 gün pay.
+
+```sh
+# CA makinesi: yeni, boş bir dizinde; komut var olan anahtarın üzerine yazmaz
+mkdir ca-out-$(date +%Y) && cd ca-out-$(date +%Y)
+<paket>/bin/guide-edge pki:issue-intermediate --ca-dir /media/ca-offline --domain guide.kurum.local --days 365 \
+    --out-cert $PWD/issuing-ca.crt --out-key $PWD/issuing-ca.key
+openssl x509 -noout -subject -enddate -in issuing-ca.crt
+
+# edge: önce adları karşılaştırın. Aynıysa DURUN; CA makinesindeki sürüm eskidir.
+sudo openssl x509 -noout -subject -in /etc/guide/pki/issuing-ca.crt
+openssl x509 -noout -subject -in issuing-ca.crt
+
+# edge: eskisini saklayın, yenisini kurun
+sudo mv /etc/guide/pki/issuing-ca.crt /etc/guide/pki/issuing-ca.eski.crt
+sudo mv /etc/guide/pki/issuing-ca.key /etc/guide/pki/issuing-ca.eski.key
 sudo install -o root -g guide -m 0640 issuing-ca.crt /etc/guide/pki/issuing-ca.crt
 sudo install -o guide -g guide -m 0600 issuing-ca.key /etc/guide/pki/issuing-ca.key
 sudo systemctl restart guide-edge     # hazır doğrulaması: install.md §8
-shred -u issuing-ca.key               # CA makinesindeki kopya
+shred -u issuing-ca.key               # edge'e taşınan kopya ve CA makinesindeki kopya
 ```
 
-Eski ara CA'nın kestiği cihaz sertifikaları, kök aynı kaldığı sürece süreleri bitene kadar
-geçerlidir. Sonraki yenilemede yeni ara CA ile kesilir.
+CA makinesindeki komutlar için [install.md §3](install.md#3-kök-ca-çevrimdışı-ve-ara-ca-adr-0005) içindeki ortam değişkenleri
+(`APP_ENV`, `APP_KEY`, `GUIDE_DATA_DIR`, `DATABASE_URL`) yeniden tanımlanır.
+
+Değişimden sonra önceden kayıtlı bir cihazla girin. Bağlanamıyorsa `.eski` dosyalarını geri koyup servisi yeniden başlatın.
+Eski ara CA'nın kestiği cihaz sertifikaları kendi süreleri ya da eski ara CA'nın süresi bitene kadar (hangisi önceyse) geçerlidir; sonraki yenilemede yeni ara CA ile
+kesilir. Eski ara CA'dan çıkmış ve panelden iptal edilmiş cihazı TLS katmanı değil, sunucudaki cihaz durumu denetimi reddeder.
+Eski ara CA bitince `.eski` dosyaları silinir.
+
+0.1.1 ile aynı adlı değişim yaptıysanız 0.1.2 ile yeni adlı üçüncü bir ara CA üretip kurun; önceki iki ara CA'dan çıkan cihazlar yeniden
+kaydolmadan bağlanır. Eski çifti geri koymak yalnız eski cihazları kurtarır, aradaki değişimden sonra kaydolanlar düşer.
+
+### Sunucu sertifikası ve iptal listesi
 
 **Sunucu sertifikası yenileme:** `pki:init` var olan `server.key`'i değiştirmez. Bu yüzden CA
 makinesinde boş bir çıktı dizini (`GUIDE_DATA_DIR=$PWD/edge-out-YYYY`) ile
 `pki:init --ca-dir /media/ca-offline --root --name guide.kurum.local --name 10.20.0.5` çalıştırılır;
 var olan kök kullanılır. Yeni `server.crt/server.key` [install.md §4](install.md#4-kurulum-betiği-ayar-dosyası-ve-politika-cidr)
-tablosundaki izinlerle kopyalanır, ardından `systemctl restart guide-edge`.
+tablosundaki izinlerle kopyalanır, ardından `systemctl restart guide-edge`. Kök aynı kaldığı için
+cihazlarda bir değişiklik gerekmez.
 
 **CRL:** Ara CA'nın imzaladığı iptal listesi `GET /pki/crl` adresindedir. Edge kendi
 doğrulayıcısında bu listeyi uygular. İptal panelden (Cihazlar → İptal) yapılır; oturum hemen biter.
 Kontrol: `curl -fsS --cacert /var/lib/guide/pki/ca.crt --resolve guide.kurum.local:8443:10.20.0.5 https://guide.kurum.local:8443/pki/crl | openssl crl -noout -text | head` (PEM; `Content-Type: application/x-pem-file`, istemci sertifikası gerekmez, CIDR denetimi uygulanır).
 
-**Anahtar yenileme:**
-- Cihaz imza ve sarma anahtarları istemcide yenilenir; anahtar sürümü artar, eskiler yalnız yerel geçmişi açmak için saklanır.
-- Denetim imza anahtarı (`/etc/guide/audit.key`) değiştirilirse eski kontrol noktaları eski açık
-  anahtarla doğrulanır. Bu yüzden değiştirmeden önce bir kontrol noktası alınıp düğüm dışına kopyalanır.
+### Anahtarlar
+
+- **Cihazın imza ve sarma anahtarları** kayıtta üretilir ve cihaz yeniden kaydolana kadar aynı kalır. İstemcilerde anahtar yenileme yoktur;
+  sertifika yenileme de bu anahtarları değiştirmez. Bir cihazın anahtarından şüphelenirseniz cihazı panelden iptal edin
+  (Cihazlar → İptal), sonra yeni kayıt koduyla yeniden kaydedin ve yeni parmak izini karşılaştırarak onaylayın. Bu cihaza gönderilmiş, henüz alınmamış
+  dosya ve mesajlar yeniden gönderilir. Eski anahtarla şifrelenmiş ve başkasının eline geçmiş içerik geri alınamaz.
+- **Denetim imza anahtarını** (`/etc/guide/audit.key`) değiştirmeyin. Sunucu tek anahtara güvenir: anahtar değişince
+  `audit:verify` eski kontrol noktaları için `signature invalid` yazar, 1 ile çıkar ve gece dış aktarımı durur. Anahtar kaybolduysa ya da
+  çalındıysa önce dıştaki kontrol noktalarını ve eski `audit.key` dosyasını salt okunur saklayın. Eski kayıtlar
+  `GUIDE_AUDIT_KEY` eski dosyayı gösterirken, yedeğin ayrı dizine açılmış kopyasında doğrulanır.
 - `APP_KEY` değişirse panel oturumları düşer.
+
+## Çalınan ya da kaybolan düğüm
+
+Düğümün diski şifreli değilse ([install.md §2](install.md#disk-şifreleme)) onu alan kişi kullanıcı listesini, kimin kiminle ne
+zaman yazıştığını, denetim izini ve `/etc/guide` altındaki anahtarları okur. `backup.key` aynı düğümde durduğu için
+yanındaki yedekleri de açar. Dosya ve mesaj içeriği uçtan uca şifrelidir; içeriği açacak anahtarlar yalnız cihazlardadır.
+
+1. **Yalıtın.** Ağ yöneticisi düğümün anahtar portunu ve MAC adresini kapatır. `guide.kurum.local` DNS kaydı kaldırılır.
+2. **Kaydedin.** Olay saatini, son dış kontrol noktasını ve son dış yedeği not edin. Kişisel veri olayını kurumun veri sorumlusuna bildirin.
+3. **Yeni düğümü kurun.** [Boş Pi'den geri dönüş](backup-restore.md#boş-piden-geri-dönüş) adımlarını izleyin, ama şu sırları çalınan
+   düğümden **taşımayın**, yenilerini üretin: `backup.key`, `APP_KEY`, LDAP servis hesabının parolası (dizinde de değişir), ara CA ve sunucu sertifikası.
+   Yeni ara CA için yukarıdaki sürüm koşulu geçerlidir.
+4. **Kök CA'ya karar verin.** Çalınan `server.key` ile kurum ağındaki biri, sertifikanın süresi bitene kadar (en çok 397 gün) kendini sunucu gibi
+   gösterebilir; istemciler sunucu sertifikası için iptal listesine bakmaz. Bunu yalnız yeni bir kök CA keser ve bütün cihazlar yeni `ca.crt`
+   ile yeniden kaydolur. Bunu yapmayacaksanız kararı ve bitiş tarihini yazılı kaydedin.
+5. **Çalınan ara CA** ile kesilen sahte bir cihaz sertifikası oturum açamaz: sunucu, onayladığı cihazın sertifikasını izinden tanır.
+   Bu koruma düğümdeki cihaz kaydına dayanır; ara CA yine de değiştirilir.
+6. **Denetim anahtarı.** Çalan kişi `audit.key` ile kontrol noktası imzalayabilir. Olaydan önce düğüm dışına alınmış kontrol noktaları kanıt olarak kalır;
+   onları salt okunur saklayın. Aynı denetim zinciri sürecekse anahtar aynı kalmak zorundadır (yukarıdaki "Anahtarlar").
+7. **Erişimi yeniden açın.** Geri yükleme bütün cihazları onaya düşürür. Parmak izlerini karşılaştırarak onaylayın. Yönetici parolalarını değiştirin,
+   servis anahtarlarını yeniden oluşturun. Eski dış yedekleri okuyan `backup.key` artık başkasının elindedir; o yedekleri erişimi kısıtlı bir yere alın.
+
+Bu yordam yazılıdır, gerçek bir olayda ya da tatbikatta denenmedi.
 
 ## Denetim kontrol noktaları (düğüm dışına)
 
@@ -110,8 +215,11 @@ kesilme raporlanır (T10).
 kontrol noktalarına karşı doğrular.
 
 - Hedef **ayrı bir bağlama** olmalıdır (kurum dosya sunucusu NFS/SMB ya da ayrı disk); düğümün kök
-  diski değil. Birim `AssertPathIsMountPoint=/mnt/guide-audit` taşır: bağlama yoksa birim
-  **başarısız** olur (sessizce atlanmaz) ve hata `journalctl -u guide-audit-export` içinde görünür.
+  diski değil. Birim `AssertPathIsMountPoint=/mnt/guide-audit` taşır: bağlama yoksa başlatma isteği
+  **hata verir** ve `journalctl -u guide-audit-export` içinde görünür. systemd bu birimi `systemctl --failed`
+  listesine almaz; hedefteki en yeni dosyanın tarihine arşiv tarafından bakın.
+- Geri yüklemeden sonra hedefteki eski dosyalar yeni aktarımı durdurur. Çıkış yolu:
+  [backup-restore.md](backup-restore.md#dış-kontrol-noktalarını-ayırın).
 - Komut hedef dizini **oluşturmaz**; yoksa 1 ile çıkar ve `guide::audit` hedefine hata yazar.
 - Yazmadan önce hedefte zaten bulunan kontrol noktalarının imzası ve zincirle sürekliliği
   doğrulanır; uyuşmazlıkta (başka düğümün dosyası, değiştirilmiş zincir, bozuk dosya) yeni dosya
