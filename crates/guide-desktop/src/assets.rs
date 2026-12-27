@@ -159,8 +159,14 @@ pub fn icon(name: &str, size: f32) -> Option<egui::Image<'static>> {
 /// Show an icon (decorative: the text next to it carries the meaning).
 pub fn show_icon(ui: &mut Ui, name: &str, size: f32) {
     if let Some(img) = icon(name, size) {
-        ui.add(img);
+        decoration(ui, img, Vec2::splat(size));
     }
+}
+
+/// Paint an image without a widget of its own: screen readers do not meet it.
+pub fn decoration(ui: &mut Ui, img: egui::Image<'static>, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    img.paint_at(ui, rect);
 }
 
 /// Tile `tex` over `rect` (repeat wrap), scaled so one tile is `tile` points.

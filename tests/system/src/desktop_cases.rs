@@ -38,13 +38,16 @@ struct Desk {
 fn describe(e: &Evt) -> String {
     match e {
         Evt::ProfileInUse(e) => format!("ProfileInUse({})", e.code),
-        Evt::SenderChanged { id, pending, .. } => format!("SenderChanged({id}, {})", pending.entry.device_name),
+        Evt::SenderCheck { id, pending, .. } => {
+            format!("SenderCheck({id}, {} {:?})", pending.entry.device_name, pending.status)
+        }
         Evt::KeyStoreMissing(m) => format!("KeyStoreMissing({m})"),
         Evt::Step {
             step,
             csr,
             username,
             fingerprint,
+            ..
         } => {
             format!(
                 "Step {{ step: {step:?}, csr: {}, username: {username:?}, fingerprint: {fingerprint:?} }}",
@@ -63,14 +66,20 @@ fn describe(e: &Evt) -> String {
             me.username, info.device_id, info.keystore
         ),
         Evt::LoggedOut => "LoggedOut".into(),
+        Evt::LogoutUnconfirmed => "LogoutUnconfirmed".into(),
+        Evt::Wiped => "Wiped".into(),
+        Evt::RefreshFailed => "RefreshFailed".into(),
+        Evt::HiddenMessages { failed, newer } => format!("HiddenMessages {{ failed: {failed}, newer: {newer} }}"),
         Evt::ReadReceipts(s) => format!("ReadReceipts({s:?})"),
         Evt::Directory(v) => format!(
             "Directory({:?})",
             v.iter()
-                .map(|(e, t)| format!("{}/{} {t:?}", e.display_name, e.device_name))
+                .map(|p| format!("{}/{} {:?}", p.entry.display_name, p.entry.device_name, p.status))
                 .collect::<Vec<_>>()
         ),
-        Evt::Lists { inbox, outbox, journal } => format!(
+        Evt::Lists {
+            inbox, outbox, journal, ..
+        } => format!(
             "Lists {{ inbox: {:?}, outbox: {:?}, journal: {} }}",
             inbox
                 .iter()
@@ -87,7 +96,7 @@ fn describe(e: &Evt) -> String {
             Err(e) => format!("SendDone(Err {} {})", e.code, e.detail),
         },
         Evt::Updated(v) => format!("Updated({} {:?})", v.transfer_id, v.state),
-        Evt::Received { id, path, status } => format!("Received {{ {id}, {}, {status} }}", path.display()),
+        Evt::Received { id, path, status, .. } => format!("Received {{ {id}, {}, {status} }}", path.display()),
         Evt::ReceiveFailed { id, err } => format!("ReceiveFailed {{ {id}, {} {} }}", err.code, err.detail),
         Evt::Health(r) => format!("Health({:?})", r.as_ref().map_err(|e| e.code.clone())),
         Evt::Progress(p) => format!("Progress({p:?})"),
@@ -117,7 +126,7 @@ fn describe(e: &Evt) -> String {
                 .collect::<Vec<_>>()
         ),
         Evt::Posted { conv, .. } => format!("Posted({conv})"),
-        Evt::PostFailed { err } => format!("PostFailed({} {})", err.code, err.detail),
+        Evt::PostFailed { conv, err } => format!("PostFailed({conv} {} {})", err.code, err.detail),
         Evt::Left(c) => format!("Left({c})"),
     }
 }
@@ -159,7 +168,7 @@ impl Desk {
                     if let Some(v) = f(&e) {
                         return Ok(v);
                     }
-                    if let Evt::Error(err) | Evt::PostFailed { err } | Evt::ReceiveFailed { err, .. } = &e {
+                    if let Evt::Error(err) | Evt::PostFailed { err, .. } | Evt::ReceiveFailed { err, .. } = &e {
                         return Err(format!(
                             "{}: {what} beklenirken hata: {} {}",
                             self.name, err.code, err.detail
@@ -409,7 +418,7 @@ async fn flow(
     let entry = alice
         .until("dizin", |e| {
             if let Evt::Directory(v) = e {
-                Some(v.iter().find(|(d, _)| d.user_id == b.user_id).map(|(d, _)| d.clone()))
+                Some(v.iter().map(|p| &p.entry).find(|d| d.user_id == b.user_id).cloned())
             } else {
                 None
             }
@@ -484,9 +493,33 @@ async fn flow(
             approvals: vec![],
         },
     );
+    // Alice's device was never confirmed here: the fingerprint is asked about first.
+    let asked = bob
+        .until("SenderCheck", |e| match e {
+            Evt::SenderCheck { id, pending, .. } if *id == tid => {
+                Some(Some((pending.entry.device_id, pending.entry.fingerprint.clone())))
+            }
+            Evt::Received { .. } => Some(None),
+            _ => None,
+        })
+        .await?;
+    rep.check(
+        "bob: ilk dosyada gönderenin parmak izi sorulur, dosya inmez",
+        "SenderCheck",
+        format!("{asked:?}"),
+        asked.is_some() && std::fs::read_dir(&target).is_ok_and(|mut d| d.next().is_none()),
+    );
+    bob.send(
+        "Receive",
+        Cmd::Receive {
+            id: tid,
+            dir: target.clone(),
+            approvals: asked.into_iter().collect(),
+        },
+    );
     let (out, status) = bob
         .until("Received", |e| {
-            if let Evt::Received { id, path, status } = e {
+            if let Evt::Received { id, path, status, .. } = e {
                 (*id == tid).then(|| (path.clone(), *status))
             } else {
                 None
@@ -610,7 +643,7 @@ async fn flow(
             .await?;
         rep.eq(&format!("{}: çıkış → giriş ekranı", d.name), Step::Login, st);
     }
-    rep.notes.push("Kapsam: guide-desktop worker katmanı (egui ekranlarının gönderdiği Cmd/aldığı Evt) gerçek edge'e karşı. Pencere çizimi (egui) bu durumda otomatik DOĞRULANMADI; egui_kittest headless çizim testi eklenmedi (yerel önbellekte yok, ek bağımlılık). Ekran etiketleri logic:: birim testleriyle ve burada logic::state_label/validate_* çağrılarıyla denetlendi.".into());
+    rep.notes.push("Kapsam: guide-desktop worker katmanı (egui ekranlarının gönderdiği Cmd/aldığı Evt) gerçek edge'e karşı. Pencere çizimi (egui) bu durumda otomatik DOĞRULANMADI; ekranlar guide-desktop birim testlerinde egui_kittest ile sürülür. Ekran etiketleri logic:: birim testleriyle ve burada logic::state_label/validate_* çağrılarıyla denetlendi.".into());
     Ok(())
 }
 
