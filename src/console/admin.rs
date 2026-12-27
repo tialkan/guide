@@ -471,16 +471,28 @@ pub async fn backup_restore(
     #[arg(long = "in")]
     input: PathBuf,
     #[arg(long)] key_file: PathBuf,
+    /// Restore even if the database in the backup fails its integrity check.
+    #[arg(long)]
+    force: bool,
     database: laravel::container::Inject<laravel::db::DatabaseManager>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
     let secret = guide_crypto::zeroize::Zeroizing::new(std::fs::read(&key_file)?);
-    match crate::services::backup::restore(&database, &secret, &input).await {
+    match crate::services::backup::restore(&database, &secret, &input, force).await {
         Ok(report) => {
             console.success(format!(
                 "Geri yüklendi: {}",
                 serde_json::to_string(&report).unwrap_or_default()
             ));
+            if !report.integrity_problems.is_empty() {
+                console.warn("Bozuk yedek --force ile yüklendi. Bozulan kayıtlar eksik ya da hatalı olabilir.");
+            }
+            if !report.pending_migrations.is_empty() {
+                console.warn(format!(
+                    "Yedek daha eski bir sürümden: {} göç eksik. Bu sürümle devam edecekseniz `serve` öncesinde `migrate --force` çalıştırın.",
+                    report.pending_migrations.len()
+                ));
+            }
             console.warn("Bütün cihazlar onay bekliyor: panelde Cihazlar sayfasında parmak izini karşılaştırıp yeniden onaylayın, yedekten sonra iptal ettiğiniz cihazları onaylamayın. Yeni kayıt kodu gerekmez. Servis anahtarları iptal edildi; yenilerini üretin.");
             console.warn(format!(
                 "Panele girebilen yöneticiler: {}. Yedekten sonra kilitlediğiniz bir hesap varsa şimdi yeniden kilitleyin; değiştirdiğiniz yönetici sertifikasını (admin:set-cert) ve parolaları yeniden değiştirin.",

@@ -88,6 +88,9 @@ impl Serve {
                 return Ok(1);
             }
         };
+        if crate::services::backup::finish_restore().await?.is_some() {
+            console.warn("Yarıda kalan geri yükleme tamamlandı.");
+        }
         cleanup::set_enabled(!self.no_cleanup);
         if self.no_cleanup {
             console.warn("Temizlik işçisi kapalı (--no-cleanup); `guide:cleanup` ile elle çalıştırın.");
