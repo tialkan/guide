@@ -80,7 +80,7 @@ async fn handshake(edge_url: &str, tls: Arc<rustls::ClientConfig>, access_token:
     let url = reqwest::Url::parse(edge_url).map_err(|e| ClientError::Profile(e.to_string()))?;
     let host = url
         .host_str()
-        .ok_or_else(|| ClientError::Profile("edge adresinde ana makine yok".into()))?
+        .ok_or_else(|| ClientError::Profile("sunucu adresinde ana makine yok".into()))?
         .to_owned();
     let port = url.port().unwrap_or(443);
     let tcp = TcpStream::connect((host.as_str(), port))

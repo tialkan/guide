@@ -463,7 +463,8 @@ async fn t02_live(rep: &mut CaseReport, w: &World) -> R<()> {
     drop(lost);
     drop(alice);
     let mut alice = w.guide("alice", None).await?;
-    let stuck = alice.login("alice", &w.alice.password).await;
+    // The bare API call: `Guide::login` would finish the lost renewal by itself.
+    let stuck = alice.api.login("alice", &w.alice.password).await;
     rep.check(
         "yanıt kaybı: eski sertifika artık geçmiyor",
         "reddedilir",

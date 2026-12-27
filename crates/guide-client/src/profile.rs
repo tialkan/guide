@@ -7,8 +7,9 @@ use guide_contracts::DirectoryEntry;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::error::{ClientError, Result};
+use crate::error::{ClientError, PendingTrust, Result};
 use crate::fsutil::{now_rfc3339, open_private_rw, private_dir, write_atomic};
+use crate::messaging;
 
 /// Environment override for the profiles root (tests, portable installs).
 pub const PROFILE_DIR_ENV: &str = "GUIDE_PROFILE_DIR";
@@ -105,11 +106,23 @@ impl Profile {
     pub fn trust_path(&self) -> PathBuf {
         self.dir.join("trust.json")
     }
+    /// Who the conversations are with, as first seen or approved (see `messaging`).
+    pub fn peers_path(&self) -> PathBuf {
+        messaging::peers_path(&self.trust_path())
+    }
+    /// How far each conversation has been read from the edge.
+    pub fn cursors_path(&self) -> PathBuf {
+        messaging::cursors_path(&self.local_store_path())
+    }
     pub fn csr_path(&self) -> PathBuf {
         self.dir.join("device.csr.pem")
     }
     pub fn cert_path(&self) -> PathBuf {
         self.dir.join("device.crt.pem")
+    }
+    /// When a certificate renewal was last tried (Unix seconds).
+    pub fn renewal_mark_path(&self) -> PathBuf {
+        self.dir.join("cert-renewal")
     }
     /// Encrypted local message/metadata store (see `localstore`).
     pub fn local_store_path(&self) -> PathBuf {
@@ -177,6 +190,9 @@ pub struct TrustedDevice {
     pub key_version: u32,
     pub fingerprint: String,
     pub confirmed_at: String,
+    /// Name shown when the user confirmed the device (absent in records up to v0.1.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -214,23 +230,61 @@ impl TrustStore {
         Ok(write_atomic(path, &serde_json::to_vec_pretty(self).expect("json"))?)
     }
 
-    pub fn status(&self, e: &DirectoryEntry) -> TrustStatus {
-        match self.devices.get(&e.device_id) {
+    /// The one comparison with the confirmed records: a confirmation holds for this device, this
+    /// person and this key together.
+    pub fn compare(&self, device: Uuid, user: Uuid, fingerprint: &str) -> TrustStatus {
+        match self.devices.get(&device) {
             None => TrustStatus::New,
-            Some(t) if t.fingerprint == e.fingerprint => TrustStatus::Known,
+            Some(t) if t.user_id == user && t.fingerprint == fingerprint => TrustStatus::Known,
             Some(_) => TrustStatus::Changed,
         }
     }
 
-    /// Record a fingerprint the user confirmed (not saved yet).
-    pub(crate) fn confirm(&mut self, device_id: Uuid, user_id: Uuid, key_version: u32, fingerprint: String) {
+    /// [`TrustStore::compare`] for a listed device. A person listed under another name than at the
+    /// confirmation counts as changed too: the user is asked once and the new name is recorded.
+    pub fn status(&self, e: &DirectoryEntry) -> TrustStatus {
+        match self.compare(e.device_id, e.user_id, &e.fingerprint) {
+            TrustStatus::Known if self.stored_name(e.device_id, &e.display_name).is_some() => TrustStatus::Changed,
+            s => s,
+        }
+    }
+
+    /// The name `device` was confirmed under, when it is known and not `listed`.
+    pub fn stored_name(&self, device: Uuid, listed: &str) -> Option<String> {
+        let name = self.devices.get(&device)?.name.clone()?;
+        (name != listed).then_some(name)
+    }
+
+    /// Confirmed devices of `user` besides `device`.
+    pub fn known_devices_of(&self, user: Uuid, device: Uuid) -> usize {
+        self.devices
+            .iter()
+            .filter(|(d, t)| **d != device && t.user_id == user)
+            .count()
+    }
+
+    /// What the user has to decide about `entry`.
+    pub fn pending(&self, entry: DirectoryEntry, status: TrustStatus) -> PendingTrust {
+        PendingTrust {
+            status,
+            stored: self.devices.get(&entry.device_id).map(|t| t.fingerprint.clone()),
+            stored_name: self.stored_name(entry.device_id, &entry.display_name),
+            known_devices_of_user: self.known_devices_of(entry.user_id, entry.device_id),
+            new_member: false,
+            entry,
+        }
+    }
+
+    /// Record a device the user confirmed (not saved yet).
+    pub(crate) fn confirm(&mut self, e: &DirectoryEntry) {
         self.devices.insert(
-            device_id,
+            e.device_id,
             TrustedDevice {
-                user_id,
-                key_version,
-                fingerprint,
+                user_id: e.user_id,
+                key_version: e.key_version,
+                fingerprint: e.fingerprint.clone(),
                 confirmed_at: now_rfc3339(),
+                name: Some(e.display_name.clone()).filter(|n| !n.is_empty()),
             },
         );
     }
@@ -254,7 +308,7 @@ impl TrustStore {
                 current: e.fingerprint.clone(),
             }),
             _ => {
-                self.confirm(e.device_id, e.user_id, e.key_version, e.fingerprint.clone());
+                self.confirm(e);
                 self.save(path)
             }
         }

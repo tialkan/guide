@@ -106,32 +106,97 @@ fn pem_encode(der: &[u8]) -> String {
 
 /// Root detection: issuer Name == subject Name (byte comparison of the DER Names).
 fn is_self_signed(der: &[u8]) -> bool {
-    tbs_names(der).is_some_and(|(issuer, subject)| issuer == subject)
+    tbs_fields(der).is_some_and(|(issuer, _, subject)| issuer == subject)
 }
 
-/// Minimal DER walk: Certificate → TBSCertificate → [version], serial, sigAlg, issuer, validity, subject.
-fn tbs_names(der: &[u8]) -> Option<(&[u8], &[u8])> {
-    /// (tag, value, whole TLV, rest)
-    type Tlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
-    fn tlv(b: &[u8]) -> Option<Tlv<'_>> {
-        let tag = *b.first()?;
-        let l0 = *b.get(1)? as usize;
-        let (len, hdr) = if l0 < 0x80 {
-            (l0, 2)
-        } else {
-            let n = l0 & 0x7f;
-            if n == 0 || n > 4 {
-                return None;
-            }
-            let mut len = 0usize;
-            for i in 0..n {
-                len = (len << 8) | *b.get(2 + i)? as usize;
-            }
-            (len, 2 + n)
-        };
-        let whole = b.get(..hdr + len)?;
-        Some((tag, &whole[hdr..], whole, b.get(hdr + len..)?))
+/// How long a presented certificate chain works: from the leaf's start to the earliest end in the
+/// chain (a device certificate may outlive the issuing CA above it). Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertLife {
+    pub not_before: i64,
+    pub not_after: i64,
+}
+
+impl CertLife {
+    /// Two thirds of the lifetime are over.
+    pub fn renewal_due(&self, now: i64) -> bool {
+        now >= self.not_after - (self.not_after - self.not_before).max(0) / 3
     }
+
+    pub fn expired(&self, now: i64) -> bool {
+        now > self.not_after
+    }
+}
+
+pub fn cert_life(cert_pem: &[u8]) -> Result<CertLife> {
+    let bad = || ClientError::Tls("sertifikanın geçerlilik süresi okunamadı".into());
+    let mut life: Option<CertLife> = None;
+    for c in parse_cert_chain(cert_pem)? {
+        let (not_before, not_after) = validity(c.as_ref()).ok_or_else(bad)?;
+        life = Some(match life {
+            None => CertLife { not_before, not_after },
+            Some(l) => CertLife {
+                not_after: l.not_after.min(not_after),
+                ..l
+            },
+        });
+    }
+    life.ok_or_else(bad)
+}
+
+fn validity(der: &[u8]) -> Option<(i64, i64)> {
+    let (_, validity, _) = tbs_fields(der)?;
+    let (tag, from, _, rest) = tlv(validity)?;
+    let from = asn1_time(tag, from)?;
+    let (tag, to, _, _) = tlv(rest)?;
+    Some((from, asn1_time(tag, to)?))
+}
+
+/// `YYMMDDHHMMSSZ` (UTCTime) or `YYYYMMDDHHMMSSZ` (GeneralizedTime), the two DER forms of RFC 5280.
+fn asn1_time(tag: u8, value: &[u8]) -> Option<i64> {
+    let s = std::str::from_utf8(value).ok()?.strip_suffix('Z')?;
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (year, rest) = match (tag, s.len()) {
+        (0x17, 12) => {
+            let y: i32 = s[..2].parse().ok()?;
+            (if y < 50 { 2000 + y } else { 1900 + y }, &s[2..])
+        }
+        (0x18, 14) => (s[..4].parse().ok()?, &s[4..]),
+        _ => return None,
+    };
+    let n = |i: usize| rest[i..i + 2].parse::<u8>().ok();
+    let date = time::Date::from_calendar_date(year, time::Month::try_from(n(0)?).ok()?, n(2)?).ok()?;
+    Some(date.with_hms(n(4)?, n(6)?, n(8)?).ok()?.assume_utc().unix_timestamp())
+}
+
+/// (tag, value, whole TLV, rest)
+type Tlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn tlv(b: &[u8]) -> Option<Tlv<'_>> {
+    let tag = *b.first()?;
+    let l0 = *b.get(1)? as usize;
+    let (len, hdr) = if l0 < 0x80 {
+        (l0, 2)
+    } else {
+        let n = l0 & 0x7f;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | *b.get(2 + i)? as usize;
+        }
+        (len, 2 + n)
+    };
+    let whole = b.get(..hdr + len)?;
+    Some((tag, &whole[hdr..], whole, b.get(hdr + len..)?))
+}
+
+/// Minimal DER walk: Certificate → TBSCertificate → [version], serial, sigAlg, issuer, validity,
+/// subject. Returns (issuer TLV, validity value, subject TLV).
+fn tbs_fields(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let (_, cert, _, _) = tlv(der)?;
     let (_, tbs, _, _) = tlv(cert)?;
     let mut rest = tbs;
@@ -145,9 +210,9 @@ fn tbs_names(der: &[u8]) -> Option<(&[u8], &[u8])> {
     }
     let (_, _, _, r) = tlv(rest)?; // signature alg
     let (_, _, issuer, r) = tlv(r)?;
-    let (_, _, _, r) = tlv(r)?; // validity
+    let (_, validity, _, r) = tlv(r)?;
     let (_, _, subject, _) = tlv(r)?;
-    Some((issuer, subject))
+    Some((issuer, validity, subject))
 }
 
 /// SHA-256 of the leaf certificate DER, base64url (the `certFingerprint` in enroll signatures).
@@ -174,5 +239,30 @@ mod tests {
         // A self-signed root is dropped from the presented chain; the leaf stays.
         let chain = presented_chain(&ca.pem(), &ca.pem()).unwrap();
         assert_eq!(parse_cert_chain(chain.as_bytes()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_chain_lives_until_its_first_certificate_ends() {
+        let cert = |from: (i32, u8, u8), to: (i32, u8, u8)| {
+            let mut p = rcgen::CertificateParams::new(vec!["guide.test".into()]).unwrap();
+            p.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
+            p.not_after = rcgen::date_time_ymd(to.0, to.1, to.2);
+            p.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap().pem()
+        };
+        let at = |y, m, d| rcgen::date_time_ymd(y, m, d).unix_timestamp();
+        let leaf = cert((2026, 3, 1), (2026, 5, 30));
+        let life = cert_life(leaf.as_bytes()).unwrap();
+        assert_eq!((life.not_before, life.not_after), (at(2026, 3, 1), at(2026, 5, 30)));
+        assert!(!life.renewal_due(at(2026, 4, 29)) && life.renewal_due(at(2026, 4, 30)));
+        assert!(!life.expired(at(2026, 5, 30)) && life.expired(at(2026, 5, 31)));
+        // The issuing CA ends first; the root's GeneralizedTime (after 2049) is read as well.
+        let chain = format!(
+            "{leaf}{}{}",
+            cert((2025, 5, 1), (2026, 4, 30)),
+            cert((2020, 1, 1), (2055, 1, 1))
+        );
+        let life = cert_life(chain.as_bytes()).unwrap();
+        assert_eq!((life.not_before, life.not_after), (at(2026, 3, 1), at(2026, 4, 30)));
+        assert!(life.renewal_due(at(2026, 4, 11)));
     }
 }

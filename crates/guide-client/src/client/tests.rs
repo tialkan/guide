@@ -1,0 +1,662 @@
+//! `Guide` against a scripted edge: what goes out, and what stays on this device.
+
+use std::sync::Mutex as Shared;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::api::tests::{json as answer, serve};
+use crate::keystore::mem::MemKeyStore;
+use crate::tests::{Fixture, key, seal_fixture};
+
+type Answers = Arc<Shared<Vec<(String, u16, Value)>>>;
+
+/// A signed-in recipient of the fixture's file.
+struct Edge {
+    f: Fixture,
+    id: Uuid,
+    /// `(start of "METHOD /path", status, body)`; the last match counts.
+    answers: Answers,
+    seen: Arc<Shared<Vec<String>>>,
+    guide: Guide,
+}
+
+impl Edge {
+    async fn new() -> Self {
+        Self::with_file(300_000, "maaş-bordrosu.pdf").await
+    }
+
+    async fn with_file(size: usize, name: &str) -> Self {
+        let (f, _) = seal_fixture(size, name);
+        let id = f.env.body.header.transfer_id;
+        let answers = Answers::default();
+        let seen: Arc<Shared<Vec<String>>> = Default::default();
+        let (a, s) = (answers.clone(), seen.clone());
+        let (url, ca) = serve(move |line, _| {
+            s.lock().unwrap().push(line.to_owned());
+            match a.lock().unwrap().iter().rfind(|(l, ..)| line.starts_with(l)) {
+                Some((_, status, body)) => answer(*status, body),
+                None => answer(404, json!({"code": "not_found", "requestId": "r", "retryable": false})),
+            }
+        })
+        .await;
+        let ca_path = f.root.join("ca.pem");
+        std::fs::write(&ca_path, ca).unwrap();
+        let profile = Profile::open_in(&f.root, "bob").unwrap();
+        let h = &f.env.body.header;
+        let mut config = Guide::init(&profile, &url, &ca_path).unwrap();
+        config.user_id = Some(h.recipient_user_id);
+        config.device_id = Some(f.rdev);
+        profile.save_config(&config).unwrap();
+        let store = Arc::new(MemKeyStore::default());
+        let keys = key("recipient");
+        store.put(ITEM_DEVICE_KEYS, &keys.to_pkcs8_bundle()).unwrap();
+        store.put(ITEM_REFRESH, b"R").unwrap();
+        let guide = Guide::open(profile, store).await.unwrap();
+        let e = Self {
+            id,
+            answers,
+            seen,
+            guide,
+            f,
+        };
+        e.on(
+            "POST /auth/refresh",
+            200,
+            json!({"accessToken": "a", "refreshToken": "R", "accessExpiresAt": "2099-01-01T00:00:00Z", "refreshExpiresAt": "2099-01-01T00:00:00Z"}),
+        );
+        e.on(&format!("GET /transfers/{id}"), 200, json!(e.view()));
+        e.on(&format!("GET /transfers/{id}/envelope"), 200, json!(e.f.env));
+        let s = key("sender");
+        e.on(
+            "GET /devices/",
+            200,
+            json!({"signPublicKey": s.sign_public_b64(), "wrapPublicKey": s.wrap_public_b64()}),
+        );
+        e
+    }
+
+    fn on(&self, line: &str, status: u16, body: Value) {
+        self.answers.lock().unwrap().push((line.into(), status, body));
+    }
+
+    fn view(&self) -> TransferView {
+        let h = &self.f.env.body.header;
+        TransferView {
+            transfer_id: self.id,
+            state: TransferState::Queued,
+            route: Route::None,
+            version: 5,
+            sender_user_id: h.sender_user_id,
+            sender_device_id: h.sender_device_id,
+            sender_key_version: 1,
+            recipient_user_id: h.recipient_user_id,
+            recipient_device_id: h.recipient_device_id,
+            recipient_key_version: 1,
+            size_bytes: h.size_bytes,
+            chunk_count: h.chunk_count,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            expires_at: h.expires_at.clone(),
+            reason: None,
+            stored_chunks: vec![],
+        }
+    }
+
+    fn asked(&self, line: &str) -> bool {
+        self.seen.lock().unwrap().iter().any(|l| l.starts_with(line))
+    }
+
+    fn entry(&self, stage: Stage) -> JournalEntry {
+        JournalEntry {
+            transfer_id: self.id,
+            dest_dir: self.f.dest.clone(),
+            stage,
+            envelope_hash: self.f.env.envelope_hash.clone(),
+            file_name: None,
+            temp_path: None,
+            final_path: None,
+            temp_identity: None,
+            size_bytes: 300_000,
+            file_hash: None,
+            receipt: None,
+            updated_at: String::new(),
+        }
+    }
+}
+
+fn ids(l: &[TransferView]) -> Vec<Uuid> {
+    l.iter().map(|t| t.transfer_id).collect()
+}
+
+/// The newest page is full; two older transfers are still open.
+#[tokio::test]
+async fn open_transfers_behind_the_newest_page_are_listed() {
+    let e = Edge::new().await;
+    let made = |state| TransferView {
+        transfer_id: Uuid::new_v4(),
+        state,
+        ..e.view()
+    };
+    let (done, up, down) = (
+        made(TransferState::Delivered),
+        made(TransferState::Uploading),
+        made(TransferState::Queued),
+    );
+    let page = |t: &[&TransferView], next: Option<&str>| json!({"items": t, "nextCursor": next});
+    e.on("GET /transfers?", 200, page(&[], None));
+    for dir in ["incoming", "outgoing"] {
+        let l = format!("GET /transfers?limit={MAX_PAGE_LIMIT}&direction={dir}");
+        e.on(&l, 200, page(&[&done], Some("c1")));
+        e.on(&format!("{l}&state="), 200, page(&[], None));
+        // An edge that never ends its pages must not hold the client.
+        e.on(&format!("{l}&state=UPLOADING"), 200, page(&[&up], Some("c2")));
+        e.on(&format!("{l}&state=QUEUED"), 200, page(&[], Some("c3")));
+        e.on(&format!("{l}&state=QUEUED&cursor=c3"), 200, page(&[&down], None));
+    }
+    let want = [&done, &up, &down].map(|t| t.transfer_id);
+    assert_eq!(ids(&e.guide.inbox().await.unwrap()), want);
+    assert_eq!(ids(&e.guide.outbox().await.unwrap()), want);
+}
+
+#[tokio::test]
+async fn a_version_difference_never_rejects_the_transfer() {
+    let mut e = Edge::new().await;
+    let mut newer = json!(e.f.env);
+    newer["body"]["header"]["protocol"] = json!(PROTOCOL_VERSION + 1);
+    newer["body"]["yeniAlan"] = json!(1);
+    let line = format!("GET /transfers/{}/envelope", e.id);
+    e.on(&line, 200, newer);
+    let r = e.guide.receive(e.id, &e.f.dest).await;
+    assert!(matches!(r, Err(ClientError::UnsupportedVersion)), "{r:?}");
+    // The file is sealed to a key this device does not hold (any more).
+    e.on(&line, 200, json!(e.f.env));
+    e.guide.config.key_version = 2;
+    let r = e.guide.receive(e.id, &e.f.dest).await;
+    assert!(
+        matches!(r, Err(ClientError::LocalKeyVersion { wanted: 1, held: 2 })),
+        "{r:?}"
+    );
+    assert!(!e.asked(&format!("POST /transfers/{}", e.id)), "{:?}", e.seen);
+}
+
+#[tokio::test]
+async fn the_edge_decides_whether_a_transfer_has_expired() {
+    let e = Edge::new().await;
+    let v = TransferView {
+        expires_at: "2020-01-01T00:00:00Z".into(),
+        ..e.view()
+    };
+    Guide::check_open(&v, e.f.rdev).unwrap();
+}
+
+#[tokio::test]
+async fn a_closed_transfer_is_cleaned_up_without_its_folder() {
+    let e = Edge::new().await;
+    let sidecar = e.guide.recv_sidecar(e.id);
+    let gone = e.f.root.join("çıkarılan-disk");
+    let waiting = |e: &Edge| {
+        std::fs::create_dir_all(&sidecar).unwrap();
+        std::fs::write(sidecar.join("x"), b"x").unwrap();
+        let mut j = e.guide.journal().unwrap();
+        j.put(e.entry(Stage::Downloading)).unwrap();
+    };
+    waiting(&e);
+    // Still open: the progress waits for the folder.
+    assert!(e.guide.receive(e.id, &gone).await.is_err());
+    assert!(sidecar.exists() && e.guide.journal().unwrap().get(e.id).is_some());
+    let closed = TransferView {
+        state: TransferState::Cancelled,
+        ..e.view()
+    };
+    e.on(&format!("GET /transfers/{}", e.id), 200, json!(closed));
+    assert!(e.guide.receive(e.id, &gone).await.is_err());
+    assert!(!sidecar.exists() && e.guide.journal().unwrap().get(e.id).is_none());
+}
+
+/// A sender is judged before anything is downloaded, by the same rule as after it.
+#[tokio::test]
+async fn the_sender_of_a_waiting_file_is_known_before_the_download() {
+    let e = Edge::new().await;
+    let h = e.f.env.body.header.clone();
+    let page = json!({"items": [e.view()], "nextCursor": null});
+    e.on("GET /transfers?", 200, page);
+    let listed = DirectoryEntry {
+        user_id: h.sender_user_id,
+        display_name: "Ayşe".into(),
+        device_id: h.sender_device_id,
+        device_name: "Mac".into(),
+        key_version: 1,
+        sign_public_key: String::new(),
+        wrap_public_key: String::new(),
+        fingerprint: String::new(),
+    };
+    e.on("GET /directory", 200, json!([listed]));
+    let standing = async || e.guide.incoming().await.unwrap()[0].sender_trust;
+    assert_eq!(standing().await, SenderTrust::New);
+    let p = e.guide.incoming_trust(e.id).await.unwrap().unwrap();
+    assert_eq!((p.status, p.entry.display_name.as_str()), (TrustStatus::New, "Ayşe"));
+    assert_eq!(p.entry.fingerprint, key("sender").fingerprint());
+    let mut store = TrustStore::default();
+    store.confirm(&p.entry);
+    store.save(&e.guide.profile.trust_path()).unwrap();
+    assert_eq!(standing().await, SenderTrust::Known);
+    assert!(e.guide.incoming_trust(e.id).await.unwrap().is_none());
+    // Approved while the directory is silent: no made-up name is recorded, or the real one would
+    // look like a change later.
+    e.on(
+        "GET /directory",
+        503,
+        json!({"code": "x", "requestId": "r", "retryable": false}),
+    );
+    std::fs::remove_file(e.guide.profile.trust_path()).unwrap();
+    let yes = [(h.sender_device_id, key("sender").fingerprint())];
+    e.guide.check_sender(&h, &yes).await.unwrap();
+    let store = TrustStore::load(&e.guide.profile.trust_path()).unwrap();
+    assert_eq!(store.devices[&h.sender_device_id].name, None);
+    // The same device in someone else's name.
+    let mut store = TrustStore::default();
+    store.confirm(&DirectoryEntry {
+        user_id: Uuid::new_v4(),
+        ..p.entry
+    });
+    store.save(&e.guide.profile.trust_path()).unwrap();
+    assert_eq!(standing().await, SenderTrust::Changed);
+    let p = e.guide.incoming_trust(e.id).await.unwrap().unwrap();
+    assert_eq!(p.status, TrustStatus::Changed);
+    assert!(!e.asked(&format!("GET /transfers/{}/chunks", e.id)));
+    assert!(!e.asked(&format!("GET /transfers/{}/envelope", e.id)));
+}
+
+#[tokio::test]
+async fn delivered_means_the_recipient_signed_it() {
+    let e = Edge::new().await;
+    let done = TransferView {
+        state: TransferState::Delivered,
+        ..e.view()
+    };
+    let receipt = |by: &str| {
+        let r = crate::recv::make_receipt(&key(by), &e.f.env, e.f.rdev, "2026-12-16T10:00:00Z".into()).unwrap();
+        json!({"transferId": e.id, "state": "DELIVERED", "receipt": r, "receivedAt": "2026-12-16T10:00:00Z", "keyVersion": 1})
+    };
+    let sent = TransferMeta {
+        peer_device_id: Some(e.f.rdev),
+        envelope_hash: Some(e.f.env.envelope_hash.clone()),
+        recipient_sign_key: Some(key("recipient").sign_public_b64()),
+        ..TransferMeta::new(e.id, LocalDirection::Out, "a.txt".into(), "2026-12-16T10:00:00Z".into())
+    };
+    let check = async || {
+        e.guide.verify_receipts(std::slice::from_ref(&done)).await;
+        e.guide.local_state().unwrap().transfers[&e.id].receipt
+    };
+    // Sent by v0.1.1: nothing to compare with, and no error.
+    let old = TransferMeta {
+        envelope_hash: None,
+        recipient_sign_key: None,
+        ..sent.clone()
+    };
+    let line = format!("GET /transfers/{}/receipt", e.id);
+    e.on(&line, 200, receipt("recipient"));
+    e.guide.record_transfer(old).unwrap();
+    assert_eq!(check().await, None);
+    assert!(!e.asked(&line));
+    e.guide.record_transfer(sent.clone()).unwrap();
+    assert_eq!(check().await, Some(ReceiptCheck::Verified));
+    e.guide.record_transfer(sent.clone()).unwrap();
+    e.on(&line, 200, receipt("sender"));
+    assert_eq!(check().await, Some(ReceiptCheck::Invalid));
+    // Not to be had: open, asked again next time.
+    e.guide.record_transfer(sent).unwrap();
+    e.on(
+        &line,
+        404,
+        json!({"code": "not_found", "requestId": "r", "retryable": false}),
+    );
+    assert_eq!(check().await, None);
+}
+
+#[tokio::test]
+async fn the_journal_forgets_the_name_of_a_delivered_file() {
+    let e = Edge::new().await;
+    let saved = e.f.dest.join("maaş-bordrosu.pdf");
+    std::fs::write(&saved, b"x").unwrap();
+    // As v0.1.1 left it.
+    let mut j = e.guide.journal().unwrap();
+    j.put(JournalEntry {
+        file_name: Some("maaş-bordrosu.pdf".into()),
+        final_path: Some(saved.clone()),
+        temp_path: Some(e.f.dest.join("t.part")),
+        file_hash: Some("ab".repeat(32)),
+        ..e.entry(Stage::ReceiptSent)
+    })
+    .unwrap();
+    e.guide.retire_delivered();
+    let raw = std::fs::read_to_string(e.guide.profile.journal_path()).unwrap();
+    assert!(raw.contains(&e.id.to_string()));
+    for word in ["bordro", "maa", "/dest", "abab"] {
+        assert!(!raw.contains(word), "{word}: {raw}");
+    }
+    let l = e.guide.received().unwrap();
+    assert_eq!(l[0].final_path.as_ref(), Some(&saved));
+    assert_eq!(l[0].dest_dir, e.f.dest);
+    assert_eq!(l[0].file_name.as_deref(), Some("maaş-bordrosu.pdf"));
+    assert_eq!(l[0].file_hash, Some("ab".repeat(32)));
+}
+
+#[tokio::test]
+async fn a_damaged_store_is_recovered_on_request_and_wiped_with_its_copies() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let path = g.profile.local_store_path();
+    let sent = |name: &str| TransferMeta::new(Uuid::new_v4(), LocalDirection::Out, name.into(), now_rfc3339());
+    g.record_transfer(sent("a")).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, [b"bozuk\n", &good[..]].concat()).unwrap();
+    assert_eq!(g.local_state().unwrap_err().code(), "LOCAL_STORE");
+    let r = g.recover_local_store().await.unwrap();
+    assert_eq!((r.kept, r.skipped), (1, 1));
+    assert_eq!(g.local_state().unwrap().transfers.len(), 1);
+    let copy = r.saved_as.unwrap();
+    assert!(copy.exists());
+    g.wipe_local_messages(false).await.unwrap();
+    assert!(!copy.exists() && g.local_state().unwrap().transfers.is_empty());
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn a_received_file_is_listed_under_the_name_it_is_saved_as() {
+    let signed = format!(".Fatura.pdf{}.exe", " ".repeat(80));
+    let e = Edge::with_file(0, &signed).await;
+    e.on(
+        &format!("POST /transfers/{}/lease", e.id),
+        200,
+        json!({"leaseId": Uuid::new_v4(), "kind": "download", "expiresAt": "2099-01-01T00:00:00Z", "version": 6}),
+    );
+    let o = e.guide.receive(e.id, &e.f.dest).await.unwrap();
+    assert!(!o.receipt_sent);
+    assert_eq!(names_in(&e.f.dest), ["_Fatura.pdf .exe"]);
+    assert_eq!(
+        e.guide.local_state().unwrap().transfers[&e.id].file_name,
+        "_Fatura.pdf .exe"
+    );
+}
+
+/// Where neither links nor renames work the file is copied. A crash in the middle leaves half a
+/// file under the final name.
+#[tokio::test]
+async fn a_copy_cut_short_is_replaced_by_the_whole_file() {
+    let e = Edge::new().await;
+    let whole = std::fs::read(e.f.root.join("src.bin")).unwrap();
+    let hash = guide_crypto::sha256_b64(&whole);
+    let (tmp, half) = (e.f.dest.join(".guide-x.part"), e.f.dest.join("maaş-bordrosu.pdf"));
+    std::fs::write(&tmp, &whole).unwrap();
+    std::fs::write(&half, &whole[..1000]).unwrap();
+    let mut j = e.guide.journal().unwrap();
+    j.put(JournalEntry {
+        file_name: Some("maaş-bordrosu.pdf".into()),
+        temp_path: Some(tmp),
+        final_path: Some(half.clone()),
+        temp_identity: publish::identity(&half),
+        file_hash: Some(hash),
+        ..e.entry(Stage::Verified)
+    })
+    .unwrap();
+    let o = e.guide.resume_receive(e.id).await.unwrap().unwrap();
+    assert_eq!(o.path, half);
+    assert_eq!(names_in(&e.f.dest), ["maaş-bordrosu.pdf"]);
+    assert_eq!(std::fs::read(&half).unwrap(), whole);
+}
+
+#[tokio::test]
+async fn wiping_leaves_no_history_and_keeps_confirmed_devices() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let old = g.local_store().unwrap();
+    g.record_transfer(TransferMeta::new(
+        e.id,
+        LocalDirection::In,
+        "a.txt".into(),
+        "2026-12-16T10:00:00Z".into(),
+    ))
+    .unwrap();
+    let copy = std::fs::read(old.path()).unwrap();
+    g.journal().unwrap().put(e.entry(Stage::ReceiptSent)).unwrap();
+    std::fs::write(g.profile.trust_path(), b"{}").unwrap();
+    std::fs::write(g.profile.cursors_path(), b"{}").unwrap();
+    std::fs::create_dir_all(g.recv_sidecar(e.id)).unwrap();
+    g.wipe_local_messages(false).await.unwrap();
+    for p in [
+        g.profile.local_store_path(),
+        g.profile.journal_path(),
+        g.profile.cursors_path(),
+    ] {
+        assert!(!p.exists(), "{}", p.display());
+    }
+    assert_eq!(std::fs::read_dir(g.profile.tmp_dir()).unwrap().count(), 0);
+    assert!(g.profile.trust_path().exists());
+    assert!(g.local_state().unwrap().transfers.is_empty());
+    // A copy of the old file (a backup, freed flash cells) is not readable with what is left.
+    std::fs::write(g.profile.local_store_path(), copy).unwrap();
+    let left = LocalStore::open(g.profile.local_store_path(), &*g.store).and_then(|s| s.load());
+    assert!(left.is_err() || left.unwrap().transfers.is_empty());
+    std::fs::remove_dir_all(g.profile.tmp_dir()).unwrap();
+    g.wipe_local_messages(true).await.unwrap();
+    assert!(!g.profile.trust_path().exists());
+}
+
+#[tokio::test]
+async fn unverifiable_messages_are_counted() {
+    let e = Edge::new().await;
+    assert_eq!(e.guide.failed_message_count().unwrap(), 0);
+    let failed = LocalRecord::Failed {
+        message_id: Uuid::new_v4(),
+        code: "OWN_KEY_MISMATCH".into(),
+    };
+    e.guide.local_store().unwrap().append(&[failed]).unwrap();
+    assert_eq!(e.guide.failed_message_count().unwrap(), 1);
+}
+
+/// A laptop on a guest network: `watch` waits for the way back instead of ending.
+#[tokio::test]
+async fn watch_outlasts_a_refused_address() {
+    let e = Edge::new().await;
+    let refused = json!({"code": "address_not_allowed", "requestId": "r", "retryable": false});
+    e.on("POST /auth/refresh", 403, refused);
+    let wait = tokio::time::timeout(Duration::from_secs(4), e.guide.watch(None)).await;
+    assert!(wait.is_err(), "{wait:?}");
+    let ended = json!({"code": "session_ended", "requestId": "r", "retryable": false});
+    e.on("POST /auth/refresh", 401, ended);
+    let end = tokio::time::timeout(Duration::from_secs(10), e.guide.watch(None)).await;
+    assert!(end.unwrap().unwrap_err().ends_session());
+}
+
+/// Refuses the next `n` writes.
+struct Flaky(MemKeyStore, Shared<u32>);
+
+impl KeyStore for Flaky {
+    fn get(&self, item: &str) -> Result<Option<guide_crypto::zeroize::Zeroizing<Vec<u8>>>> {
+        self.0.get(item)
+    }
+    fn put(&self, item: &str, secret: &[u8]) -> Result<()> {
+        let mut n = self.1.lock().unwrap();
+        if *n > 0 {
+            *n -= 1;
+            return Err(ClientError::KeyStore("kilitli".into()));
+        }
+        self.0.put(item, secret)
+    }
+    fn delete(&self, item: &str) -> Result<()> {
+        self.0.delete(item)
+    }
+    fn describe(&self) -> &'static str {
+        "test"
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_token_the_key_store_refused_is_not_lost() {
+    let store = Arc::new(Flaky(MemKeyStore::default(), Shared::new(0)));
+    let saved = || store.0.get(ITEM_REFRESH).unwrap().map(|b| b.to_vec());
+    let t = RefreshToken::new(store.clone());
+    t.save(Some("R1"));
+    *store.1.lock().unwrap() = 2;
+    // The edge has already replaced R1: offering it again would end the session as stolen.
+    t.save(Some("R2"));
+    assert_eq!(saved().unwrap(), b"R1");
+    assert_eq!(t.load().as_deref(), Some("R2"));
+    // Written later without anybody asking.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(saved().unwrap(), b"R2");
+    *store.1.lock().unwrap() = 1;
+    t.save(Some("R3"));
+    t.save(None);
+    assert_eq!((t.load(), saved()), (None, None));
+}
+
+/// A download the user started may take an hour; after a reconnect the event pump has to start
+/// all the same.
+#[tokio::test]
+async fn a_running_download_does_not_hold_up_a_reconnect() {
+    let e = Edge::new().await;
+    let download = e.guide.journal_lock.lock().await;
+    let ready = tokio::time::timeout(Duration::from_secs(20), e.guide.backlog(None)).await;
+    assert!(ready.is_ok());
+    drop(download);
+}
+
+/// The history is erased while a receipt is being fetched.
+#[tokio::test]
+async fn a_receipt_check_brings_no_erased_record_back() {
+    let e = Edge::new().await;
+    let done = TransferView {
+        state: TransferState::Delivered,
+        ..e.view()
+    };
+    let line = format!("GET /transfers/{}/receipt", e.id);
+    let r = crate::recv::make_receipt(&key("recipient"), &e.f.env, e.f.rdev, "2026-12-16T10:00:00Z".into()).unwrap();
+    let r = json!({"transferId": e.id, "state": "DELIVERED", "receipt": r, "receivedAt": "2026-12-16T10:00:00Z", "keyVersion": 1});
+    e.on(&line, 200, r);
+    let sent = TransferMeta {
+        peer_device_id: Some(e.f.rdev),
+        envelope_hash: Some(e.f.env.envelope_hash.clone()),
+        recipient_sign_key: Some(key("recipient").sign_public_b64()),
+        ..TransferMeta::new(e.id, LocalDirection::Out, "a.txt".into(), "2026-12-16T10:00:00Z".into())
+    };
+    e.guide.record_transfer(sent).unwrap();
+    let wipe = async {
+        while !e.asked(&line) {
+            tokio::task::yield_now().await;
+        }
+        e.guide.wipe_local_messages(false).await.unwrap();
+    };
+    tokio::join!(e.guide.verify_receipts(std::slice::from_ref(&done)), wipe);
+    assert!(e.guide.local_state().unwrap().transfers.is_empty());
+}
+
+/// Unfinished downloads lie decrypted in the download folder, and only the journal knows them.
+#[tokio::test]
+async fn wiping_removes_unfinished_plaintext_and_keeps_saved_files() {
+    let e = Edge::new().await;
+    let part = |id: Uuid| e.f.dest.join(format!(".guide-{id}.part"));
+    let (half, saved) = (Uuid::new_v4(), Uuid::new_v4());
+    let kept = e.f.dest.join("a.txt");
+    for p in [part(half), part(e.id), kept.clone()] {
+        std::fs::write(p, b"gizli").unwrap();
+    }
+    let mut j = e.guide.journal().unwrap();
+    for entry in [
+        JournalEntry {
+            transfer_id: half,
+            ..e.entry(Stage::Downloading)
+        },
+        JournalEntry {
+            temp_path: Some(part(e.id)),
+            final_path: Some(e.f.dest.join("b.txt")),
+            ..e.entry(Stage::Verified)
+        },
+        JournalEntry {
+            transfer_id: saved,
+            final_path: Some(kept.clone()),
+            ..e.entry(Stage::Published)
+        },
+    ] {
+        j.put(entry).unwrap();
+    }
+    e.guide.wipe_local_messages(false).await.unwrap();
+    assert_eq!(names_in(&e.f.dest), ["a.txt"]);
+}
+
+/// Something of an older session still runs when the history is erased.
+#[tokio::test]
+async fn a_store_opened_before_the_history_was_erased_writes_no_more() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let sent = || TransferMeta::new(Uuid::new_v4(), LocalDirection::Out, "a".into(), now_rfc3339());
+    let old = g.local_store().unwrap();
+    old.append(&[LocalRecord::Transfer(sent())]).unwrap();
+    g.wipe_local_messages(false).await.unwrap();
+    assert!(old.append(&[LocalRecord::Transfer(sent())]).is_err());
+    assert!(!g.profile.local_store_path().exists());
+    g.record_transfer(sent()).unwrap();
+    assert_eq!(g.local_state().unwrap().transfers.len(), 1);
+}
+
+/// The edge was out of reach at sign-out, and a request from before it is still under way.
+#[tokio::test]
+async fn a_late_refresh_does_not_bring_the_session_back() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    let told = tokio::time::timeout(Duration::ZERO, g.logout()).await;
+    assert!(told.is_err());
+    g.store.delete(ITEM_REFRESH).unwrap();
+    let _ = g.api.refresh_now("").await;
+    assert!(g.store.get(ITEM_REFRESH).unwrap().is_none());
+    // Signed in again on the same object: that session is kept.
+    let pair = json!({"accessToken": "b", "refreshToken": "N", "accessExpiresAt": "2099-01-01T00:00:00Z", "refreshExpiresAt": "2099-01-01T00:00:00Z"});
+    e.on("POST /auth/login", 200, pair);
+    g.api.login("bob", "x").await.unwrap();
+    assert_eq!(g.store.get(ITEM_REFRESH).unwrap().unwrap()[..], b"N"[..]);
+    g.api.refresh_now("b").await.unwrap();
+    assert_eq!(g.store.get(ITEM_REFRESH).unwrap().unwrap()[..], b"R"[..]);
+}
+
+/// The connection came back while the send itself still held the transfer, and then the send
+/// failed. The app has told the user that the upload goes on by itself.
+#[tokio::test]
+async fn an_upload_that_was_busy_at_the_reconnect_is_looked_at_again() {
+    let e = Edge::new().await;
+    let dir = e.guide.profile.send_spool(e.id);
+    std::fs::rename(&e.f.spool, &dir).unwrap();
+    let driver = driver_of(&dir);
+    let send = driver.lock().await;
+    let online = tokio::sync::Notify::new();
+    online.notify_one();
+    let line = format!("GET /transfers/{}", e.id);
+    let later = async {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        drop(send);
+        tokio::time::pause();
+        tokio::time::advance(UPLOAD_RETRY + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        for _ in 0..100 {
+            if e.asked(&line) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    tokio::select! {
+        never = e.guide.resume_uploads(&online) => match never {},
+        seen = later => assert!(seen),
+    }
+}

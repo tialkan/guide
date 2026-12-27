@@ -19,8 +19,8 @@ class SmokeTest {
     fun coreLoadsAndUiRenders() {
         rule.waitUntil(15_000) {
             check(rule.onAllNodes(hasTestTag("fatal")).fetchSemanticsNodes().isEmpty()) { "çekirdek başlatılamadı" }
-            rule.onAllNodes(hasTestTag("setup")).fetchSemanticsNodes().isNotEmpty() ||
-                rule.onAllNodes(hasTestTag("tab_Chats")).fetchSemanticsNodes().isNotEmpty()
+            // "offline": daha önce giriş yapılmış, sunucu yok; telefondaki sohbetler açılır.
+            listOf("setup", "tab_Chats", "offline").any { rule.onAllNodes(hasTestTag(it)).fetchSemanticsNodes().isNotEmpty() }
         }
     }
 }

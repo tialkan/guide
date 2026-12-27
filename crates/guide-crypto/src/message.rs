@@ -69,27 +69,38 @@ pub fn seal_message(
     keys: &DeviceKeys,
 ) -> Result<SealedMessage> {
     if header.protocol != PROTOCOL_VERSION {
-        return Err(CryptoError::Header("protocol"));
+        return Err(CryptoError::UnsupportedVersion);
     }
+    let mut key = Zeroizing::new([0u8; DEK_LEN]);
+    random_bytes(&mut key[..])?;
+    let mut nonce = [0u8; 12];
+    random_bytes(&mut nonce)?;
+    seal_with(header, plain, recipients, keys, &key, &nonce, &mut sys_rng())
+}
+
+/// [`seal_message`] with a caller-chosen key, nonce and RNG (fixed vectors; `testing`).
+pub(crate) fn seal_with<R: rsa::rand_core::TryCryptoRng + ?Sized>(
+    header: MessageHeader,
+    plain: &MessagePlain,
+    recipients: &[RecipientKey],
+    keys: &DeviceKeys,
+    key: &[u8; DEK_LEN],
+    nonce: &[u8; 12],
+    rng: &mut R,
+) -> Result<SealedMessage> {
     if recipients.is_empty() {
         return Err(CryptoError::Shape("no recipients"));
     }
     let plain_bytes = Zeroizing::new(validate_plain(plain)?);
 
-    let mut key = Zeroizing::new([0u8; DEK_LEN]);
-    random_bytes(&mut key[..])?;
-    let mut nonce = [0u8; 12];
-    random_bytes(&mut nonce)?;
-
     let mut sorted: Vec<&RecipientKey> = recipients.iter().collect();
     sorted.sort_by_key(|r| r.device_id);
     sorted.dedup_by_key(|r| r.device_id);
-    let mut rng = sys_rng();
     let mut wraps = Vec::with_capacity(sorted.len());
     for r in sorted {
         let pk = parse_wrap_pub(&r.wrap_public_key)?;
         let wrapped = pk
-            .encrypt(&mut rng, Oaep::<Sha256>::new(), &key[..])
+            .encrypt(rng, Oaep::<Sha256>::new(), key)
             .map_err(|_| CryptoError::Encrypt)?;
         wraps.push(MessageRecipient {
             device_id: r.device_id,
@@ -99,8 +110,8 @@ pub fn seal_message(
     }
 
     let aad = jcs(&header)?;
-    let aead = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| CryptoError::Key)?;
-    let n: Nonce<_> = nonce.into();
+    let aead = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::Key)?;
+    let n: Nonce<_> = (*nonce).into();
     let ciphertext = aead
         .encrypt(
             &n,
@@ -114,7 +125,7 @@ pub fn seal_message(
     let body = SealedMessageBody {
         header,
         recipients: wraps,
-        nonce: b64(&nonce),
+        nonce: b64(nonce),
         ciphertext: b64(&ciphertext),
     };
     let hash = message_hash(&body)?;
@@ -142,8 +153,9 @@ fn check_size(m: &SealedMessage) -> Result<()> {
 /// that the recipient set equals the conversation's active devices.
 pub fn verify_message(m: &SealedMessage, sender_sign_pub_b64: &str) -> Result<()> {
     check_size(m)?;
+    // Before hash and signature: what a newer version signs is not known here.
     if m.body.header.protocol != PROTOCOL_VERSION {
-        return Err(CryptoError::Header("protocol"));
+        return Err(CryptoError::UnsupportedVersion);
     }
     if message_hash(&m.body)? != m.message_hash {
         return Err(CryptoError::EnvelopeHash);

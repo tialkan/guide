@@ -1,0 +1,20 @@
+{
+  "enrollment": {
+    "certFingerprint": "wnM4xFMGe0N0ca-855JwTYFhEsYDG7mWtixpjqWZ74A",
+    "challenge": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU",
+    "signature": "t-7u-HT8nhR3QdmoJS17xKnstlSBUp8Rm7miW-OWNBreG7gfdbR12IAhmgEVO-gkdfelmUyrl7fnXltz6MqIAQ"
+  },
+  "receipt": {
+    "body": {
+      "envelopeHash": "5QI9KMdTR8mffyMUM6sIbg-0Cel1UpQpB6sQL1isgIc",
+      "kind": "guide.receipt.v1",
+      "recipientDeviceId": "22222222-2222-4222-8222-222222222222",
+      "result": "saved",
+      "savedAt": "2026-12-17T12:05:00Z",
+      "transferId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    },
+    "signature": "mMm09BY-fNAvjaNScO1J__kiI4nmP1tYUBtyA5Cd3FYfPckr84WO9WfcNI-AdZi7mK7V6SRXu7gW_Mp-K8ssAA"
+  },
+  "signPublicKey": "tFGfLocehyG1gXdM5-kYZ_tYj-3Nkogb5v651fnWTLM",
+  "signer": "recipient"
+}

@@ -3,6 +3,7 @@
 
 mod core;
 mod model;
+mod probe;
 mod store;
 
 pub use crate::core::GuideCore;

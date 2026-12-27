@@ -13,44 +13,53 @@
 //! Receive: `pending` (+ `messages(after)` per conversation) → sender key from
 //! `/devices/{id}/keys/{version}`, fingerprint compared with the trust store (shown as
 //! Known/New/Changed, never auto-approved) → `open_message` → durable local encrypted
-//! store → `ack`. Failed verification is recorded locally and never acked.
+//! store → `ack`. Failed verification is recorded locally and never acked. A message in a newer
+//! format is neither: it stays on the edge for a version that can read it.
+//!
+//! Members: the edge says who is in a conversation, so the client keeps its own record in
+//! `peers.json` ([`Peers`]). A direct chat stays bound to the person first seen in it; a person who
+//! joins a group is shown once, whatever is known of their devices.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use guide_contracts::*;
 use guide_crypto::DeviceKeys;
 use guide_crypto::message::{RecipientKey, open_message, seal_message};
 use uuid::Uuid;
 
-use crate::api::{ApiClient, DeviceKeysView};
+use crate::api::{ApiClient, DeviceKeysView, MessageBatch};
 use crate::error::{ClientError, PendingTrust, Result};
-use crate::fsutil::now_rfc3339;
-use crate::localstore::{LocalRecord, LocalState, LocalStore, SenderTrust, StoredMessage};
+use crate::fsutil::{now_rfc3339, write_atomic};
+use crate::localstore::{LocalRecord, LocalStore, SenderTrust, StoredMessage};
 use crate::profile::{TrustStatus, TrustStore};
 
 /// The edge calls messaging needs (implemented by [`ApiClient`]; faked in tests).
 pub trait MessageApi: Send + Sync {
+    fn conversation(&self, conv: Uuid) -> impl Future<Output = Result<ConversationView>> + Send;
     fn devices(&self, conv: Uuid) -> impl Future<Output = Result<ConversationDevices>> + Send;
     fn post(&self, conv: Uuid, m: &SealedMessage) -> impl Future<Output = Result<MessageView>> + Send;
-    fn pending(&self) -> impl Future<Output = Result<Vec<MessageView>>> + Send;
-    fn page(&self, conv: Uuid, after: Option<String>) -> impl Future<Output = Result<MessagePage>> + Send;
+    fn pending(&self, after: Option<String>) -> impl Future<Output = Result<MessageBatch>> + Send;
+    fn page(&self, conv: Uuid, after: Option<String>) -> impl Future<Output = Result<MessageBatch>> + Send;
     fn sender_keys(&self, device: Uuid, version: u32) -> impl Future<Output = Result<DeviceKeysView>> + Send;
     fn ack(&self, ids: Vec<Uuid>) -> impl Future<Output = Result<()>> + Send;
 }
 
 impl MessageApi for ApiClient {
+    fn conversation(&self, conv: Uuid) -> impl Future<Output = Result<ConversationView>> + Send {
+        self.conversation(conv)
+    }
     fn devices(&self, conv: Uuid) -> impl Future<Output = Result<ConversationDevices>> + Send {
         self.conversation_devices(conv)
     }
     fn post(&self, conv: Uuid, m: &SealedMessage) -> impl Future<Output = Result<MessageView>> + Send {
         self.post_message(conv, m)
     }
-    fn pending(&self) -> impl Future<Output = Result<Vec<MessageView>>> + Send {
-        self.pending_messages()
+    async fn pending(&self, after: Option<String>) -> Result<MessageBatch> {
+        self.pending_after(after.as_deref()).await
     }
-    async fn page(&self, conv: Uuid, after: Option<String>) -> Result<MessagePage> {
+    async fn page(&self, conv: Uuid, after: Option<String>) -> Result<MessageBatch> {
         self.messages(conv, after.as_deref(), 100).await
     }
     fn sender_keys(&self, device: Uuid, version: u32) -> impl Future<Output = Result<DeviceKeysView>> + Send {
@@ -78,6 +87,26 @@ pub type Approvals = [(Uuid, String)];
 /// declined device is never silently dropped (the edge requires the exact set).
 pub fn check_devices(trust_path: &Path, devices: &[DirectoryEntry], me: &Me<'_>, approvals: &Approvals) -> Result<()> {
     let mut store = TrustStore::load(trust_path)?;
+    let (pending, changed) = examine(&mut store, devices, me, approvals, &|_| false)?;
+    if changed {
+        store.save(trust_path)?;
+    }
+    if pending.is_empty() {
+        Ok(())
+    } else {
+        Err(ClientError::TrustRequired(pending))
+    }
+}
+
+/// The comparison behind [`check_devices`], without writing anything: what still needs an approval,
+/// and whether approvals changed `store`. Devices of a `newcomer` need one even when confirmed.
+fn examine(
+    store: &mut TrustStore,
+    devices: &[DirectoryEntry],
+    me: &Me<'_>,
+    approvals: &Approvals,
+    newcomer: &dyn Fn(Uuid) -> bool,
+) -> Result<(Vec<PendingTrust>, bool)> {
     let mut pending = vec![];
     let mut changed = false;
     for e in devices {
@@ -86,32 +115,196 @@ pub fn check_devices(trust_path: &Path, devices: &[DirectoryEntry], me: &Me<'_>,
             return Err(ClientError::Crypto(guide_crypto::CryptoError::Key));
         }
         if e.device_id == me.device_id {
-            if e.fingerprint != me.keys.fingerprint() {
+            if e.fingerprint != me.keys.fingerprint() || e.user_id != me.user_id {
                 return Err(ClientError::Crypto(guide_crypto::CryptoError::Key));
             }
             continue;
         }
         let status = store.status(e);
-        if status == TrustStatus::Known {
+        let new_member = newcomer(e.user_id);
+        if status == TrustStatus::Known && !new_member {
             continue;
         }
         if approvals
             .iter()
             .any(|(d, fp)| *d == e.device_id && *fp == e.fingerprint)
         {
-            store.confirm(e.device_id, e.user_id, e.key_version, e.fingerprint.clone());
+            store.confirm(e);
             changed = true;
         } else {
-            let stored = store.devices.get(&e.device_id).map(|t| t.fingerprint.clone());
             pending.push(PendingTrust {
-                entry: e.clone(),
-                status,
-                stored,
+                new_member,
+                ..store.pending(e.clone(), status)
             });
         }
     }
-    if changed {
-        store.save(trust_path)?;
+    Ok((pending, changed))
+}
+
+/// `peers.json`: the people of each conversation as this device knows them. The edge's own lists
+/// never overwrite it.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Peers {
+    /// Direct chats: the other person, fixed when the chat is first seen.
+    #[serde(default)]
+    direct: BTreeMap<Uuid, Uuid>,
+    /// Groups: the members at first sight and those approved since.
+    #[serde(default)]
+    groups: BTreeMap<Uuid, BTreeSet<Uuid>>,
+}
+
+/// Next to the trust store.
+pub fn peers_path(trust_path: &Path) -> PathBuf {
+    trust_path.with_file_name("peers.json")
+}
+
+/// Next to the local store: a new store starts without cursors.
+pub fn cursors_path(local_path: &Path) -> PathBuf {
+    local_path.with_file_name("cursors.json")
+}
+
+fn read_json<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| ClientError::Profile(format!("{} bozuk: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Peers {
+    pub fn load(path: &Path) -> Result<Self> {
+        read_json(path)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        Ok(write_atomic(path, &serde_json::to_vec_pretty(self).expect("json"))?)
+    }
+
+    /// Held from reading the file to writing it.
+    pub(crate) fn writing() -> std::sync::MutexGuard<'static, ()> {
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        WRITING.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Record a conversation seen for the first time. A known one only loses the people who left
+    /// the group: they are shown again if they come back. `true`: something changed.
+    pub fn note(&mut self, v: &ConversationView, me: Uuid) -> bool {
+        let id = v.conversation_id;
+        if self.direct.contains_key(&id) {
+            return false;
+        }
+        if let Some(known) = self.groups.get_mut(&id) {
+            let before = known.len();
+            known.retain(|u| v.members.iter().any(|m| m.user_id == *u));
+            return known.len() != before;
+        }
+        match v.kind {
+            ConversationKind::Direct => {
+                let mut others = v.members.iter().map(|m| m.user_id).filter(|u| *u != me);
+                // Anything but one other person is left open and stops at the check.
+                let (Some(peer), None) = (others.next(), others.next()) else {
+                    return false;
+                };
+                self.direct.insert(id, peer);
+            }
+            ConversationKind::Group => {
+                self.groups.insert(id, v.members.iter().map(|m| m.user_id).collect());
+            }
+        }
+        true
+    }
+
+    /// The user started the direct chat `id` with this person. One already bound stays as it is.
+    pub fn chosen(&mut self, id: Uuid, peer: Uuid) -> bool {
+        let new = !self.direct.contains_key(&id);
+        self.direct.entry(id).or_insert(peer);
+        new
+    }
+
+    /// The user founded the group `id` with these people (and `me`). A conversation already known
+    /// under this id stays what it is.
+    pub fn founded(&mut self, id: Uuid, me: Uuid, users: &[Uuid]) -> bool {
+        let new = !self.direct.contains_key(&id) && !self.groups.contains_key(&id);
+        if new {
+            self.groups.insert(id, users.iter().copied().chain([me]).collect());
+        }
+        new
+    }
+
+    /// The user added these people to the group in this app, which is their approval.
+    pub fn joined(&mut self, group: Uuid, users: &[Uuid]) -> bool {
+        self.groups.get_mut(&group).is_some_and(|known| {
+            let before = known.len();
+            known.extend(users);
+            known.len() != before
+        })
+    }
+}
+
+/// [`check_devices`] for a conversation: also the people behind the devices. In a direct chat every
+/// device must belong to the user or to the person first seen there, or nothing is sent; someone new
+/// in a group is reported once like an unconfirmed device. Nothing is written without `save`.
+pub async fn check_conversation<A: MessageApi>(
+    api: &A,
+    trust_path: &Path,
+    devs: &ConversationDevices,
+    me: &Me<'_>,
+    approvals: &Approvals,
+    save: bool,
+) -> Result<()> {
+    let id = devs.conversation_id;
+    let path = peers_path(trust_path);
+    let seen = |p: &Peers| p.direct.contains_key(&id) || p.groups.contains_key(&id);
+    let first = if seen(&Peers::load(&path)?) {
+        None
+    } else {
+        Some(api.conversation(id).await?)
+    };
+    // From here to the end nothing waits, so no other change of the file can be lost.
+    let _writing = Peers::writing();
+    let mut peers = Peers::load(&path)?;
+    let mut noted = false;
+    if let Some(v) = first {
+        if v.conversation_id != id {
+            return Err(ClientError::State(
+                "sunucu başka bir konuşmanın bilgisini döndürdü".into(),
+            ));
+        }
+        noted = peers.note(&v, me.user_id);
+        if !seen(&peers) && v.members.len() > 1 {
+            let stranger = v.members.iter().rfind(|m| m.user_id != me.user_id);
+            return Err(ClientError::ForeignDevice {
+                name: stranger.map(|m| m.display_name.clone()).unwrap_or_default(),
+            });
+        }
+    }
+    let known = peers.groups.get(&id).cloned();
+    if known.is_none() {
+        let peer = peers.direct.get(&id);
+        let foreign = |e: &&DirectoryEntry| e.user_id != me.user_id && Some(&e.user_id) != peer;
+        if let Some(e) = devs.devices.iter().find(foreign) {
+            return Err(ClientError::ForeignDevice {
+                name: e.display_name.clone(),
+            });
+        }
+    }
+    let newcomer = |user: Uuid| user != me.user_id && known.as_ref().is_some_and(|k| !k.contains(&user));
+    let mut store = TrustStore::load(trust_path)?;
+    let (pending, changed) = examine(&mut store, &devs.devices, me, approvals, &newcomer)?;
+    if save {
+        if changed {
+            store.save(trust_path)?;
+        }
+        if pending.is_empty()
+            && let Some(known) = peers.groups.get_mut(&id)
+        {
+            let before = known.len();
+            known.extend(devs.devices.iter().map(|e| e.user_id));
+            noted |= known.len() != before;
+        }
+        if noted {
+            peers.save(&path)?;
+        }
     }
     if pending.is_empty() {
         Ok(())
@@ -140,10 +333,10 @@ pub async fn send_sealed<A: MessageApi>(
         let devs = api.devices(conv).await?;
         if devs.conversation_id != conv {
             return Err(ClientError::State(
-                "edge başka bir konuşmanın cihazlarını döndürdü".into(),
+                "sunucu başka bir konuşmanın cihazlarını döndürdü".into(),
             ));
         }
-        check_devices(trust_path, &devs.devices, me, approvals)?;
+        check_conversation(api, trust_path, &devs, me, approvals, true).await?;
         let recipients: Vec<RecipientKey> = devs
             .devices
             .iter()
@@ -183,12 +376,15 @@ pub struct SyncReport {
     pub new_messages: Vec<Uuid>,
     pub conversations: Vec<Uuid>,
     pub failed: Vec<(Uuid, String)>,
+    /// Left unread and unacknowledged for a newer version of this client: `(id, code)`.
+    pub skipped: Vec<(Uuid, String)>,
 }
 
 impl SyncReport {
     pub(crate) fn merge(&mut self, r: SyncReport) {
         self.new_messages.extend(r.new_messages);
         self.failed.extend(r.failed);
+        self.skipped.extend(r.skipped);
         for c in r.conversations {
             if !self.conversations.contains(&c) {
                 self.conversations.push(c);
@@ -197,32 +393,69 @@ impl SyncReport {
     }
 }
 
-pub(crate) fn sender_trust(trust: &TrustStore, my_device: Uuid, device: Uuid, fp: &str) -> SenderTrust {
-    if device == my_device {
-        return SenderTrust::Known;
-    }
-    match trust.devices.get(&device) {
-        None => SenderTrust::New,
-        Some(t) if t.fingerprint == fp => SenderTrust::Known,
-        Some(_) => SenderTrust::Changed,
+impl From<TrustStatus> for SenderTrust {
+    fn from(s: TrustStatus) -> Self {
+        match s {
+            TrustStatus::Known => Self::Known,
+            TrustStatus::New => Self::New,
+            TrustStatus::Changed => Self::Changed,
+        }
     }
 }
 
+/// How the sender of a stored message stands now: a sender confirmed since then, with the very key
+/// that signed the message, is no longer new. `Changed` stays what it was.
+pub fn current_trust(trust: &TrustStore, m: &StoredMessage) -> SenderTrust {
+    let confirmed = m
+        .sender_fingerprint
+        .as_ref()
+        .is_some_and(|fp| trust.compare(m.sender_device_id, m.sender_user_id, fp) == TrustStatus::Known);
+    match m.sender_trust {
+        SenderTrust::New if confirmed => SenderTrust::Known,
+        t => t,
+    }
+}
+
+/// Where a batch comes from: everything in the pending list still waits for this device's
+/// acknowledgement, while a known message of a conversation page got it when it was stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Pending,
+    Page,
+}
+
 /// Verify, open and durably store a batch of message views, then ack what is stored.
-/// Already-known ids are acked again (idempotent) and only refresh delivery counts.
+/// Already-known ids only refresh delivery counts; from the pending list they are acked again
+/// (an earlier ack was lost).
 pub async fn ingest<A: MessageApi>(
     api: &A,
     local: &LocalStore,
     trust_path: &Path,
-    keys: &DeviceKeys,
-    my_device: Uuid,
-    views: Vec<MessageView>,
+    me: &Me<'_>,
+    source: Source,
+    batch: MessageBatch,
 ) -> Result<SyncReport> {
-    let st: LocalState = local.load()?;
+    let (keys, my_device) = (me.keys, me.device_id);
+    let unreadable = batch
+        .unreadable
+        .iter()
+        .map(|id| (*id, "UNREADABLE".to_owned()))
+        .collect();
+    if batch.messages.is_empty() {
+        return Ok(SyncReport {
+            skipped: unreadable,
+            ..Default::default()
+        });
+    }
+    let views = batch.messages;
+    let st = local.load()?;
     let trust = TrustStore::load(trust_path)?;
     let mut recs = vec![];
     let mut ack = vec![];
-    let mut rep = SyncReport::default();
+    let mut rep = SyncReport {
+        skipped: unreadable,
+        ..Default::default()
+    };
     let mut key_cache: BTreeMap<(Uuid, u32), Result<(String, String), String>> = BTreeMap::new();
     for v in views {
         let id = v.message_id;
@@ -234,20 +467,37 @@ pub async fn ingest<A: MessageApi>(
                     total: v.recipient_devices,
                 });
             }
-            ack.push(id);
+            if source == Source::Pending {
+                ack.push(id);
+            }
             continue;
         }
         if st.failed.contains_key(&id) || rep.new_messages.contains(&id) {
             continue;
         }
         let h = &v.sealed.body.header;
+        if h.protocol != PROTOCOL_VERSION {
+            rep.skipped.push((id, "UNSUPPORTED_VERSION".into()));
+            continue;
+        }
         let consistent = h.message_id == id
             && h.conversation_id == v.conversation_id
             && h.sender_device_id == v.sender_device_id
             && h.sender_user_id == v.sender_user_id;
-        let opened: std::result::Result<(MessagePlain, SenderTrust), String> = async {
+        let opened: std::result::Result<(MessagePlain, SenderTrust, String), String> = async {
             if !consistent {
                 return Err("VIEW_MISMATCH".to_owned());
+            }
+            // A message of this very device: only its own key counts, not what the edge lists.
+            if h.sender_device_id == my_device {
+                if h.sender_user_id != me.user_id || h.sender_key_version != me.key_version {
+                    return Err("OWN_KEY_MISMATCH".to_owned());
+                }
+                let plain = open_message(&v.sealed, &keys.sign_public_b64(), keys, my_device).map_err(|e| match e {
+                    guide_crypto::CryptoError::Signature => "OWN_KEY_MISMATCH".to_owned(),
+                    e => format!("VERIFY_FAILED:{e}"),
+                })?;
+                return Ok((plain, SenderTrust::Known, keys.fingerprint()));
             }
             let k = (h.sender_device_id, h.sender_key_version);
             if let std::collections::btree_map::Entry::Vacant(e) = key_cache.entry(k) {
@@ -263,11 +513,12 @@ pub async fn ingest<A: MessageApi>(
             }
             let (sign, fp) = key_cache[&k].clone()?;
             let plain = open_message(&v.sealed, &sign, keys, my_device).map_err(|e| format!("VERIFY_FAILED:{e}"))?;
-            Ok((plain, sender_trust(&trust, my_device, h.sender_device_id, &fp)))
+            let status = trust.compare(h.sender_device_id, h.sender_user_id, &fp);
+            Ok((plain, status.into(), fp))
         }
         .await;
         match opened {
-            Ok((plain, st_trust)) => {
+            Ok((plain, st_trust, fingerprint)) => {
                 recs.push(LocalRecord::Message(StoredMessage {
                     message_id: id,
                     conversation_id: v.conversation_id,
@@ -280,6 +531,7 @@ pub async fn ingest<A: MessageApi>(
                     transfer_ids: plain.transfer_ids,
                     outgoing: v.sender_device_id == my_device,
                     sender_trust: st_trust,
+                    sender_fingerprint: Some(fingerprint),
                     delivered_devices: v.delivered_devices,
                     recipient_devices: v.recipient_devices,
                     read_users: 0,
@@ -301,6 +553,8 @@ pub async fn ingest<A: MessageApi>(
             }
         }
     }
+    // The store changes its copy in place when nobody else holds it.
+    drop(st);
     // Durable before ack: a crash here re-delivers, never loses.
     local.append(&recs)?;
     if !ack.is_empty() {
@@ -309,25 +563,82 @@ pub async fn ingest<A: MessageApi>(
     Ok(rep)
 }
 
-/// Pull every page of one conversation (oldest first) and ingest it.
+/// Pull everything this device has not acknowledged yet. The cursor lives for this pass only, so
+/// messages that cannot be opened (never acked) do not hide the ones behind them.
+pub async fn sync_pending<A: MessageApi>(
+    api: &A,
+    local: &LocalStore,
+    trust_path: &Path,
+    me: &Me<'_>,
+) -> Result<SyncReport> {
+    let mut all = SyncReport::default();
+    let mut seen = HashSet::new();
+    let mut after = None;
+    loop {
+        let batch = api.pending(after.clone()).await?;
+        // An edge up to v0.1.1 ignores the cursor and starts over: nothing in it is new then.
+        let mut fresh = false;
+        for id in batch.ids() {
+            fresh |= seen.insert(id);
+        }
+        if !fresh {
+            return Ok(all);
+        }
+        let last = batch.last.clone();
+        all.merge(ingest(api, local, trust_path, me, Source::Pending, batch).await?);
+        if last.is_none() || last == after {
+            return Ok(all);
+        }
+        after = last;
+    }
+}
+
+/// Pull the pages of one conversation (oldest first) behind the last one seen and ingest them.
+/// What this device has not acknowledged comes through [`sync_pending`] in any case, also when the
+/// edge's clock was set back behind the cursor.
 pub async fn sync_conversation<A: MessageApi>(
     api: &A,
     local: &LocalStore,
     trust_path: &Path,
-    keys: &DeviceKeys,
-    my_device: Uuid,
+    me: &Me<'_>,
     conv: Uuid,
 ) -> Result<SyncReport> {
-    let mut after = None;
+    let path = cursors_path(local.path());
+    let mut cursors: BTreeMap<Uuid, String> = if local.path().exists() {
+        read_json(&path).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let known = !cursors.is_empty();
+    let start = cursors.get(&conv).cloned();
+    let mut after = start.clone();
     let mut all = SyncReport::default();
     for _ in 0..1000 {
-        let page = api.page(conv, after.clone()).await?;
-        let r = ingest(api, local, trust_path, keys, my_device, page.messages).await?;
-        all.merge(r);
-        match page.next_cursor {
-            Some(c) if Some(&c) != after.as_ref() => after = Some(c),
-            _ => break,
+        let page = match api.page(conv, after.clone()).await {
+            // Not a cursor of this edge (any more): start from the beginning.
+            Err(e) if e.is_api_code("invalid_cursor") && after.is_some() => {
+                after = None;
+                continue;
+            }
+            r => r?,
+        };
+        let (last, more) = (page.last.clone(), page.more);
+        all.merge(ingest(api, local, trust_path, me, Source::Page, page).await?);
+        let stuck = last.is_none() || last == after;
+        after = last.or(after);
+        if !more || stuck {
+            break;
         }
+    }
+    // Gone since they were read: records were lost or erased, and with them what the cursors mean.
+    let forgotten = known && !path.exists();
+    if after != start
+        && !forgotten
+        && let Some(c) = after
+    {
+        cursors.insert(conv, c);
+        // Lost cursors only cost a longer pull next time.
+        let _ = write_atomic(&path, &serde_json::to_vec(&cursors).expect("json"));
     }
     Ok(all)
 }
@@ -335,6 +646,7 @@ pub async fn sync_conversation<A: MessageApi>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::message_cursor;
     use std::sync::Mutex;
 
     fn entry(user: Uuid, dev: Uuid, k: &DeviceKeys, name: &str) -> DirectoryEntry {
@@ -353,6 +665,12 @@ mod tests {
     /// In-memory edge enforcing the contract's version and recipient-set checks.
     struct FakeEdge {
         conv: Uuid,
+        kind: ConversationKind,
+        /// v0.1.1: `pending` knows no cursor.
+        old: bool,
+        /// Messages in one `pending` reply and in one page.
+        limits: (usize, usize),
+        pages: Mutex<usize>,
         version: Mutex<u64>,
         devices: Mutex<Vec<DirectoryEntry>>,
         /// Applied after the first `devices` read: simulates a member change racing the send.
@@ -363,7 +681,45 @@ mod tests {
         keys: Vec<(Uuid, DeviceKeysView)>,
     }
 
+    /// The entries behind `after`, at most `limit`, as the edge answers them.
+    fn slice(all: &[MessageView], after: Option<String>, limit: usize) -> MessageBatch {
+        let place = |m: &MessageView| message_cursor(&m.received_at, m.message_id);
+        let start = after
+            .and_then(|a| all.iter().position(|m| place(m).as_ref() == Some(&a)))
+            .map_or(0, |i| i + 1);
+        let messages: Vec<MessageView> = all[start..].iter().take(limit).cloned().collect();
+        MessageBatch {
+            last: messages.last().and_then(place),
+            more: start + messages.len() < all.len(),
+            messages,
+            unreadable: vec![],
+        }
+    }
+
     impl MessageApi for FakeEdge {
+        fn conversation(&self, id: Uuid) -> impl Future<Output = Result<ConversationView>> + Send {
+            let mut members: Vec<MemberView> = vec![];
+            for d in self.devices.lock().unwrap().iter() {
+                if !members.iter().any(|m| m.user_id == d.user_id) {
+                    members.push(MemberView {
+                        user_id: d.user_id,
+                        display_name: d.display_name.clone(),
+                        role: MemberRole::Member,
+                    });
+                }
+            }
+            let v = ConversationView {
+                conversation_id: id,
+                kind: self.kind,
+                title: None,
+                members,
+                version: *self.version.lock().unwrap(),
+                created_at: now_rfc3339(),
+                last_message_at: None,
+                unread: 0,
+            };
+            async move { Ok(v) }
+        }
         fn devices(&self, _c: Uuid) -> impl Future<Output = Result<ConversationDevices>> + Send {
             let r = ConversationDevices {
                 conversation_id: self.conv,
@@ -408,18 +764,19 @@ mod tests {
             };
             async move { r }
         }
-        fn pending(&self) -> impl Future<Output = Result<Vec<MessageView>>> + Send {
-            let v = self.stored.lock().unwrap().clone();
-            async move { Ok(v) }
+        fn pending(&self, after: Option<String>) -> impl Future<Output = Result<MessageBatch>> + Send {
+            let acked = self.acked.lock().unwrap().clone();
+            let mut open = self.stored.lock().unwrap().clone();
+            open.retain(|m| !acked.contains(&m.message_id) || after.is_some());
+            let mut b = slice(&open, after.filter(|_| !self.old), self.limits.0);
+            b.messages.retain(|m| !acked.contains(&m.message_id));
+            b.more = false;
+            async move { Ok(b) }
         }
-        fn page(&self, _c: Uuid, _a: Option<String>) -> impl Future<Output = Result<MessagePage>> + Send {
-            let v = self.stored.lock().unwrap().clone();
-            async move {
-                Ok(MessagePage {
-                    messages: v,
-                    next_cursor: None,
-                })
-            }
+        fn page(&self, _c: Uuid, after: Option<String>) -> impl Future<Output = Result<MessageBatch>> + Send {
+            *self.pages.lock().unwrap() += 1;
+            let b = slice(&self.stored.lock().unwrap(), after, self.limits.1);
+            async move { Ok(b) }
         }
         fn sender_keys(&self, device: Uuid, _v: u32) -> impl Future<Output = Result<DeviceKeysView>> + Send {
             let k = self.keys.iter().find(|(d, _)| *d == device).map(|(_, k)| k.clone());
@@ -455,6 +812,10 @@ mod tests {
     fn edge(w: &World, devices: Vec<DirectoryEntry>) -> FakeEdge {
         FakeEdge {
             conv: Uuid::new_v4(),
+            kind: ConversationKind::Group,
+            old: false,
+            limits: (500, 100),
+            pages: Mutex::default(),
             version: Mutex::new(3),
             devices: Mutex::new(devices),
             race: Mutex::new(None),
@@ -604,6 +965,9 @@ mod tests {
         // Every devices read bumps the version → always stale.
         struct Always<'a>(&'a FakeEdge);
         impl MessageApi for Always<'_> {
+            fn conversation(&self, c: Uuid) -> impl Future<Output = Result<ConversationView>> + Send {
+                self.0.conversation(c)
+            }
             fn devices(&self, c: Uuid) -> impl Future<Output = Result<ConversationDevices>> + Send {
                 let v = *self.0.version.lock().unwrap();
                 *self.0.race.lock().unwrap() = Some((v + 1, self.0.devices.lock().unwrap().clone()));
@@ -612,10 +976,10 @@ mod tests {
             fn post(&self, c: Uuid, m: &SealedMessage) -> impl Future<Output = Result<MessageView>> + Send {
                 self.0.post(c, m)
             }
-            fn pending(&self) -> impl Future<Output = Result<Vec<MessageView>>> + Send {
-                self.0.pending()
+            fn pending(&self, a: Option<String>) -> impl Future<Output = Result<MessageBatch>> + Send {
+                self.0.pending(a)
             }
-            fn page(&self, c: Uuid, a: Option<String>) -> impl Future<Output = Result<MessagePage>> + Send {
+            fn page(&self, c: Uuid, a: Option<String>) -> impl Future<Output = Result<MessageBatch>> + Send {
                 self.0.page(c, a)
             }
             fn sender_keys(&self, d: Uuid, v: u32) -> impl Future<Output = Result<DeviceKeysView>> + Send {
@@ -672,17 +1036,12 @@ mod tests {
             bob_dir.join("local.enc"),
             guide_crypto::zeroize::Zeroizing::new([1u8; 32]),
         );
-        let pend = fe.pending().await.unwrap();
-        let r = ingest(
-            &fe,
-            &local,
-            &bob_dir.join("trust.json"),
-            &w.bob.2,
-            w.bob.1,
-            pend.clone(),
-        )
-        .await
-        .unwrap();
+        let pend = fe.pending(None).await.unwrap();
+        let bob = me(&w.bob);
+        let bob_trust = bob_dir.join("trust.json");
+        let r = ingest(&fe, &local, &bob_trust, &bob, Source::Pending, pend.clone())
+            .await
+            .unwrap();
         assert_eq!(r.new_messages.len(), 1);
         assert_eq!(r.failed.len(), 1);
         assert_eq!(
@@ -699,22 +1058,388 @@ mod tests {
             "Bob never confirmed Alice's fingerprint"
         );
         assert!(!std::fs::read_to_string(local.path()).unwrap().contains("gizli"));
-        // Second pass: duplicate is acked again (idempotent), forged one is not retried.
+        // Second pass: still pending means the ack was lost, so it is sent again (idempotent); in
+        // a conversation page a known message is not. The forged one is never retried or acked.
         fe.acked.lock().unwrap().clear();
-        let r2 = ingest(&fe, &local, &bob_dir.join("trust.json"), &w.bob.2, w.bob.1, pend)
-            .await
-            .unwrap();
-        assert!(r2.new_messages.is_empty() && r2.failed.is_empty());
-        assert_eq!(fe.acked.lock().unwrap().len(), 1);
+        for (source, acks) in [(Source::Page, 0), (Source::Pending, 1)] {
+            let r2 = ingest(&fe, &local, &bob_trust, &bob, source, pend.clone())
+                .await
+                .unwrap();
+            assert!(r2.new_messages.is_empty() && r2.failed.is_empty());
+            assert_eq!(fe.acked.lock().unwrap().len(), acks);
+        }
         assert_eq!(local.load().unwrap().unread(fe.conv), 1);
         // The sender's own copy opens on its own device and is marked outgoing.
         let al = LocalStore::with_key(w.dir.join("al.enc"), guide_crypto::zeroize::Zeroizing::new([2u8; 32]));
         let views = fe.page(fe.conv, None).await.unwrap().messages;
-        sync_conversation(&fe, &al, &tp, &w.alice.2, w.alice.1, fe.conv)
-            .await
-            .unwrap();
+        sync_conversation(&fe, &al, &tp, &alice, fe.conv).await.unwrap();
         let st = al.load().unwrap();
         assert!(st.messages[&views[0].message_id].outgoing);
         assert_eq!(st.unread(fe.conv), 0);
+    }
+
+    fn me(p: &(Uuid, Uuid, DeviceKeys)) -> Me<'_> {
+        Me {
+            user_id: p.0,
+            device_id: p.1,
+            key_version: 1,
+            keys: &p.2,
+        }
+    }
+
+    fn store(dir: &Path) -> LocalStore {
+        std::fs::create_dir_all(dir).unwrap();
+        LocalStore::with_key(dir.join("local.enc"), guide_crypto::zeroize::Zeroizing::new([3u8; 32]))
+    }
+
+    /// `n` messages from Alice to Bob, one second apart; the edge has them, nobody read them.
+    fn letters(w: &World, conv: Uuid, first: usize, n: usize) -> Vec<MessageView> {
+        let to = [(&w.alice.1, &w.alice.2), (&w.bob.1, &w.bob.2)].map(|(d, k)| RecipientKey {
+            device_id: *d,
+            key_version: 1,
+            wrap_public_key: k.wrap_public_b64(),
+        });
+        let start = crate::fsutil::parse_rfc3339("2026-12-01T00:00:00Z").unwrap();
+        let sealed = |i: usize| {
+            let header = MessageHeader {
+                protocol: PROTOCOL_VERSION,
+                message_id: Uuid::new_v4(),
+                conversation_id: conv,
+                conversation_version: 3,
+                sender_user_id: w.alice.0,
+                sender_device_id: w.alice.1,
+                sender_key_version: 1,
+                sent_at: now_rfc3339(),
+            };
+            seal_message(header, &plain(&i.to_string()), &to, &w.alice.2).unwrap()
+        };
+        (first..first + n)
+            .map(|i| {
+                let sealed = sealed(i);
+                let at = start + time::Duration::seconds(i as i64);
+                MessageView {
+                    message_id: sealed.body.header.message_id,
+                    conversation_id: conv,
+                    sender_user_id: w.alice.0,
+                    sender_device_id: w.alice.1,
+                    received_at: at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    sealed,
+                    delivered_devices: 0,
+                    recipient_devices: 2,
+                }
+            })
+            .collect()
+    }
+
+    /// The edge serves a key of its own for this very device and signs with it.
+    #[tokio::test]
+    async fn a_message_in_our_name_needs_our_own_key() {
+        let w = world();
+        let mut fe = edge(&w, vec![]);
+        let conv = fe.conv;
+        fe.keys = vec![(
+            w.alice.1,
+            DeviceKeysView {
+                sign_public_key: w.carol.2.sign_public_b64(),
+                wrap_public_key: w.carol.2.wrap_public_b64(),
+                fingerprint: Some(w.carol.2.fingerprint()),
+            },
+        )];
+        let mut forged = letters(&w, conv, 0, 2);
+        let m = &mut forged[0].sealed;
+        m.signature = w
+            .carol
+            .2
+            .sign(&guide_crypto::message::message_signing_bytes(&m.message_hash).unwrap());
+        *fe.stored.lock().unwrap() = forged.clone();
+        let local = store(&w.dir.join("al"));
+        let tp = w.dir.join("al/trust.json");
+        let r = sync_pending(&fe, &local, &tp, &me(&w.alice)).await.unwrap();
+        assert_eq!(r.failed, [(forged[0].message_id, "OWN_KEY_MISMATCH".to_owned())]);
+        // Really ours: opens although the edge lists a foreign key for the device.
+        assert_eq!(r.new_messages, [forged[1].message_id]);
+        // Same device, another person.
+        let other = Me {
+            user_id: w.carol.0,
+            ..me(&w.alice)
+        };
+        let local = store(&w.dir.join("al2"));
+        fe.acked.lock().unwrap().clear();
+        let r = sync_pending(&fe, &local, &tp, &other).await.unwrap();
+        assert!(r.new_messages.is_empty());
+        assert!(r.failed.iter().all(|(_, c)| c == "OWN_KEY_MISMATCH") && r.failed.len() == 2);
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_holds_for_one_person_and_counts_their_devices() {
+        let w = world();
+        let tp = w.dir.join("trust.json");
+        let me = me(&w.alice);
+        let a = entry(w.alice.0, w.alice.1, &w.alice.2, "Alice");
+        let b = entry(w.bob.0, w.bob.1, &w.bob.2, "Bob");
+        let pending = |devs: &[DirectoryEntry]| match check_devices(&tp, devs, &me, &[]) {
+            Err(ClientError::TrustRequired(p)) => p,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(pending(std::slice::from_ref(&b))[0].known_devices_of_user, 0);
+        // A v0.1.1 record (no name) stays known, under whatever name, and is not filled in.
+        let old = format!(
+            r#"{{"devices":{{"{}":{{"userId":"{}","keyVersion":1,"fingerprint":"{}","confirmedAt":"2026-12-01T00:00:00Z"}}}}}}"#,
+            w.bob.1,
+            w.bob.0,
+            w.bob.2.fingerprint()
+        );
+        std::fs::write(&tp, &old).unwrap();
+        check_devices(&tp, &[a, b.clone()], &me, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&tp).unwrap(), old);
+        // Bob's second device.
+        let b2 = entry(w.bob2.0, w.bob2.1, &w.bob2.2, "Bob");
+        let p = pending(&[b2]);
+        assert_eq!((p[0].status, p[0].known_devices_of_user), (TrustStatus::New, 1));
+        // The confirmed device, listed for Carol.
+        let stolen = DirectoryEntry {
+            user_id: w.carol.0,
+            ..b.clone()
+        };
+        let p = pending(&[stolen]);
+        assert_eq!(p[0].status, TrustStatus::Changed);
+        assert_eq!(p[0].stored.as_deref(), Some(b.fingerprint.as_str()));
+        // Confirmed with a name: another name is shown once, then recorded.
+        TrustStore::default()
+            .check(
+                &tp,
+                &b,
+                crate::profile::TrustDecision {
+                    accept_new: true,
+                    accept_changed: false,
+                },
+            )
+            .unwrap();
+        let renamed = DirectoryEntry {
+            display_name: "Ayşe".into(),
+            ..b.clone()
+        };
+        let p = pending(std::slice::from_ref(&renamed));
+        assert_eq!(
+            (p[0].status, p[0].stored_name.as_deref()),
+            (TrustStatus::Changed, Some("Bob"))
+        );
+        let yes = [(b.device_id, b.fingerprint.clone())];
+        check_devices(&tp, std::slice::from_ref(&renamed), &me, &yes).unwrap();
+        check_devices(&tp, &[renamed], &me, &[]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_known_device_cannot_slip_into_a_direct_chat() {
+        let w = world();
+        let tp = w.dir.join("trust.json");
+        let a = entry(w.alice.0, w.alice.1, &w.alice.2, "Alice");
+        let b = entry(w.bob.0, w.bob.1, &w.bob.2, "Bob");
+        let c = entry(w.carol.0, w.carol.1, &w.carol.2, "Carol");
+        let mut fe = edge(&w, vec![a.clone(), b.clone()]);
+        fe.kind = ConversationKind::Direct;
+        let me = me(&w.alice);
+        let yes = [(w.bob.1, w.bob.2.fingerprint()), (w.carol.1, w.carol.2.fingerprint())];
+        check_devices(&tp, &[b.clone(), c.clone()], &me, &yes).unwrap();
+        send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("ikimiz"))
+            .await
+            .unwrap();
+        fe.posts.lock().unwrap().clear();
+        // Carol's device is confirmed, and it still does not belong here; nor does she in Bob's
+        // place, nor when the edge now calls the chat a group.
+        for (kind, devs) in [
+            (ConversationKind::Direct, vec![a.clone(), b.clone(), c.clone()]),
+            (ConversationKind::Direct, vec![a.clone(), c.clone()]),
+            (ConversationKind::Group, vec![a.clone(), b.clone(), c.clone()]),
+        ] {
+            fe.kind = kind;
+            *fe.devices.lock().unwrap() = devs;
+            let r = send_sealed(&fe, &tp, &me, &yes, fe.conv, &plain("x")).await;
+            assert_eq!(r.unwrap_err().code(), "FOREIGN_DEVICE");
+        }
+        // First sight of a direct chat that already has three people.
+        fe.kind = ConversationKind::Direct;
+        let r = send_sealed(&fe, &tp, &me, &yes, Uuid::new_v4(), &plain("x")).await;
+        assert!(r.is_err());
+        fe.conv = Uuid::new_v4();
+        let r = send_sealed(&fe, &tp, &me, &yes, fe.conv, &plain("x")).await;
+        assert_eq!(r.unwrap_err().code(), "FOREIGN_DEVICE");
+        assert!(fe.posts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_group_member_is_shown_once_even_with_a_known_device() {
+        let w = world();
+        let tp = w.dir.join("trust.json");
+        let a = entry(w.alice.0, w.alice.1, &w.alice.2, "Alice");
+        let b = entry(w.bob.0, w.bob.1, &w.bob.2, "Bob");
+        let c = entry(w.carol.0, w.carol.1, &w.carol.2, "Carol");
+        let me = me(&w.alice);
+        let yes = [(w.bob.1, w.bob.2.fingerprint()), (w.carol.1, w.carol.2.fingerprint())];
+        check_devices(&tp, &[b.clone(), c.clone()], &me, &yes).unwrap();
+        let mut fe = edge(&w, vec![a.clone(), b.clone()]);
+        send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("1")).await.unwrap();
+        *fe.devices.lock().unwrap() = vec![a, b, c];
+        for _ in 0..2 {
+            let r = send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("2")).await;
+            let Err(ClientError::TrustRequired(p)) = r else {
+                panic!("{r:?}")
+            };
+            assert_eq!(p.len(), 1);
+            assert_eq!((p[0].entry.user_id, p[0].status), (w.carol.0, TrustStatus::Known));
+            assert!(p[0].new_member);
+        }
+        send_sealed(&fe, &tp, &me, &yes[1..], fe.conv, &plain("2"))
+            .await
+            .unwrap();
+        send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("3")).await.unwrap();
+        // Slipped into a group the user has just founded without her.
+        let first = std::mem::replace(&mut fe.conv, Uuid::new_v4());
+        let mut peers = Peers::load(&peers_path(&tp)).unwrap();
+        assert!(peers.founded(fe.conv, w.alice.0, &[w.bob.0]));
+        assert!(!peers.founded(first, w.alice.0, &[]), "a known group keeps its members");
+        peers.save(&peers_path(&tp)).unwrap();
+        let r = send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("x")).await;
+        assert!(matches!(r, Err(ClientError::TrustRequired(p)) if p[0].new_member));
+        fe.conv = first;
+        // Left and came back: shown again.
+        let mut peers = Peers::load(&peers_path(&tp)).unwrap();
+        let mut v = fe.conversation(fe.conv).await.unwrap();
+        v.members.retain(|m| m.user_id != w.carol.0);
+        assert!(peers.note(&v, w.alice.0));
+        peers.save(&peers_path(&tp)).unwrap();
+        let r = send_sealed(&fe, &tp, &me, &[], fe.conv, &plain("4")).await;
+        assert!(matches!(r, Err(ClientError::TrustRequired(_))));
+        assert_eq!(fe.posts.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn one_new_message_costs_one_page_and_one_ack() {
+        let w = world();
+        let fe = edge(&w, vec![]);
+        let bob = me(&w.bob);
+        let dir = w.dir.join("bob");
+        let local = store(&dir);
+        let tp = dir.join("trust.json");
+        let n = 250;
+        let mut all = letters(&w, fe.conv, 0, n + 1);
+        let new = all.pop().unwrap();
+        *fe.stored.lock().unwrap() = all;
+        let r = sync_pending(&fe, &local, &tp, &bob).await.unwrap();
+        assert_eq!(r.new_messages.len(), n);
+        sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+        *fe.pages.lock().unwrap() = 0;
+        fe.acked.lock().unwrap().clear();
+        fe.stored.lock().unwrap().push(new.clone());
+        let r = sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+        assert_eq!(r.new_messages, [new.message_id]);
+        assert_eq!(*fe.pages.lock().unwrap(), 1);
+        assert_eq!(*fe.acked.lock().unwrap(), [new.message_id]);
+        // Without the local store the cursor means nothing: the whole history is pulled again.
+        std::fs::remove_file(local.path()).unwrap();
+        let r = sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+        assert_eq!(r.new_messages.len(), n + 1);
+    }
+
+    /// The cursor stands behind messages that a damaged store has lost, and the edge does not
+    /// send acknowledged messages again.
+    #[tokio::test]
+    async fn messages_lost_with_a_damaged_store_are_pulled_again() {
+        use crate::keystore::{ITEM_LOCAL_STORE, KeyStore, mem::MemKeyStore};
+        let w = world();
+        let fe = edge(&w, vec![]);
+        let bob = me(&w.bob);
+        for (tag, damaged, recover) in [("ilk", 0, true), ("son", 2, false)] {
+            let dir = w.dir.join(tag);
+            let local = store(&dir);
+            let tp = dir.join("trust.json");
+            *fe.stored.lock().unwrap() = letters(&w, fe.conv, 0, 3);
+            sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+            let text = std::fs::read_to_string(local.path()).unwrap();
+            let mut lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 3);
+            lines[damaged] = "bozuk";
+            std::fs::write(local.path(), lines.join("\n") + "\n").unwrap();
+            if recover {
+                let ks = MemKeyStore::default();
+                ks.put(ITEM_LOCAL_STORE, &[3u8; 32]).unwrap();
+                assert_eq!(LocalStore::recover(local.path(), &ks).unwrap().skipped, 1);
+            } else {
+                // The next message cuts the damaged line off; the cursor is held in memory then.
+                fe.stored.lock().unwrap().extend(letters(&w, fe.conv, 3, 1));
+                sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+            }
+            sync_conversation(&fe, &local, &tp, &bob, fe.conv).await.unwrap();
+            let all = fe.stored.lock().unwrap().len();
+            assert_eq!(local.load().unwrap().conversation(fe.conv).len(), all, "{tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_messages_do_not_hide_the_ones_behind_them() {
+        let w = world();
+        let mut fe = edge(&w, vec![]);
+        fe.limits.0 = 5;
+        let bob = me(&w.bob);
+        let mut all = letters(&w, fe.conv, 0, 8);
+        for m in &mut all[..6] {
+            m.sealed.signature = w.carol.2.sign(b"x");
+        }
+        // A newer protocol is neither a failure nor acknowledged.
+        all[6].sealed.body.header.protocol = PROTOCOL_VERSION + 1;
+        *fe.stored.lock().unwrap() = all.clone();
+        let local = store(&w.dir.join("new"));
+        let tp = w.dir.join("new/trust.json");
+        let r = sync_pending(&fe, &local, &tp, &bob).await.unwrap();
+        assert_eq!(r.new_messages, [all[7].message_id]);
+        assert_eq!(r.failed.len(), 6);
+        assert_eq!(r.skipped, [(all[6].message_id, "UNSUPPORTED_VERSION".to_owned())]);
+        assert_eq!(*fe.acked.lock().unwrap(), [all[7].message_id]);
+        assert!(!local.load().unwrap().failed.contains_key(&all[6].message_id));
+        // An edge that ignores the cursor: the first five come again, and that ends the pass.
+        fe.old = true;
+        fe.acked.lock().unwrap().clear();
+        let local = store(&w.dir.join("old"));
+        let r = sync_pending(&fe, &local, &tp, &bob).await.unwrap();
+        assert_eq!((r.new_messages.len(), r.failed.len()), (0, 5));
+        assert!(fe.acked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_sender_becomes_known_only_with_the_same_key() {
+        let w = world();
+        let fe = edge(&w, vec![]);
+        *fe.stored.lock().unwrap() = letters(&w, fe.conv, 0, 1);
+        let local = store(&w.dir.join("bob"));
+        let tp = w.dir.join("bob/trust.json");
+        sync_pending(&fe, &local, &tp, &me(&w.bob)).await.unwrap();
+        let m = local.load().unwrap().conversation(fe.conv)[0].clone();
+        assert_eq!(m.sender_trust, SenderTrust::New);
+        let trusted = |user, k: &DeviceKeys| {
+            let mut t = TrustStore::default();
+            t.confirm(&entry(user, w.alice.1, k, "Alice"));
+            t
+        };
+        let same = trusted(w.alice.0, &w.alice.2);
+        assert_eq!(current_trust(&same, &m), SenderTrust::Known);
+        for other in [
+            TrustStore::default(),
+            trusted(w.alice.0, &w.carol.2),
+            trusted(w.carol.0, &w.alice.2),
+        ] {
+            assert_eq!(current_trust(&other, &m), SenderTrust::New);
+        }
+        // Written by v0.1.1, or changed when it came: stays as it is.
+        let old = StoredMessage {
+            sender_fingerprint: None,
+            ..m.clone()
+        };
+        assert_eq!(current_trust(&same, &old), SenderTrust::New);
+        let changed = StoredMessage {
+            sender_trust: SenderTrust::Changed,
+            ..m
+        };
+        assert_eq!(current_trust(&same, &changed), SenderTrust::Changed);
     }
 }

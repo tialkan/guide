@@ -31,6 +31,8 @@ pub struct JournalEntry {
     pub file_name: Option<String>,
     #[serde(default)]
     pub temp_path: Option<PathBuf>,
+    /// At stage `Verified`: a copy being written there, `temp_identity` is then its identity
+    /// (`publish::settle_copy`).
     #[serde(default)]
     pub final_path: Option<PathBuf>,
     /// (device, inode) of the verified temp file, recorded before publishing. Where `link(2)`

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use guide_client::journal::Stage;
-use guide_client::localstore::SenderTrust;
+use guide_client::localstore::{ReceiptCheck, SenderTrust};
 use guide_client::p2p::P2pConfig;
 use guide_client::profile::{TrustStore, TrustedDevice};
 use guide_client::{ClientError, Guide, Profile, Progress, TrustDecision};
@@ -55,14 +55,14 @@ impl World {
         p
     }
 
-    async fn bob_online(&self) {
+    async fn online(&self, devices: u64) {
         tokio::time::timeout(Duration::from_secs(60), async {
-            while self.admin.dashboard().await.unwrap()["onlineDevices"] != 1 {
+            while self.admin.dashboard().await.unwrap()["onlineDevices"] != devices {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         })
         .await
-        .expect("bob çevrimiçi olmadı");
+        .expect("cihazlar çevrimiçi olmadı");
     }
 
     async fn send(&self, from: &Guide, src: &Path) -> Uuid {
@@ -157,7 +157,7 @@ async fn queued_transfer_during_a_direct_receive(w: &World) {
         .collect();
 
     let scenario = async {
-        w.bob_online().await;
+        w.online(1).await;
         let to = alice.resolve_recipient(&w.bob_device.to_string()).await.unwrap();
         let h = alice.begin_send(&to, TRUST_NEW, &direct, None).await.unwrap();
         let id = h.transfer.transfer_id;
@@ -227,6 +227,7 @@ async fn a_changed_sender_key_stops_the_receive(w: &World) {
             key_version: 1,
             fingerprint: "ab".repeat(32),
             confirmed_at: "2026-12-01T00:00:00Z".into(),
+            name: None,
         },
     );
     store.save(&trust).unwrap();
@@ -397,6 +398,137 @@ async fn a_share_cut_off_by_the_network_is_closed_later(w: &World, edge: &mut Ed
     no_open_sends(&alice, &ids).await;
 }
 
+fn uploaded(seen: &Seen, id: Uuid) -> Vec<u64> {
+    let seen = seen.lock().unwrap();
+    seen.iter()
+        .filter_map(|p| match p {
+            Progress::Uploading { transfer_id, done, .. } if *transfer_id == id => Some(*done),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The edge restarts in the middle of an upload and stays away for a minute. Nobody signs in again
+/// or presses anything: `watch` comes back on both sides, the upload goes on behind the chunks that
+/// were stored, and the next message arrives.
+async fn a_restart_ends_neither_the_session_nor_the_upload(w: &World, edge: &mut Edge) {
+    let (alice, seen) = w.guide("alice").await;
+    let (bob, bob_seen) = w.guide("bob").await;
+    let src = w.source("uzun.bin", 60_000_000);
+    let to = alice.resolve_recipient(&w.bob_device.to_string()).await.unwrap();
+    let h = alice.begin_send(&to, TRUST_NEW, &src, None).await.unwrap();
+    let id = h.transfer.transfer_id;
+    let conv = alice.create_direct(w.bob_user).await.unwrap().conversation_id;
+    let script = async {
+        w.online(2).await;
+        let cut = async {
+            until("yükleme başlasın", || {
+                uploaded(&seen, id).last().is_some_and(|n| *n >= 3)
+            })
+            .await;
+            // SIGINT: the edge says goodbye with a SHUTDOWN reason.
+            edge.stop().unwrap();
+        };
+        let (sent, ()) = tokio::join!(alice.finish_send(h), cut);
+        assert!(matches!(sent, Err(ClientError::Network(_))), "{sent:?}");
+        let before = uploaded(&seen, id).len();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        edge.start().await.unwrap();
+        until("kuyruk", || {
+            seen.lock().unwrap().iter().any(|p| {
+                matches!(p, Progress::State { transfer_id, state: TransferState::Queued, .. } if *transfer_id == id)
+            })
+        })
+        .await;
+        let steps = uploaded(&seen, id);
+        assert!(steps[before] > 1, "baştan yüklenmez: {steps:?}");
+        assert!(steps.windows(2).all(|s| s[0] <= s[1]), "{steps:?}");
+        until("boşaltma", || !alice.profile.send_spool(id).exists()).await;
+        bob_seen.lock().unwrap().clear();
+        let approvals = [(to.device_id, to.fingerprint.clone())];
+        alice
+            .send_message(conv, "yeniden", None, vec![], &approvals)
+            .await
+            .unwrap();
+        until("ileti", || {
+            let seen = bob_seen.lock().unwrap();
+            seen.iter()
+                .any(|p| matches!(p, Progress::MessagesSynced { new, .. } if !new.is_empty()))
+        })
+        .await;
+    };
+    tokio::select! {
+        r = alice.watch(None) => panic!("alice çıktı: {r:?}"),
+        r = bob.watch(None) => panic!("bob çıktı: {r:?}"),
+        () = script => {}
+    }
+    let r = bob.receive(id, &w.dest("uzun")).await.unwrap();
+    assert_eq!(sha256_file(&r.path), sha256_file(&src));
+}
+
+/// The network is gone for longer than a download permit lives: the same call goes on.
+async fn a_download_survives_a_lost_permit(w: &World, edge: &mut Edge) {
+    let (alice, _) = w.guide("alice").await;
+    let (bob, seen) = w.guide("bob").await;
+    let src = w.source("kesinti.bin", 60_000_000);
+    let id = w.send(&alice, &src).await;
+    let dest = w.dest("kesinti");
+    let (r, ()) = tokio::join!(bob.receive(id, &dest), async {
+        until("indirme başlasın", || chunks_of(&seen, id) >= 2).await;
+        edge.kill9().unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        edge.start().await.unwrap();
+    });
+    assert_eq!(sha256_file(&r.unwrap().path), sha256_file(&src));
+    assert_eq!(list_files(&dest), [PathBuf::from("kesinti.bin")]);
+}
+
+/// Delivered: the recipient's plain journal no longer names the file, the list still does, and the
+/// sender has checked the signature.
+async fn a_delivered_file_is_named_only_in_the_encrypted_store(w: &World) {
+    let (alice, _) = w.guide("alice").await;
+    let (bob, _) = w.guide("bob").await;
+    let id = w.send(&alice, &w.source("bordro-ocak.bin", 300_000)).await;
+    let r = bob.receive(id, &w.dest("bordro")).await.unwrap();
+    let journal = std::fs::read_to_string(bob.profile.journal_path()).unwrap();
+    assert!(journal.contains(&id.to_string()) && !journal.contains("bordro"));
+    let l = bob.received().unwrap();
+    let e = l.iter().find(|e| e.transfer_id == id).unwrap();
+    assert_eq!(e.final_path.as_ref(), Some(&r.path));
+    // Receiving it again finds the saved file instead of a second copy.
+    let again = bob.receive(id, &w.dest("bordro")).await.unwrap();
+    assert_eq!(again.path, r.path);
+    let sent = alice.status(id).await.unwrap();
+    alice.verify_receipts(&[sent]).await;
+    assert_eq!(
+        alice.local_state().unwrap().transfers[&id].receipt,
+        Some(ReceiptCheck::Verified)
+    );
+}
+
+/// An administrator ends the device: that is not a restart.
+async fn a_revoked_device_is_signed_out(w: &World) {
+    let (carol, _) = w.guide("carol").await;
+    let id = carol.config.device_id.unwrap();
+    let revoke = async {
+        w.online(1).await;
+        w.admin
+            .expect(
+                reqwest::Method::PATCH,
+                &format!("/admin/devices/{id}"),
+                Some(serde_json::json!({"action": "revoke"})),
+                200,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    };
+    tokio::select! {
+        r = carol.watch(None) => assert!(r.unwrap_err().ends_session()),
+        () = revoke => panic!("izleme sürüyor"),
+    }
+}
+
 /// The answer to an enrollment was lost: the same device keys and CSR enroll again with a new code.
 async fn a_second_code_enrolls_after_a_lost_answer(w: &World, edge: &Edge) {
     let password = guide_system::util::random_secret();
@@ -421,6 +553,41 @@ async fn a_second_code_enrolls_after_a_lost_answer(w: &World, edge: &Edge) {
     assert_eq!(me.device_id.map(|d| d.to_string()), Some(r.device_id));
 }
 
+/// The issuing CA of the lab lives 30 days, so a device certificate is due after 20.
+async fn login_renews_a_certificate_that_is_due(w: &World, password: &str) {
+    use guide_client::keystore::{ITEM_TLS_CSR_NEXT, ITEM_TLS_KEY_NEXT};
+    const DAY: i64 = 24 * 3600;
+    let fingerprint =
+        |g: &Guide| guide_client::tls::cert_fingerprint(&std::fs::read(g.profile.cert_path()).unwrap()).unwrap();
+    let (mut alice, _) = w.guide("alice").await;
+    let first = fingerprint(&alice);
+    alice.login("alice", password).await.unwrap();
+    assert_eq!(fingerprint(&alice), first, "yeni sertifika yenilenmez");
+
+    let mut alice = alice.with_clock_offset(21 * DAY);
+    alice.login("alice", password).await.unwrap();
+    let renewed = fingerprint(&alice);
+    assert_ne!(renewed, first);
+    let old = alice.api.access_token().await.unwrap();
+    alice.api.refresh_now(&old).await.unwrap();
+    alice.whoami().await.unwrap();
+    // Near the end of the CA the new certificate is due at once, but one renewal a day is enough.
+    let mut alice = alice.with_clock_offset(21 * DAY + 3600);
+    alice.login("alice", password).await.unwrap();
+    assert_eq!(fingerprint(&alice), renewed);
+
+    // The answer to a renewal is lost: the edge has already revoked the certificate in use.
+    let store = member::store_for(&w.clients, "alice").unwrap();
+    let (key, csr) = guide_client::tls::generate_tls_key_and_csr("guide-device-alice").unwrap();
+    store.put(ITEM_TLS_KEY_NEXT, &key).unwrap();
+    store.put(ITEM_TLS_CSR_NEXT, csr.as_bytes()).unwrap();
+    alice.api.renew_certificate(&csr).await.unwrap();
+    let (mut alice, _) = w.guide("alice").await;
+    alice.login("alice", password).await.unwrap();
+    assert_ne!(fingerprint(&alice), renewed);
+    assert!(store.get(ITEM_TLS_KEY_NEXT).unwrap().is_none());
+}
+
 async fn scenario(root: &Path) {
     let mut edge = Edge::new(root).unwrap();
     edge.setup().unwrap();
@@ -428,7 +595,7 @@ async fn scenario(root: &Path) {
     let admin = Admin::login(&edge).await.unwrap();
     let clients = member::clients_root(root);
     let mut steps = vec![];
-    member::create(&mut edge, &admin, &clients, "alice", &mut steps)
+    let alice = member::create(&mut edge, &admin, &clients, "alice", &mut steps)
         .await
         .unwrap();
     let carol = member::create(&mut edge, &admin, &clients, "carol", &mut steps)
@@ -447,6 +614,7 @@ async fn scenario(root: &Path) {
     };
     std::fs::create_dir_all(&w.files).unwrap();
 
+    login_renews_a_certificate_that_is_due(&w, &alice.password).await;
     resume_during_a_download(&w).await;
     closed_transfer_leaves_nothing_behind(&w).await;
     queued_transfer_during_a_direct_receive(&w).await;
@@ -457,6 +625,10 @@ async fn scenario(root: &Path) {
     a_share_cut_short_by_quitting_is_closed_on_resume(&w).await;
     a_second_code_enrolls_after_a_lost_answer(&w, &edge).await;
     a_share_cut_off_by_the_network_is_closed_later(&w, &mut edge).await;
+    a_delivered_file_is_named_only_in_the_encrypted_store(&w).await;
+    a_download_survives_a_lost_permit(&w, &mut edge).await;
+    a_restart_ends_neither_the_session_nor_the_upload(&w, &mut edge).await;
+    a_revoked_device_is_signed_out(&w).await;
     edge.stop().unwrap();
 }
 

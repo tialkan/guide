@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use guide_client::localstore::SenderTrust;
-use guide_client::profile::TrustStatus;
+use guide_client::profile::{TrustStatus, TrustStore};
 use guide_client::{ClientError, Guide, PendingTrust, Profile, Progress, SharedFile, TrustDecision, os_keystore};
 use serde_json::json;
 use uuid::Uuid;
@@ -174,6 +174,8 @@ enum ChatCmd {
     },
     /// Gruptan ayrıl.
     Leave { conversation: String },
+    /// Okunamayan yerel mesaj deposunu kurtar: okunabilen kayıtlar kalır, bozuk dosya saklanır.
+    Recover,
 }
 
 fn read_password(prompt: &str) -> std::io::Result<String> {
@@ -343,6 +345,14 @@ fn progress_sink(json: bool) -> guide_client::ProgressSink {
 /// How long a command waits for another one on the same profile to finish.
 const LOCK_PATIENCE: Duration = Duration::from_secs(5);
 
+fn trust_note(t: SenderTrust) -> &'static str {
+    match t {
+        SenderTrust::Known => "",
+        SenderTrust::New => " [parmak izi onaylanmadı]",
+        SenderTrust::Changed => " [UYARI: gönderen anahtarı değişti]",
+    }
+}
+
 fn transfer_line(t: &guide_contracts::TransferView) -> String {
     format!(
         "{}  {:<11}  {:>12} bayt  rota {:?}  bitiş {}",
@@ -383,7 +393,7 @@ async fn run(cli: Cli) -> Result<(), ClientError> {
             let p = Guide::ensure_tls_csr(&profile, store.as_ref())?;
             out.emit(json!({"csr": p}), || {
                 format!(
-                    "TLS anahtarı {} içinde üretildi. CSR: {}\nBu CSR'yi kurum CA aracıyla imzalatın (ör. edge yöneticisinde `pki:issue-device`),\nsonra: `guide --profile {} import-cert <sertifika.pem>`",
+                    "TLS anahtarı {} içinde üretildi. CSR: {}\nBu CSR'yi kurum CA aracıyla imzalatın (ör. sunucu yöneticisinde `pki:issue-device`),\nsonra: `guide --profile {} import-cert <sertifika.pem>`",
                     store.describe(),
                     p.display(),
                     profile.name
@@ -544,8 +554,15 @@ async fn run(cli: Cli) -> Result<(), ClientError> {
                     d.accept_new = confirm("Bu parmak izini ayrı kanaldan doğruladınız mı?");
                 }
                 TrustStatus::Changed if !d.accept_changed => {
-                    eprintln!("UYARI: Alıcının anahtar parmak izi DEĞİŞTİ: {}", entry.fingerprint);
-                    d.accept_changed = confirm("Yeni parmak izini ayrı kanaldan doğruladınız mı?");
+                    let store = TrustStore::load(&g.profile.trust_path())?;
+                    match store.stored_name(entry.device_id, &entry.display_name) {
+                        Some(old) => eprintln!(
+                            "UYARI: Bu cihazı {old} adıyla onaylamıştınız, şimdi {} adıyla görünüyor.\nParmak izi: {}",
+                            entry.display_name, entry.fingerprint
+                        ),
+                        None => eprintln!("UYARI: Alıcının anahtar parmak izi DEĞİŞTİ: {}", entry.fingerprint),
+                    }
+                    d.accept_changed = confirm("Parmak izini ayrı kanaldan doğruladınız mı?");
                 }
                 _ => {}
             }
@@ -555,13 +572,23 @@ async fn run(cli: Cli) -> Result<(), ClientError> {
             });
         }
         Cmd::Inbox => {
-            let l = g.inbox().await?;
-            out.emit(json!({"transfers": l}), || {
+            let l = g.incoming().await?;
+            let rows: Vec<_> = l
+                .iter()
+                .map(|t| {
+                    let mut v = json!(t.view);
+                    v["senderTrust"] = json!(t.sender_trust);
+                    v
+                })
+                .collect();
+            out.emit(json!({"transfers": rows}), || {
                 if l.is_empty() {
-                    "Gelen aktarım yok".into()
-                } else {
-                    l.iter().map(transfer_line).collect::<Vec<_>>().join("\n")
+                    return "Gelen aktarım yok".into();
                 }
+                l.iter()
+                    .map(|t| format!("{}{}", transfer_line(&t.view), trust_note(t.sender_trust)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             });
         }
         Cmd::Outbox => {
@@ -577,6 +604,21 @@ async fn run(cli: Cli) -> Result<(), ClientError> {
         Cmd::Receive { id, dir, trust_new_key } => {
             g.whoami().await?;
             let approve = |p: &PendingTrust| vec![(p.entry.device_id, p.entry.fingerprint.clone())];
+            // First contact: ask before anything is downloaded. Scripts get the note at the end.
+            if !out.json
+                && std::io::stdin().is_terminal()
+                && let Ok(Some(p)) = g.incoming_trust(id).await
+                && p.status == TrustStatus::New
+            {
+                eprintln!(
+                    "Bu gönderenden ilk kez dosya geliyor: {} / {}\nParmak izi: {}",
+                    p.entry.display_name, p.entry.device_name, p.entry.fingerprint
+                );
+                if !confirm("Dosya indirilsin mi?") {
+                    println!("Dosya indirilmedi. Sunucuda bekliyor.");
+                    return Ok(());
+                }
+            }
             let o = match g.receive(id, &dir).await {
                 Err(ClientError::SenderKeyChanged(p)) => {
                     let fp = p.entry.fingerprint.as_str();
@@ -601,14 +643,15 @@ async fn run(cli: Cli) -> Result<(), ClientError> {
             };
             let unconfirmed = o.sender_trust == Some(SenderTrust::New);
             out.emit(
-                json!({"transferId": o.transfer_id, "path": o.path, "receiptSent": o.receipt_sent, "status": o.status, "senderTrust": o.sender_trust}),
+                json!({"transferId": o.transfer_id, "path": o.path, "receiptSent": o.receipt_sent, "status": o.status, "senderTrust": o.sender_trust, "warning": o.warning}),
                 || {
+                    let warning = o.warning.map(|w| format!("\nUYARI: {w}")).unwrap_or_default();
                     let note = if unconfirmed {
                         "\nBu gönderenin parmak izi henüz onaylanmadı."
                     } else {
                         ""
                     };
-                    format!("{}: {}{note}", o.status, o.path.display())
+                    format!("{}: {}{note}{warning}", o.status, o.path.display())
                 },
             );
         }
@@ -721,7 +764,7 @@ fn parse_trust(v: &[String]) -> Result<Vec<(Uuid, String)>, ClientError> {
 fn pending_json(p: &[guide_client::PendingTrust]) -> serde_json::Value {
     json!(p
         .iter()
-        .map(|x| json!({"deviceId": x.entry.device_id, "user": x.entry.display_name, "device": x.entry.device_name, "fingerprint": x.entry.fingerprint, "status": format!("{:?}", x.status).to_uppercase(), "previousFingerprint": x.stored}))
+        .map(|x| json!({"deviceId": x.entry.device_id, "user": x.entry.display_name, "device": x.entry.device_name, "fingerprint": x.entry.fingerprint, "status": format!("{:?}", x.status).to_uppercase(), "previousFingerprint": x.stored, "previousName": x.stored_name, "knownDevicesOfUser": x.known_devices_of_user, "newMember": x.new_member}))
         .collect::<Vec<_>>())
 }
 
@@ -740,7 +783,11 @@ async fn chat(g: &Guide, out: &Out, cmd: ChatCmd) -> Result<(), ClientError> {
         ChatCmd::List => {
             let _ = g.sync_messages().await;
             let l = g.conversations().await?;
-            out.emit(json!({"conversations": l.iter().map(|c| json!({"conversation": c.view, "localUnread": c.unread})).collect::<Vec<_>>()}), || {
+            let failed = g.failed_message_count()?;
+            if failed > 0 && !out.json {
+                eprintln!("{failed} ileti doğrulanamadı ve gösterilmiyor.");
+            }
+            out.emit(json!({"failedMessages": failed, "conversations": l.iter().map(|c| json!({"conversation": c.view, "localUnread": c.unread})).collect::<Vec<_>>()}), || {
                 if l.is_empty() {
                     return "Konuşma yok. `guide chat new --with <kullanıcı>` ile başlayın.".into();
                 }
@@ -805,10 +852,10 @@ async fn chat(g: &Guide, out: &Out, cmd: ChatCmd) -> Result<(), ClientError> {
                         for x in &p {
                             eprintln!(
                                 "{} cihaz: {} / {} [{}]\n  parmak izi: {}{}",
-                                if x.status == TrustStatus::Changed {
-                                    "UYARI: DEĞİŞMİŞ"
-                                } else {
-                                    "Yeni"
+                                match x.status {
+                                    TrustStatus::Changed => "UYARI: DEĞİŞMİŞ",
+                                    _ if x.new_member => "Gruba yeni katılan kişi,",
+                                    _ => "Yeni",
                                 },
                                 x.entry.display_name,
                                 x.entry.device_name,
@@ -816,7 +863,9 @@ async fn chat(g: &Guide, out: &Out, cmd: ChatCmd) -> Result<(), ClientError> {
                                 x.entry.fingerprint,
                                 x.stored
                                     .as_ref()
+                                    .filter(|s| **s != x.entry.fingerprint)
                                     .map(|s| format!("\n  önceki: {s}"))
+                                    .or(x.stored_name.as_ref().map(|n| format!("\n  onayladığınız ad: {n}")))
                                     .unwrap_or_default()
                             );
                         }
@@ -857,11 +906,7 @@ async fn chat(g: &Guide, out: &Out, cmd: ChatCmd) -> Result<(), ClientError> {
                 }
                 msgs.iter()
                     .map(|m| {
-                        let trust = match m.sender_trust {
-                            guide_client::localstore::SenderTrust::Known => "",
-                            guide_client::localstore::SenderTrust::New => " [parmak izi onaylanmadı]",
-                            guide_client::localstore::SenderTrust::Changed => " [UYARI: gönderen anahtarı değişti]",
-                        };
+                        let trust = trust_note(m.sender_trust);
                         let files = if m.transfer_ids.is_empty() {
                             String::new()
                         } else {
@@ -933,6 +978,21 @@ async fn chat(g: &Guide, out: &Out, cmd: ChatCmd) -> Result<(), ClientError> {
             let conv = resolve_conv(g, &conversation).await?;
             g.leave_conversation(conv).await?;
             out.emit(json!({"left": conv}), || "Konuşmadan ayrıldınız".into());
+        }
+        ChatCmd::Recover => {
+            let r = g.recover_local_store().await?;
+            out.emit(
+                json!({"kept": r.kept, "skipped": r.skipped, "savedAs": r.saved_as}),
+                || match &r.saved_as {
+                    None => "Yerel mesaj deposu sağlam. Hiçbir şey değişmedi.".into(),
+                    Some(p) => format!(
+                        "{} kayıt kurtarıldı, {} kayıt okunamadı. Eski dosya burada duruyor: {}",
+                        r.kept,
+                        r.skipped,
+                        p.display()
+                    ),
+                },
+            );
         }
     }
     Ok(())

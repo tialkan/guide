@@ -142,7 +142,9 @@ Geçiş nedeni canlı olaydan ya da edge görünümündeki `reason` alanından g
 | Profil kökü | macOS `~/Library/Application Support/GUIDE`, Linux XDG | `%LOCALAPPDATA%\GUIDE` |
 | Dizin fsync | `File::open(dir).sync_all()` | no-op: dizin tanıtıcısı `File::open` ile açılamaz; NTFS üstveriyi günlükler |
 | Boş alan | `statvfs` | `GetDiskFreeSpaceExW` (kullanıcı kotasına duyarlı) |
-| Çakışmasız yayın | `hard_link` (EEXIST) | `std::fs::hard_link` = `CreateHardLinkW`; NTFS'de hedef varsa `AlreadyExists` |
+| Çakışmasız yayın | `hard_link` (EEXIST), olmazsa `renameat2(RENAME_NOREPLACE)` / `renamex_np(RENAME_EXCL)`, o da olmazsa kopya | `CreateHardLinkW`, olmazsa üzerine yazmayan `MoveFileExW`, o da olmazsa kopya |
+| Dışarıdan geldi işareti | macOS `com.apple.quarantine`; Linux'ta yok | `Zone.Identifier` akışı, `ZoneId=3` |
+| P2P | açık | kapalı: arayüz adı bilinmiyor, TCP kullanılır (ADR 0009) |
 | Yayın kimliği | `(dev, ino)` | `GetFileInformationByHandle`: birim seri no ve 64 bit dosya dizini |
 | Süreç canlılığı | `kill(pid, 0)` | `OpenProcess(QUERY_LIMITED)` + `GetExitCodeProcess == STILL_ACTIVE` |
 
@@ -153,7 +155,14 @@ Windows ACL ayrıntısı:
 - Hedef dizindeki `.part` dosyası o dizinin ACL'ini alır; yayımlanan dosya da aynı ACL'i alır.
 - Açık DACL yazılmaz.
 
-Hard link FAT/exFAT birimlerde desteklenmez. Orada yayın hata verir; bu açık iş olarak duruyor.
+FAT ve exFAT birimlerde hard link yoktur. macOS'ta üzerine yazmayan yeniden adlandırma da çalışmaz (40 MB'lık
+exFAT ve FAT disk görüntülerinde denendi, 27.12.2026). Dosya orada yeni bir ada kopyalanır ve özeti geri okunarak
+denetlenir. Kopya bitene kadar iki kat yer gerekir; istemci bunu indirmeden önce hesaba katar. Kopya yarıda
+kesilirse alma günlüğü yarım dosyayı bilir, sonraki açılışta silinir ve baştan yazılır. Hedef klasör her
+indirmeden önce küçük bir dosyayla denenir. Windows ve Linux'ta gerçek FAT/exFAT birimi denenmedi.
+
+Alınan dosya gönderenin yazdığı adla değil, temizlenmiş adla kaydedilir: görünmez karakterler atılır, art arda
+boşluklar teke iner, baştaki nokta `_` olur, ad NFC'ye çevrilir. İmzalı tanımdaki ad değişmez.
 
 Masaüstü (`guide-desktop`) Cargo değişiklikleri:
 

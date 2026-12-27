@@ -22,7 +22,9 @@ pub mod ws;
 #[cfg(test)]
 mod tests;
 
-pub use client::{ChatSummary, Guide, Progress, ProgressSink, ReceiveOutcome, SendHandle, SharedFile};
+pub use client::{
+    ChatSummary, Guide, IncomingTransfer, Progress, ProgressSink, ReceiveOutcome, SendHandle, SharedFile,
+};
 pub use error::{ClientError, PendingTrust, Result, Surface};
 pub use keystore::{KeyStore, os_keystore};
 pub use profile::{Config, Profile, ProfileLock, TrustDecision, TrustStatus};

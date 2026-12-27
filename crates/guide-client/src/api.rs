@@ -6,6 +6,7 @@
 //! single-flighted through one async mutex.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -70,6 +71,70 @@ impl<T> ListOf<T> {
     }
 }
 
+/// Decode a list item by item: an entry this version cannot read is left out (and named once on
+/// stderr by its id), the rest of the list stays usable.
+fn readable<T: DeserializeOwned>(items: Vec<serde_json::Value>, id: &str) -> (Vec<T>, Vec<Uuid>) {
+    let (mut good, mut bad) = (vec![], vec![]);
+    for v in items {
+        let item = v.get(id).and_then(|i| i.as_str()).and_then(|s| s.parse().ok());
+        match serde_json::from_value(v) {
+            Ok(t) => good.push(t),
+            Err(e) => {
+                let item = item.unwrap_or(Uuid::nil());
+                static NAMED: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
+                    std::sync::Mutex::new(std::collections::BTreeSet::new());
+                if NAMED.lock().unwrap_or_else(|p| p.into_inner()).insert(item) {
+                    eprintln!("guide: okunamayan kayıt atlandı ({id} {item}): {e}");
+                }
+                bad.push(item);
+            }
+        }
+    }
+    (good, bad)
+}
+
+/// The place of a message in the edge's order, as `after` expects it (`<ms>_<id>`).
+pub(crate) fn message_cursor(received_at: &str, id: Uuid) -> Option<String> {
+    let ms = crate::fsutil::parse_rfc3339(received_at)?.unix_timestamp_nanos() / 1_000_000;
+    Some(format!("{ms}_{id}"))
+}
+
+/// One reply of a message list.
+#[derive(Debug, Default, Clone)]
+pub struct MessageBatch {
+    pub messages: Vec<MessageView>,
+    /// Entries this version cannot read (a newer format): never acknowledged, so they stay on the
+    /// edge for a client that can.
+    pub unreadable: Vec<Uuid>,
+    /// Where the last entry stands, readable or not.
+    pub last: Option<String>,
+    /// More entries follow (always `false` for the pending list, which does not say).
+    pub more: bool,
+}
+
+impl MessageBatch {
+    fn new(items: Vec<serde_json::Value>, more: bool) -> Self {
+        let last = items.last().and_then(|v| {
+            let id = v.get("messageId")?.as_str()?.parse().ok()?;
+            message_cursor(v.get("receivedAt")?.as_str()?, id)
+        });
+        let (messages, unreadable) = readable(items, "messageId");
+        Self {
+            messages,
+            unreadable,
+            last,
+            more,
+        }
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.messages
+            .iter()
+            .map(|m| m.message_id)
+            .chain(self.unreadable.iter().copied())
+    }
+}
+
 /// `GET /devices/{id}/keys/{version}` — lenient view, only what verification needs.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,11 +168,38 @@ pub type RefreshSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub struct ApiClient {
     http: reqwest::Client,
     base: String,
-    tokens: Mutex<Option<TokenPair>>,
+    tokens: Mutex<Option<Session>>,
     refresh_sink: Option<RefreshSink>,
     refresh_source: Option<RefreshSource>,
+    /// From the start of `logout` to the next login: no refresh stores its token.
+    signed_out: AtomicBool,
+    /// End of the presented client certificate, Unix seconds.
+    cert_ends: Option<i64>,
     max_attempts: u32,
 }
+
+/// Tokens and when the access token was fetched. Its age is measured here instead of comparing the
+/// edge's expiry with this device's clock, which may be off by hours.
+struct Session {
+    pair: TokenPair,
+    since: std::time::Instant,
+}
+
+impl Session {
+    fn new(pair: TokenPair) -> Self {
+        Self {
+            pair,
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+/// A chunk request may outlast the edge's own limit (120 s) for it, so that the edge's answer
+/// arrives and not a client-side abort.
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(130);
+
+/// Attempts for certificate calls: they run inside a login, which must not wait for them long.
+const CERT_ATTEMPTS: u32 = 2;
 
 impl std::fmt::Debug for ApiClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -120,9 +212,9 @@ impl std::fmt::Debug for ApiClient {
 impl ApiClient {
     pub fn new(edge_url: &str, tls: Arc<rustls::ClientConfig>) -> Result<Self> {
         let url =
-            reqwest::Url::parse(edge_url).map_err(|e| ClientError::Profile(format!("edge adresi geçersiz: {e}")))?;
+            reqwest::Url::parse(edge_url).map_err(|e| ClientError::Profile(format!("sunucu adresi geçersiz: {e}")))?;
         if url.scheme() != "https" {
-            return Err(ClientError::Profile("edge adresi https olmalı".into()));
+            return Err(ClientError::Profile("sunucu adresi https olmalı".into()));
         }
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured((*tls).clone())
@@ -137,6 +229,8 @@ impl ApiClient {
             tokens: Mutex::new(None),
             refresh_sink: None,
             refresh_source: None,
+            signed_out: AtomicBool::new(false),
+            cert_ends: None,
             max_attempts: 6,
         })
     }
@@ -151,32 +245,44 @@ impl ApiClient {
         self
     }
 
+    /// End of the presented client certificate: a connection that fails after it is reported as
+    /// [`ClientError::CertExpired`], since the edge ends the TLS handshake without saying why.
+    pub fn with_cert_end(mut self, not_after: Option<i64>) -> Self {
+        self.cert_ends = not_after;
+        self
+    }
+
+    /// `e`, or the reason behind it when the client certificate has expired.
+    pub(crate) fn explain(&self, e: ClientError) -> ClientError {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        match e {
+            ClientError::Network(_) if self.cert_ends.is_some_and(|end| now > end) => ClientError::CertExpired,
+            e => e,
+        }
+    }
+
     pub fn base(&self) -> &str {
         &self.base
     }
 
     /// Seed a refresh token (from the KeyStore); access token is obtained lazily.
     pub async fn set_refresh_token(&self, refresh: String) {
-        *self.tokens.lock().await = Some(TokenPair {
+        *self.tokens.lock().await = Some(Session::new(TokenPair {
             access_token: String::new(),
             refresh_token: refresh,
             access_expires_at: String::new(),
             refresh_expires_at: String::new(),
-        });
+        }));
     }
 
     /// Current access token, refreshed when missing or within 30 s of expiry.
     pub async fn access_token(&self) -> Result<String> {
-        let (cur, exp) = {
+        let (cur, age) = {
             let g = self.tokens.lock().await;
             let t = g.as_ref().ok_or(ClientError::NotLoggedIn)?;
-            (
-                t.access_token.clone(),
-                crate::fsutil::parse_rfc3339(&t.access_expires_at),
-            )
+            (t.pair.access_token.clone(), t.since.elapsed())
         };
-        let fresh = exp.is_none_or(|e| time::OffsetDateTime::now_utc() + time::Duration::seconds(30) < e);
-        if !cur.is_empty() && fresh {
+        if !cur.is_empty() && age < Duration::from_secs(ACCESS_TOKEN_SECS - 30) {
             return Ok(cur);
         }
         self.refresh_after(&cur).await
@@ -190,7 +296,7 @@ impl ApiClient {
     /// Single-flight refresh: if another task already replaced `stale`, reuse its result.
     async fn refresh_after(&self, stale: &str) -> Result<String> {
         let mut g = self.tokens.lock().await;
-        let t = g.as_ref().ok_or(ClientError::NotLoggedIn)?;
+        let t = &g.as_ref().ok_or(ClientError::NotLoggedIn)?.pair;
         if t.access_token != stale && !t.access_token.is_empty() {
             return Ok(t.access_token.clone());
         }
@@ -216,22 +322,24 @@ impl ApiClient {
             Ok((_, b)) => {
                 let pair: TokenPair = decode(&b)?;
                 let access = pair.access_token.clone();
-                if let Some(s) = &self.refresh_sink {
+                if let Some(s) = &self.refresh_sink
+                    && !self.signed_out.load(Ordering::SeqCst)
+                {
                     s(Some(&pair.refresh_token));
                 }
-                *g = Some(pair);
+                *g = Some(Session::new(pair));
                 Ok(access)
             }
-            Err(e) => {
-                if matches!(e.status(), Some(400 | 401 | 403)) {
-                    *g = None;
-                    if let Some(s) = &self.refresh_sink {
-                        s(None);
-                    }
-                    return Err(ClientError::NotLoggedIn);
+            // Any other refusal (this network is not allowed, a proxy answered) says nothing about
+            // the session: the token stays, and the caller sees the real reason.
+            Err(e) if e.ends_session() => {
+                *g = None;
+                if let Some(s) = &self.refresh_sink {
+                    s(None);
                 }
-                Err(e)
+                Err(ClientError::NotLoggedIn)
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -257,14 +365,17 @@ impl ApiClient {
         if let Some((h, v)) = extra {
             rb = rb.header(h, v);
         }
+        if path.contains("/chunks/") {
+            rb = rb.timeout(CHUNK_TIMEOUT);
+        }
         rb = match body {
             Body::None => rb,
             Body::Json(b) => rb.header("content-type", "application/json").body(b.clone()),
             Body::Raw(b) => rb.header("content-type", "application/octet-stream").body(b.clone()),
         };
-        let resp = rb.send().await?;
+        let resp = rb.send().await.map_err(|e| self.explain(e.into()))?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await?;
+        let bytes = resp.bytes().await.map_err(|e| self.explain(e.into()))?;
         if (200..300).contains(&status) {
             Ok((status, bytes))
         } else {
@@ -275,6 +386,21 @@ impl ApiClient {
     /// Authenticated (or not) request with 401→refresh once, and backoff on transient errors.
     async fn call(
         &self,
+        method: Method,
+        path: &str,
+        body: Body,
+        auth: bool,
+        idem: Option<String>,
+        extra: Option<(&str, String)>,
+    ) -> Result<Bytes> {
+        self.call_up_to(self.max_attempts, method, path, body, auth, idem, extra)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_up_to(
+        &self,
+        max_attempts: u32,
         method: Method,
         path: &str,
         body: Body,
@@ -302,7 +428,7 @@ impl ApiClient {
                     refreshed = true;
                     self.refresh_after(token.as_deref().unwrap_or("")).await?;
                 }
-                Err(e) if e.is_retryable() && attempt + 1 < self.max_attempts => {
+                Err(e) if e.is_retryable() && attempt + 1 < max_attempts => {
                     tokio::time::sleep(backoff::delay(attempt)).await;
                     attempt += 1;
                 }
@@ -392,19 +518,24 @@ impl ApiClient {
     }
     /// `POST /devices/me/certificate` over the current mTLS session.
     pub async fn renew_certificate(&self, csr_pem: &str) -> Result<EnrollmentStatus> {
-        self.post(
-            paths::CERT_RENEW,
-            &CertificateRenewRequest { csr: csr_pem.into() },
-            true,
-        )
-        .await
+        let request = CertificateRenewRequest { csr: csr_pem.into() };
+        self.certificate(paths::CERT_RENEW, &request, true).await
     }
     /// `POST /devices/certificate/recover` (ADR 0008), sent without a client certificate.
     pub async fn recover_certificate(
         &self,
         request: &guide_contracts::CertificateRecoverRequest,
     ) -> Result<EnrollmentStatus> {
-        self.post(paths::CERT_RECOVER, request, false).await
+        self.certificate(paths::CERT_RECOVER, request, false).await
+    }
+    async fn certificate<B: Serialize>(&self, path: &str, request: &B, auth: bool) -> Result<EnrollmentStatus> {
+        let body = Body::Json(serde_json::to_vec(request).expect("json"));
+        let key = Some(new_idempotency_key());
+        decode(
+            &self
+                .call_up_to(CERT_ATTEMPTS, Method::POST, path, body, auth, key, None)
+                .await?,
+        )
     }
     pub async fn login(&self, username: &str, password: &str) -> Result<TokenPair> {
         let pair: TokenPair = self
@@ -417,20 +548,26 @@ impl ApiClient {
                 false,
             )
             .await?;
+        self.signed_out.store(false, Ordering::SeqCst);
         if let Some(s) = &self.refresh_sink {
             s(Some(&pair.refresh_token));
         }
-        *self.tokens.lock().await = Some(pair.clone());
+        *self.tokens.lock().await = Some(Session::new(pair.clone()));
         Ok(pair)
     }
+    /// The stored refresh token goes first: the caller may give up waiting for the edge, and a
+    /// request still under way must not store a new one afterwards.
     pub async fn logout(&self) -> Result<()> {
-        let rt = self.tokens.lock().await.as_ref().map(|t| t.refresh_token.clone());
-        let res = match rt {
-            Some(_) => self
-                .call(Method::POST, paths::LOGOUT, Body::None, true, None, None)
+        self.signed_out.store(true, Ordering::SeqCst);
+        if let Some(s) = &self.refresh_sink {
+            s(None);
+        }
+        let res = if self.tokens.lock().await.is_some() {
+            self.call(Method::POST, paths::LOGOUT, Body::None, true, None, None)
                 .await
-                .map(|_| ()),
-            None => Ok(()),
+                .map(|_| ())
+        } else {
+            Ok(())
         };
         *self.tokens.lock().await = None;
         if let Some(s) = &self.refresh_sink {
@@ -468,7 +605,8 @@ impl ApiClient {
             Some(Direction::Outgoing) => format!("{}?direction=outgoing", paths::TRANSFERS),
             None => paths::TRANSFERS.into(),
         };
-        Ok(self.get::<ListOf<TransferView>>(&p).await?.into_vec())
+        let items = self.get::<ListOf<serde_json::Value>>(&p).await?.into_vec();
+        Ok(readable(items, "transferId").0)
     }
     /// F-15 keyset page (`?cursor=&limit=`); follow `next_cursor` until `None`.
     pub async fn list_transfers_page(
@@ -495,7 +633,11 @@ impl ApiClient {
                 _ => format!("%{b:02X}"),
             }));
         }
-        self.get(&p).await
+        let page: guide_contracts::Page<serde_json::Value> = self.get(&p).await?;
+        Ok(guide_contracts::Page {
+            items: readable(page.items, "transferId").0,
+            next_cursor: page.next_cursor,
+        })
     }
     pub async fn get_transfer(&self, id: Uuid) -> Result<TransferView> {
         self.get(&paths::transfer(id)).await
@@ -516,7 +658,13 @@ impl ApiClient {
         )
     }
     pub async fn get_envelope(&self, id: Uuid) -> Result<Envelope> {
-        self.get(&paths::transfer_sub(id, "envelope")).await
+        let raw: serde_json::Value = self.get(&paths::transfer_sub(id, "envelope")).await?;
+        // A newer version may carry fields this one does not know: that is not a damaged envelope.
+        let protocol = raw.pointer("/body/header/protocol").and_then(|v| v.as_u64());
+        if protocol.is_some_and(|p| p != u64::from(PROTOCOL_VERSION)) {
+            return Err(ClientError::UnsupportedVersion);
+        }
+        serde_json::from_value(raw).map_err(|e| ClientError::Decode(e.to_string()))
     }
     pub async fn route(&self, id: Uuid, req: &RouteRequest) -> Result<serde_json::Value> {
         self.post(&paths::transfer_sub(id, "route"), req, true).await
@@ -636,15 +784,34 @@ impl ApiClient {
     pub async fn post_message(&self, conv: Uuid, m: &SealedMessage) -> Result<MessageView> {
         self.post(&msg_path(message_api::MESSAGES, conv), m, true).await
     }
-    pub async fn messages(&self, conv: Uuid, after: Option<&str>, limit: u32) -> Result<MessagePage> {
+    pub async fn messages(&self, conv: Uuid, after: Option<&str>, limit: u32) -> Result<MessageBatch> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            messages: Vec<serde_json::Value>,
+            next_cursor: Option<String>,
+        }
         let mut p = format!("{}?limit={limit}", msg_path(message_api::MESSAGES, conv));
         if let Some(a) = after {
             p.push_str(&format!("&after={}", urlencode(a)));
         }
-        self.get(&p).await
+        let page: Raw = self.get(&p).await?;
+        let mut batch = MessageBatch::new(page.messages, page.next_cursor.is_some());
+        batch.last = page.next_cursor.or(batch.last);
+        Ok(batch)
     }
     pub async fn pending_messages(&self) -> Result<Vec<MessageView>> {
-        Ok(self.get::<ListOf<MessageView>>(message_api::PENDING).await?.into_vec())
+        Ok(self.pending_after(None).await?.messages)
+    }
+    /// Undelivered messages after `after`. An edge up to v0.1.1 ignores the parameter and starts
+    /// from the oldest one again.
+    pub async fn pending_after(&self, after: Option<&str>) -> Result<MessageBatch> {
+        let mut p = message_api::PENDING.to_owned();
+        if let Some(a) = after {
+            p.push_str(&format!("?after={}", urlencode(a)));
+        }
+        let items = self.get::<ListOf<serde_json::Value>>(&p).await?.into_vec();
+        Ok(MessageBatch::new(items, false))
     }
     pub async fn read_messages(&self, conv: Uuid, up_to: Uuid) -> Result<()> {
         let b = serde_json::to_vec(&ReadMessagesRequest {
@@ -740,4 +907,4 @@ fn urlencode(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

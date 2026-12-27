@@ -2,11 +2,12 @@
 //! Everything here is unit-tested; the egui code only calls into it.
 
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
-use guide_client::ClientError;
 use guide_client::journal::{JournalEntry, Stage};
-use guide_client::localstore::{OutgoingStatus, StoredMessage};
+use guide_client::localstore::{OutgoingStatus, ReceiptCheck, SenderTrust, StoredMessage};
+use guide_client::{ClientError, PendingTrust, TrustStatus};
 use guide_contracts::{Route, TransferState};
 
 /// Hard limit enforced by the client before any network call (decimal 1 GB).
@@ -31,6 +32,19 @@ pub fn tr_upper(s: &str) -> String {
             'i' => vec!['İ'],
             'ı' => vec!['I'],
             c => c.to_uppercase().collect(),
+        })
+        .collect()
+}
+
+/// Key for searching names: case does not matter, and İ, I, ı and i are one letter, so that
+/// "ışıl", "IŞIL" and "İşıl" find each other. Marks of decomposed letters are dropped.
+pub fn search_fold(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .flat_map(|c| match c {
+            'İ' | 'I' | 'ı' => 'i'.to_lowercase(),
+            c => c.to_lowercase(),
         })
         .collect()
 }
@@ -149,6 +163,18 @@ pub fn state_label(s: TransferState) -> (&'static str, Tone) {
     }
 }
 
+/// State of an outgoing transfer. "Teslim edildi" alone needs the recipient's signature, checked on
+/// this device; until then it is only what the edge says.
+pub fn sent_label(s: TransferState, receipt: Option<ReceiptCheck>) -> (&'static str, Tone) {
+    match (s, receipt) {
+        (TransferState::Delivered, None) => ("Teslim edildi (makbuz bu cihazda doğrulanmadı)", Tone::Info),
+        (TransferState::Delivered, Some(ReceiptCheck::Invalid)) => {
+            ("Sunucu teslim edildi diyor, makbuz doğrulanamadı", Tone::Err)
+        }
+        _ => state_label(s),
+    }
+}
+
 /// Stage group shown separately: hazırlama / aktarım / kuyruk / teslim.
 pub fn phase_label(s: TransferState) -> &'static str {
     match s {
@@ -163,9 +189,9 @@ pub fn phase_label(s: TransferState) -> &'static str {
 pub fn route_label(r: Route) -> &'static str {
     match r {
         Route::None => "Belirlenmedi",
-        Route::P2p => "Doğrudan (P2P)",
-        Route::Tcp => "Edge üzerinden (TCP)",
-        Route::Store => "Edge kuyruğu (sakla-ilet)",
+        Route::P2p => "Doğrudan (cihazdan cihaza)",
+        Route::Tcp => "Kurum sunucusu üzerinden",
+        Route::Store => "Kurum sunucusunda bekletilerek",
     }
 }
 
@@ -176,8 +202,14 @@ mod route_tests {
         assert!(super::fallback_label("CONNECT_FAILED").is_some());
         assert!(super::fallback_label("PROGRESS_TIMEOUT").is_some());
         assert!(super::fallback_label("DIRECT_READY").is_none());
-        assert_eq!(super::route_label(guide_contracts::Route::P2p), "Doğrudan (P2P)");
-        assert_eq!(super::route_label(guide_contracts::Route::Tcp), "Edge üzerinden (TCP)");
+        assert_eq!(
+            super::route_label(guide_contracts::Route::P2p),
+            "Doğrudan (cihazdan cihaza)"
+        );
+        assert_eq!(
+            super::route_label(guide_contracts::Route::Tcp),
+            "Kurum sunucusu üzerinden"
+        );
     }
 }
 
@@ -201,10 +233,163 @@ pub fn journal_label(e: &JournalEntry) -> (&'static str, Tone) {
     (e.status_text(), tone)
 }
 
+/// The published file of a journal entry. Before that, `final_path` may name a copy in progress.
+pub fn received_file(e: &JournalEntry) -> Option<&Path> {
+    match e.stage {
+        Stage::Published | Stage::ReceiptSent => e.final_path.as_deref(),
+        Stage::Downloading | Stage::Verified => None,
+    }
+}
+
+/// Show a received file in the file manager. Only its folder is opened, never the file: a sender
+/// chose its name and contents. The path is one argument, no shell reads it.
+pub fn reveal_command(file: &Path) -> Command {
+    let mut c = Command::new(if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else if cfg!(windows) {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    });
+    if cfg!(target_os = "macos") {
+        c.arg("-R").arg(file);
+    } else {
+        c.arg(file.parent().unwrap_or(file));
+    }
+    c
+}
+
+/// Status of the own device in the settings.
+pub fn device_status_label(s: &str) -> &'static str {
+    match s {
+        "PENDING" => "Onay bekliyor",
+        "ACTIVE" => "Etkin",
+        "REVOKED" => "İptal edildi",
+        _ => "Bilinmiyor",
+    }
+}
+
+/// Note next to a received message whose sender's clock is off by more than five minutes.
+pub fn clock_note(m: &StoredMessage) -> Option<String> {
+    use time::format_description::well_known::Rfc3339;
+    if m.outgoing {
+        return None;
+    }
+    let at = |s| time::OffsetDateTime::parse(s, &Rfc3339).ok();
+    let ahead = (at(&m.sent_at)? - at(&m.received_at)?).whole_seconds();
+    let secs = ahead.unsigned_abs();
+    if secs <= 5 * 60 {
+        return None;
+    }
+    let span = match secs {
+        86_400.. => format!("{} gün", secs / 86_400),
+        3_600.. => format!("{} saat", secs / 3_600),
+        _ => format!("{} dakika", secs / 60),
+    };
+    let side = if ahead > 0 { "ileride" } else { "geride" };
+    Some(format!("Gönderenin saati {span} {side}."))
+}
+
+/// Notice about messages that are not shown. `None` when there are none.
+pub fn hidden_messages_note(failed: usize, newer: usize) -> Option<String> {
+    let mut parts = vec![];
+    if failed > 0 {
+        parts.push(format!(
+            "{failed} mesaj doğrulanamadığı için gösterilmiyor. Gönderenden yeniden göndermesini isteyin."
+        ));
+    }
+    if newer > 0 {
+        parts.push(format!(
+            "{newer} mesaj daha yeni bir GUIDE sürümüyle yazılmış. Okumak için uygulamayı güncelleyin."
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+// ------------------------------------------------------------------ device trust
+
+/// Badge for the sender of a file or message.
+pub fn sender_badge(t: SenderTrust) -> (&'static str, Tone) {
+    match t {
+        SenderTrust::Known => ("Doğrulanmış gönderen", Tone::Ok),
+        SenderTrust::New => ("Gönderen onaylanmadı", Tone::Warn),
+        SenderTrust::Changed => ("Gönderen anahtarı değişti", Tone::Err),
+    }
+}
+
+/// Why a device needs a look before something is sent to it or taken from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustCase {
+    /// No device of this person has been confirmed yet.
+    FirstMeeting,
+    /// The person is known by other devices.
+    AdditionalDevice,
+    /// The person joined the group since the user last approved its members.
+    NewGroupMember,
+    /// Another key than the confirmed one.
+    KeyChanged,
+    /// The confirmed key, now listed for another person.
+    OwnerChanged,
+}
+
+impl TrustCase {
+    pub fn of(p: &PendingTrust) -> Self {
+        match p.status {
+            TrustStatus::Changed if p.stored.as_ref() == Some(&p.entry.fingerprint) => Self::OwnerChanged,
+            TrustStatus::Changed => Self::KeyChanged,
+            _ if p.new_member => Self::NewGroupMember,
+            _ if p.known_devices_of_user > 0 => Self::AdditionalDevice,
+            _ => Self::FirstMeeting,
+        }
+    }
+    /// Something the user once confirmed no longer holds: stopping is the safe answer.
+    pub fn alarming(self) -> bool {
+        matches!(self, Self::KeyChanged | Self::OwnerChanged)
+    }
+    pub fn badge(self) -> (&'static str, Tone) {
+        match self {
+            Self::FirstMeeting => ("İlk tanışma", Tone::Info),
+            Self::AdditionalDevice => ("Yeni cihaz", Tone::Warn),
+            Self::NewGroupMember => ("Yeni üye", Tone::Warn),
+            Self::KeyChanged => ("Parmak izi değişti", Tone::Err),
+            Self::OwnerChanged => ("Cihazın sahibi değişti", Tone::Err),
+        }
+    }
+}
+
+/// What the user is told about the device; `own`: it is listed under the user's own account.
+pub fn trust_text(p: &PendingTrust, own: bool) -> String {
+    let name = &p.entry.display_name;
+    match TrustCase::of(p) {
+        TrustCase::FirstMeeting | TrustCase::AdditionalDevice if own => {
+            "Bu cihaz sizin hesabınıza kayıtlı. Siz eklediyseniz parmak izini o cihazın ekranıyla karşılaştırın. Eklemediyseniz onaylamayın ve yöneticinize haber verin.".into()
+        }
+        TrustCase::FirstMeeting => format!(
+            "{name} ile bu cihazda ilk kez karşılaşıyorsunuz. Onu arayın ya da yanına gidin, parmak izini birlikte karşılaştırın."
+        ),
+        TrustCase::AdditionalDevice => format!(
+            "{name} yeni bir cihaz kullanıyor. Önceki cihazını onaylamıştınız. Yeni cihazın onun olduğunu kendisine sorun ve parmak izini karşılaştırın."
+        ),
+        TrustCase::NewGroupMember => format!(
+            "{name} son onayınızdan sonra gruba katıldı. Onaylarsanız bundan sonra yazdıklarınızı o da okur. Gruba kimin eklediğini bilmiyorsanız önce sorun."
+        ),
+        TrustCase::KeyChanged => format!(
+            "Bu cihazın parmak izi daha önce onayladığınızdan farklı. Cihaz yeniden kurulmuş olabilir, ama {name} yerine başkası da geçmiş olabilir. Kendisiyle konuşup yeni izi karşılaştırmadan devam etmeyin."
+        ),
+        TrustCase::OwnerChanged => format!(
+            "Bu cihazı daha önce {} onaylamıştınız. Şimdi {name} adına kayıtlı görünüyor. Yöneticinize sormadan devam etmeyin.",
+            p.stored_name
+                .as_ref()
+                .map_or("başka bir kişi adına".into(), |n| format!("{n} adına"))
+        ),
+    }
+}
+
 /// What the Outgoing list offers for a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutAction {
-    /// Active: can be cancelled.
+    /// Active: can be cancelled. After a local error too: the client goes on with it by itself once
+    /// it can, so a second send of the file now could reach the recipient twice.
     Cancel,
     /// Local transient error while still resumable: continue upload from spool.
     Resume,
@@ -222,8 +407,7 @@ pub fn out_action(state: TransferState, local_error_retryable: Option<bool>) -> 
     }
     match local_error_retryable {
         Some(true) => OutAction::Resume,
-        Some(false) => OutAction::Resend,
-        None => OutAction::Cancel,
+        Some(false) | None => OutAction::Cancel,
     }
 }
 
@@ -372,6 +556,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_received_file_is_shown_but_never_opened() {
+        let dir = std::env::temp_dir();
+        let file = dir.join("fatura; rm -rf $HOME.command");
+        let c = reveal_command(&file);
+        let args: Vec<_> = c.get_args().collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(args, ["-R".as_ref(), file.as_os_str()]);
+        } else {
+            assert_eq!(args, [file.parent().unwrap().as_os_str()]);
+        }
+    }
+
+    #[test]
     fn upper_is_turkish() {
         assert_eq!(tr_upper("giriş"), "GİRİŞ");
         assert_eq!(tr_upper("ayarlar ılık"), "AYARLAR ILIK");
@@ -428,6 +625,91 @@ mod tests {
         assert_eq!(phase_label(Delivered), "Teslim");
     }
 
+    fn pending(status: TrustStatus, stored: Option<&str>, known: usize, new_member: bool) -> PendingTrust {
+        PendingTrust {
+            entry: guide_contracts::DirectoryEntry {
+                user_id: uuid::Uuid::nil(),
+                display_name: "Ayşe".into(),
+                device_id: uuid::Uuid::nil(),
+                device_name: "Mac".into(),
+                key_version: 1,
+                sign_public_key: String::new(),
+                wrap_public_key: String::new(),
+                fingerprint: "yeni".into(),
+            },
+            status,
+            stored: stored.map(Into::into),
+            stored_name: None,
+            known_devices_of_user: known,
+            new_member,
+        }
+    }
+
+    #[test]
+    fn every_trust_question_and_an_unchecked_receipt_read_differently() {
+        let cases = [
+            pending(TrustStatus::New, None, 0, false),
+            pending(TrustStatus::New, None, 2, false),
+            pending(TrustStatus::Known, Some("yeni"), 0, true),
+            pending(TrustStatus::Changed, Some("eski"), 1, false),
+            pending(TrustStatus::Changed, Some("yeni"), 1, false),
+        ];
+        let mut texts: Vec<String> = cases.iter().map(|p| trust_text(p, false)).collect();
+        let mut badges: Vec<&str> = cases.iter().map(|p| TrustCase::of(p).badge().0).collect();
+        let unchecked = sent_label(TransferState::Delivered, None);
+        texts.push(unchecked.0.into());
+        badges.push(unchecked.0);
+        for list in [texts, badges.into_iter().map(String::from).collect()] {
+            let distinct: std::collections::BTreeSet<_> = list.iter().collect();
+            assert_eq!(distinct.len(), list.len(), "{list:?}");
+        }
+        let alarming: Vec<bool> = cases.iter().map(|p| TrustCase::of(p).alarming()).collect();
+        assert_eq!(alarming, [false, false, false, true, true]);
+        assert!(trust_text(&cases[1], true).contains("sizin hesabınıza"));
+        assert!(!trust_text(&cases[3], true).contains("sizin hesabınıza"));
+        let mut renamed = pending(TrustStatus::Changed, Some("yeni"), 0, false);
+        renamed.stored_name = Some("Mehmet".into());
+        assert!(trust_text(&renamed, false).contains("Mehmet adına"));
+    }
+
+    #[test]
+    fn delivered_needs_a_checked_receipt() {
+        use TransferState::Delivered;
+        assert_eq!(
+            sent_label(Delivered, Some(ReceiptCheck::Verified)),
+            ("Teslim edildi", Tone::Ok)
+        );
+        for r in [None, Some(ReceiptCheck::Invalid)] {
+            assert_ne!(sent_label(Delivered, r).0, "Teslim edildi");
+            assert_ne!(sent_label(Delivered, r).1, Tone::Ok);
+        }
+        assert_eq!(
+            sent_label(TransferState::Queued, None),
+            state_label(TransferState::Queued)
+        );
+    }
+
+    #[test]
+    fn search_treats_the_four_i_as_one() {
+        for s in ["ışıl", "IŞIL", "İŞİL", "işil", " Işıl ", "I\u{307}şil"] {
+            assert_eq!(search_fold(s), "işil", "{s}");
+        }
+        assert_ne!(search_fold("isil"), search_fold("ışıl"), "ş is not s");
+    }
+
+    #[test]
+    fn hidden_messages_and_device_status_in_plain_words() {
+        assert_eq!(hidden_messages_note(0, 0), None);
+        assert!(
+            hidden_messages_note(3, 0)
+                .unwrap()
+                .starts_with("3 mesaj doğrulanamadığı")
+        );
+        assert!(hidden_messages_note(0, 1).unwrap().contains("güncelleyin"));
+        assert_eq!(device_status_label("ACTIVE"), "Etkin");
+        assert_eq!(device_status_label("X"), "Bilinmiyor");
+    }
+
     #[test]
     fn journal_receipt_pending_is_separate() {
         let mut e = JournalEntry {
@@ -454,7 +736,7 @@ mod tests {
         use TransferState::*;
         assert_eq!(out_action(Uploading, None), OutAction::Cancel);
         assert_eq!(out_action(Uploading, Some(true)), OutAction::Resume);
-        assert_eq!(out_action(Preparing, Some(false)), OutAction::Resend);
+        assert_eq!(out_action(Preparing, Some(false)), OutAction::Cancel);
         assert_eq!(out_action(Failed, None), OutAction::Resend);
         assert_eq!(out_action(Expired, None), OutAction::Resend);
         assert_eq!(out_action(Delivered, None), OutAction::None);
@@ -521,6 +803,9 @@ mod tests {
                 },
                 status: guide_client::TrustStatus::Changed,
                 stored: Some("a".into()),
+                stored_name: None,
+                known_devices_of_user: 0,
+                new_member: false,
             })),
             ClientError::DevicePending {
                 request_id: String::new(),
@@ -590,6 +875,7 @@ mod tests {
             recipient_devices: 4,
             read_users: 0,
             recipient_users: 3,
+            sender_fingerprint: None,
         };
         assert_eq!(message_status(&m).0, "message-delivered-partial");
         m.delivered_devices = 0;
@@ -606,6 +892,16 @@ mod tests {
         assert_eq!(format_message_time("2026-12-16T07:05:00Z", off, now), "10:05");
         assert!(format_message_time("2026-12-14T07:05:00Z", off, now).contains("2026"));
         assert_eq!(format_message_time("bozuk", off, now), "—");
+        // A wrong clock of the sender is named, and only for what came in.
+        m.received_at = "2026-12-16T10:00:00Z".into();
+        m.sent_at = "2026-12-09T10:00:00Z".into();
+        assert_eq!(clock_note(&m), None);
+        m.outgoing = false;
+        assert_eq!(clock_note(&m).as_deref(), Some("Gönderenin saati 7 gün geride."));
+        m.sent_at = "2026-12-16T10:05:00Z".into();
+        assert_eq!(clock_note(&m), None);
+        m.sent_at = "2026-12-16T12:30:00Z".into();
+        assert_eq!(clock_note(&m).as_deref(), Some("Gönderenin saati 2 saat ileride."));
     }
 
     #[test]
@@ -689,8 +985,10 @@ pub const ACTION_ICONS: &[(&str, &str)] = &[
     ("Gönder", "send"),
     ("Kabul et", "accept"),
     ("Onayla ve gönder", "accept"),
+    ("Onayla ve al", "accept"),
     ("Reddet", "reject"),
     ("Gönderme", "cancel"),
+    ("Alma", "cancel"),
     ("İptal et", "cancel"),
     ("Vazgeç", "cancel"),
     ("Devam et", "retry"),
@@ -733,9 +1031,12 @@ pub fn badge_icon(text: &str, t: Tone) -> Option<&'static str> {
                 "fingerprint"
             });
         }
-        "Onaylandı" | "Doğrulanmış anahtar" => return Some("accept"),
-        "İlk eşleşme: onay gerekir" | "Yeni cihaz" | "Parmak izi onaylanmadı" => return Some("fingerprint"),
-        "Anahtar değişti" | "Gönderen anahtarı değişti" => return Some("warning"),
+        "Onaylandı" | "Doğrulanmış anahtar" | "Doğrulanmış gönderen" => return Some("accept"),
+        "İlk tanışma" | "Yeni cihaz" | "Yeni üye" | "Gönderen onaylanmadı" => return Some("fingerprint"),
+        "Parmak izi değişti"
+        | "Cihazın sahibi değişti"
+        | "Gönderen anahtarı değişti"
+        | "Sunucu teslim edildi diyor, makbuz doğrulanamadı" => return Some("warning"),
         _ => {}
     }
     match t {

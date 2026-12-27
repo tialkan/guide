@@ -99,6 +99,8 @@ pub async fn open_verify_resumable<S: ChunkSource>(
                         good += len as u64;
                         replayed = i;
                         progress(i, n);
+                        // Up to 1 GB without waiting for anything: let the WebSocket have its turn.
+                        tokio::task::yield_now().await;
                     }
                     Err(_) => break,
                 }

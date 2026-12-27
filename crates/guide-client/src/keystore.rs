@@ -218,12 +218,42 @@ impl<B: PartBackend> Parted<B> {
     }
 }
 
+/// A credential store whose records may follow the user to other computers. Kept separate from the
+/// platform calls so that the move below is tested on every host.
+#[cfg(any(target_os = "windows", test))]
+trait Roaming {
+    /// The record and whether it stays on this computer.
+    fn read(&self, item: &str) -> Result<Option<(Zeroizing<Vec<u8>>, bool)>>;
+    /// Write or replace a record that stays on this computer.
+    fn write_local(&self, item: &str, data: &[u8]) -> Result<()>;
+}
+
+/// Read a record; one that roams (written up to v0.1.1) is first replaced by a local one and read
+/// back. If the store refuses the move or keeps the old kind, the record is used as it is and the
+/// move is tried again next time: a device without its keys would be worse.
+#[cfg(any(target_os = "windows", test))]
+fn read_localized(store: &impl Roaming, item: &str) -> Result<Option<Vec<u8>>> {
+    let data = match store.read(item)? {
+        None => return Ok(None),
+        Some((data, true)) => return Ok(Some(data.to_vec())),
+        Some((data, false)) => data,
+    };
+    if store.write_local(item, &data).is_ok() && !matches!(store.read(item)?, Some((now, _)) if now == data) {
+        // The secret is only in memory now: once more, then say so.
+        store.write_local(item, &data)?;
+        if !matches!(store.read(item)?, Some((now, _)) if now == data) {
+            return Err(unverified());
+        }
+    }
+    Ok(Some(data.to_vec()))
+}
+
 fn unverified() -> ClientError {
     ClientError::KeyStore("yazılan anahtar geri okunamadı; eski kayıt korundu".into())
 }
 
-/// Linux Secret Service (GNOME Keyring/KWallet over D-Bus, pure-Rust zbus client) and
-/// Windows Credential Manager via the `keyring` crate. No plaintext fallback: if the
+/// Linux Secret Service (GNOME Keyring/KWallet over D-Bus, pure-Rust zbus client, `keyring` crate)
+/// and Windows Credential Manager. No plaintext fallback: if the
 /// service is missing or locked, [`os_keystore`] returns `KeyStoreUnavailable` with setup help.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod osring {
@@ -233,10 +263,12 @@ mod osring {
         store: Parted<Ring>,
     }
 
+    #[cfg(target_os = "linux")]
     struct Ring {
         service: String,
     }
 
+    #[cfg(target_os = "linux")]
     fn map(e: keyring::Error) -> ClientError {
         match e {
             keyring::Error::NoStorageAccess(x) => ClientError::KeyStoreUnavailable(format!("{x}\n{KEYSTORE_HELP}")),
@@ -247,6 +279,7 @@ mod osring {
 
     /// The Secret Service client blocks on its own executor; run every call on a plain
     /// thread so it never nests inside the caller's tokio runtime.
+    #[cfg(target_os = "linux")]
     fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
         std::thread::spawn(f)
             .join()
@@ -266,6 +299,7 @@ mod osring {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl PartBackend for Ring {
         fn get_one(&self, item: &str) -> Result<Option<Vec<u8>>> {
             let (s, i) = (self.service.clone(), item.to_owned());
@@ -298,6 +332,9 @@ mod osring {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    use wincred::Ring;
+
     impl KeyStore for OsKeyring {
         fn get(&self, item: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
             self.store.get(item)
@@ -315,6 +352,151 @@ mod osring {
                 "Linux Secret Service (GNOME Anahtarlığı/KWallet)"
             }
         }
+    }
+}
+
+/// Credential Manager directly: the `keyring` crate always writes `CRED_PERSIST_ENTERPRISE`, and
+/// such a record follows a roaming profile to other computers while the profile directory stays.
+/// Names and content are those of `keyring` 3, which wrote them up to v0.1.1 and can still read them.
+#[cfg(target_os = "windows")]
+mod wincred {
+    use super::*;
+    use windows_sys::Win32::Foundation::{ERROR_NO_SUCH_LOGON_SESSION, ERROR_NOT_FOUND, FILETIME, GetLastError};
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_PERSIST, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
+        CredWriteW,
+    };
+
+    pub struct Ring {
+        pub service: String,
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// `None`: there is no such record.
+    fn last_error() -> Option<ClientError> {
+        // SAFETY: reads this thread's error code.
+        match unsafe { GetLastError() } {
+            ERROR_NOT_FOUND => None,
+            ERROR_NO_SUCH_LOGON_SESSION => Some(ClientError::KeyStoreUnavailable(format!(
+                "bu oturumda Kimlik Bilgisi Yöneticisi yok\n{KEYSTORE_HELP}"
+            ))),
+            c => Some(ClientError::KeyStoreUnavailable(format!(
+                "{}\n{KEYSTORE_HELP}",
+                std::io::Error::from_raw_os_error(c as i32)
+            ))),
+        }
+    }
+
+    impl Ring {
+        fn target(&self, item: &str) -> Vec<u16> {
+            wide(&format!("{item}.{}", self.service))
+        }
+    }
+
+    impl Roaming for Ring {
+        fn read(&self, item: &str) -> Result<Option<(Zeroizing<Vec<u8>>, bool)>> {
+            let target = self.target(item);
+            let mut p: *mut CREDENTIALW = std::ptr::null_mut();
+            // SAFETY: NUL-terminated name and valid out-pointer, which is set only on success.
+            if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) } == 0 {
+                return last_error().map_or(Ok(None), Err);
+            }
+            // SAFETY: `p` is a credential allocated by CredReadW; its blob has the given size and
+            // is wiped before it is freed, once.
+            unsafe {
+                let c = &*p;
+                let mut data = Zeroizing::new(vec![]);
+                if c.CredentialBlobSize > 0 {
+                    let blob = std::slice::from_raw_parts_mut(c.CredentialBlob, c.CredentialBlobSize as usize);
+                    data.extend_from_slice(blob);
+                    guide_crypto::zeroize::Zeroize::zeroize(blob);
+                }
+                let local = c.Persist == CRED_PERSIST_LOCAL_MACHINE;
+                CredFree(p.cast());
+                Ok(Some((data, local)))
+            }
+        }
+
+        fn write_local(&self, item: &str, data: &[u8]) -> Result<()> {
+            self.write(item, data, CRED_PERSIST_LOCAL_MACHINE)
+        }
+    }
+
+    impl Ring {
+        fn write(&self, item: &str, data: &[u8], persist: CRED_PERSIST) -> Result<()> {
+            let (mut target, mut user) = (self.target(item), wide(item));
+            let mut blob = Zeroizing::new(data.to_vec());
+            let c = CREDENTIALW {
+                Flags: 0,
+                Type: CRED_TYPE_GENERIC,
+                TargetName: target.as_mut_ptr(),
+                Comment: std::ptr::null_mut(),
+                LastWritten: FILETIME {
+                    dwLowDateTime: 0,
+                    dwHighDateTime: 0,
+                },
+                CredentialBlobSize: blob.len() as u32,
+                CredentialBlob: blob.as_mut_ptr(),
+                Persist: persist,
+                AttributeCount: 0,
+                Attributes: std::ptr::null_mut(),
+                TargetAlias: std::ptr::null_mut(),
+                UserName: user.as_mut_ptr(),
+            };
+            // SAFETY: every pointer is null or valid for the call, which copies what it needs.
+            if unsafe { CredWriteW(&c, 0) } == 0 {
+                return Err(last_error().unwrap_or_else(unverified));
+            }
+            Ok(())
+        }
+    }
+
+    impl PartBackend for Ring {
+        fn get_one(&self, item: &str) -> Result<Option<Vec<u8>>> {
+            read_localized(self, item)
+        }
+
+        fn put_one(&self, item: &str, data: Vec<u8>) -> Result<()> {
+            self.write_local(item, &Zeroizing::new(data))
+        }
+
+        fn delete_one(&self, item: &str) -> Result<()> {
+            let target = self.target(item);
+            // SAFETY: NUL-terminated name.
+            if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+                return last_error().map_or(Ok(()), Err);
+            }
+            Ok(())
+        }
+    }
+
+    /// Needs a logon session with Credential Manager, so it runs only on request:
+    /// `cargo test -p guide-client wincred -- --ignored`.
+    #[cfg(test)]
+    #[test]
+    #[ignore]
+    fn records_stay_on_this_computer() {
+        let store = Parted(Ring {
+            service: format!("GUIDE/test-{}", uuid::Uuid::new_v4()),
+        });
+        let secret = vec![7u8; 5000];
+        store.put("deneme", &secret).unwrap();
+        assert_eq!(*store.get("deneme").unwrap().unwrap(), secret);
+        for part in ["deneme", "deneme#1", "deneme#2"] {
+            assert!(store.0.read(part).unwrap().unwrap().1, "{part}");
+        }
+        // As v0.1.1 wrote it.
+        let roaming = windows_sys::Win32::Security::Credentials::CRED_PERSIST_ENTERPRISE;
+        let part = store.0.read("deneme#1").unwrap().unwrap().0;
+        store.0.write("deneme#1", &part, roaming).unwrap();
+        assert!(!store.0.read("deneme#1").unwrap().unwrap().1);
+        assert_eq!(*store.get("deneme").unwrap().unwrap(), secret);
+        assert!(store.0.read("deneme#1").unwrap().unwrap().1);
+        store.delete("deneme").unwrap();
+        assert!(store.get("deneme").unwrap().is_none());
     }
 }
 
@@ -508,6 +690,74 @@ mod tests {
         store.put("device-keys", &secret(5000, 4)).unwrap();
         assert_eq!(read(&store), secret(5000, 4));
         assert_eq!(mem.items.borrow().len(), 3);
+    }
+
+    /// Records written up to v0.1.1 roam (`false`); `refuse` rejects writes, `damage` spoils the
+    /// next one.
+    #[derive(Default)]
+    struct Vault {
+        items: RefCell<BTreeMap<String, (Vec<u8>, bool)>>,
+        writes: Cell<usize>,
+        refuse: Cell<bool>,
+        damage: Cell<bool>,
+        /// Writes succeed but leave the record roaming.
+        stubborn: Cell<bool>,
+    }
+
+    impl Roaming for Vault {
+        fn read(&self, item: &str) -> Result<Option<(Zeroizing<Vec<u8>>, bool)>> {
+            let found = self.items.borrow().get(item).cloned();
+            Ok(found.map(|(d, local)| (Zeroizing::new(d), local)))
+        }
+        fn write_local(&self, item: &str, data: &[u8]) -> Result<()> {
+            if self.refuse.get() {
+                return Err(ClientError::KeyStoreUnavailable("taklit: depo kilitli".into()));
+            }
+            self.writes.set(self.writes.get() + 1);
+            let n = data.len() - usize::from(self.damage.replace(false));
+            self.items
+                .borrow_mut()
+                .insert(item.into(), (data[..n].to_vec(), !self.stubborn.get()));
+            Ok(())
+        }
+    }
+
+    impl PartBackend for &Vault {
+        fn get_one(&self, item: &str) -> Result<Option<Vec<u8>>> {
+            read_localized(*self, item)
+        }
+        fn put_one(&self, item: &str, data: Vec<u8>) -> Result<()> {
+            self.write_local(item, &data)
+        }
+        fn delete_one(&self, item: &str) -> Result<()> {
+            self.items.borrow_mut().remove(item);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_roaming_record_becomes_local_when_it_is_read() {
+        let vault = Vault::default();
+        let store = Parted(&vault);
+        let s = secret(5000, 6);
+        store.put("device-keys", &s).unwrap();
+        let roam = || vault.items.borrow_mut().values_mut().for_each(|v| v.1 = false);
+        let local = || vault.items.borrow().values().filter(|v| v.1).count();
+        let read = || store.get("device-keys").unwrap().unwrap().to_vec();
+        roam();
+        // Locked at the moment: the keys still work.
+        vault.refuse.set(true);
+        assert_eq!((read(), local()), (s.clone(), 0));
+        vault.refuse.set(false);
+        vault.stubborn.set(true);
+        assert_eq!((read(), local()), (s.clone(), 0));
+        vault.stubborn.set(false);
+        vault.damage.set(true);
+        assert_eq!((read(), local()), (s.clone(), 3));
+        let writes = vault.writes.get();
+        assert_eq!(read(), s);
+        assert_eq!(vault.writes.get(), writes, "a local record is only read");
+        assert!(store.get("missing").unwrap().is_none());
     }
 
     #[test]

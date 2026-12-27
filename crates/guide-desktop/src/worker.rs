@@ -5,13 +5,16 @@
 // forward it to `spawn_blocking`, once per user action.
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use guide_client::journal::JournalEntry;
-use guide_client::localstore::{LocalStore, StoredMessage, TransferMeta};
-use guide_client::profile::TrustStatus;
+use guide_client::keystore::{ITEM_DEVICE_KEYS, ITEM_REFRESH, ITEM_TLS_CSR_NEXT, ITEM_TLS_KEY, ITEM_TLS_KEY_NEXT};
+use guide_client::localstore::{LocalStore, SenderTrust, StoredMessage, TransferMeta};
+use guide_client::profile::TrustStore;
 use guide_client::{ChatSummary, ClientError, Guide, KeyStore, PendingTrust, Profile, Progress, TrustDecision};
 use guide_contracts::{ConversationView, DirectoryEntry, EnrollmentState, MeView, ReadReceiptsSetting, TransferView};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -20,6 +23,11 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::logic::UiError;
+
+/// Signing out waits this long for the edge; the device itself is signed out before.
+const LOGOUT_WAIT: Duration = Duration::from_secs(5);
+/// How long the edge may take to answer before a new enrollment gives up nothing.
+const PROBE_WAIT: Duration = Duration::from_secs(15);
 
 /// Wizard step, derived from files on disk (never from the key store, to avoid prompts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +64,20 @@ pub enum Cmd {
     },
     /// One poll of the pending CSR enrollment.
     Poll,
+    /// Give up this device's keys and certificate and enroll it again (expired or revoked).
+    Reenroll {
+        code: String,
+        user: String,
+        pass: Zeroizing<String>,
+        device: String,
+    },
     Login {
         user: String,
         pass: Zeroizing<String>,
     },
     Refresh,
+    /// The periodic refresh: a failure is a state of the lists, not an error to show.
+    AutoRefresh,
     Directory,
     Send {
         entry: DirectoryEntry,
@@ -72,17 +89,28 @@ pub enum Cmd {
     Receive {
         id: Uuid,
         dir: PathBuf,
-        /// Sender fingerprints confirmed in the trust prompt.
+        /// Sender fingerprints confirmed in the trust prompt. Without the one of the sender the
+        /// answer is [`Evt::SenderCheck`], before anything is downloaded.
         approvals: Vec<(Uuid, String)>,
     },
     Reject(Uuid),
     ResumeReceipts,
     Health,
     Logout,
+    /// Sign out and erase the messages of this device.
+    LogoutAndWipe {
+        forget_devices: bool,
+    },
+    /// Erase the messages of this device while signed out.
+    Wipe {
+        forget_devices: bool,
+    },
     /// Read the local encrypted message store without a session ("bağlantı yok").
     Offline,
     Chats,
     OpenChat(Uuid),
+    /// Show an open chat again from the local store; nothing is asked from the edge.
+    ShowLocal(Uuid),
     NewDirect(Uuid),
     NewGroup {
         title: String,
@@ -101,6 +129,9 @@ pub enum Cmd {
     SetReadReceipts(bool),
     /// Re-read policy and preference (after `policy.changed`).
     ReadReceipts,
+    /// Tests: how far the clock of this device is ahead.
+    #[cfg(feature = "test-harness")]
+    ClockOffset(i64),
 }
 
 /// A message the user asked to send; re-sent unchanged (plus approvals) after a fingerprint prompt.
@@ -134,6 +165,10 @@ pub enum Evt {
         username: Option<String>,
         /// Public device fingerprint from config.json (no key store access).
         fingerprint: Option<String>,
+        /// The device certificate has run out: only a new enrollment helps.
+        cert_expired: bool,
+        /// Messages of an earlier session are stored on this device.
+        has_messages: bool,
     },
     CsrReady(PathBuf),
     CertImported(String),
@@ -153,9 +188,18 @@ pub enum Evt {
     PollUnavailable,
     LoggedIn(MeView, Info),
     LoggedOut,
-    Directory(Vec<(DirectoryEntry, TrustStatus)>),
+    /// The edge did not confirm the logout; the device is signed out all the same.
+    LogoutUnconfirmed,
+    /// The messages of this device were erased.
+    Wiped,
+    /// Every other device with its standing in the local records (`Known` ones included).
+    Directory(Vec<PendingTrust>),
+    /// The periodic refresh did not get through; `Lists` ends this state.
+    RefreshFailed,
     Lists {
         inbox: Vec<TransferView>,
+        /// How the senders of `inbox` stand, by transfer.
+        senders: HashMap<Uuid, SenderTrust>,
         outbox: Vec<TransferView>,
         journal: Vec<JournalEntry>,
     },
@@ -168,17 +212,19 @@ pub enum Evt {
         id: Uuid,
         path: PathBuf,
         status: &'static str,
+        /// The file is saved, but the user should know this.
+        warning: Option<&'static str>,
     },
     ReceiveFailed {
         id: Uuid,
         err: UiError,
     },
-    /// The sender's key is not the confirmed one: nothing was saved, the user decides.
-    SenderChanged {
+    /// The sending device was never confirmed, or not with this key: nothing was downloaded, the
+    /// user decides.
+    SenderCheck {
         id: Uuid,
         dir: PathBuf,
         pending: PendingTrust,
-        err: UiError,
     },
     Health(Result<String, UiError>),
     Progress(Progress),
@@ -211,7 +257,13 @@ pub enum Evt {
         missed: Option<String>,
     },
     PostFailed {
+        conv: Uuid,
         err: UiError,
+    },
+    /// Messages that are not shown: refused after a failed check, and written by a newer version.
+    HiddenMessages {
+        failed: usize,
+        newer: usize,
     },
     Left(Uuid),
     ReadReceipts(ReadReceiptsSetting),
@@ -278,6 +330,19 @@ impl Out {
     fn err(&self, e: &guide_client::ClientError) {
         self.emit(Evt::Error(e.into()));
     }
+    /// The answer to a command that needs a session when there is none. What waits for a result
+    /// gets its own one, so that nothing on screen stays busy.
+    fn no_session(&self, cmd: Cmd) {
+        let err = UiError::msg("Önce giriş yapın.");
+        self.emit(match cmd {
+            Cmd::Post(m) => Evt::PostFailed { conv: m.conv, err },
+            Cmd::Send { path, .. } => Evt::SendDone { path, result: Err(err) },
+            Cmd::Receive { id, .. } => Evt::ReceiveFailed { id, err },
+            // Nobody asked for these.
+            Cmd::AutoRefresh | Cmd::ShowLocal(_) | Cmd::MarkRead(_) | Cmd::ReadReceipts => return,
+            _ => Evt::Error(err),
+        });
+    }
 }
 
 /// The wizard step from the profile files only (the key store is not touched here).
@@ -289,6 +354,55 @@ pub fn derive_step(p: &Profile) -> Step {
             (_, false) => Step::Enroll,
             (true, true) => Step::Login,
         },
+    }
+}
+
+/// Another person must not take over the history of this profile.
+fn same_user(p: &Profile, user: &str) -> Result<(), UiError> {
+    let Some(old) = p.load_config().ok().and_then(|c| c.username) else {
+        return Ok(());
+    };
+    if old.to_lowercase() == user.trim().to_lowercase() || !p.local_store_path().exists() {
+        return Ok(());
+    }
+    Err(UiError {
+        code: "OTHER_USER".into(),
+        suggestion: format!(
+            "Bu cihazda {old} kullanıcısının mesajları duruyor. Aynı kullanıcı adıyla devam edin ya da önce bu mesajları silin."
+        ),
+        ..UiError::msg(format!("bu cihazda {old} kullanıcısının mesajları duruyor"))
+    })
+}
+
+/// Does the edge answer at all? Asked without the client certificate, which may be the problem.
+async fn probe(p: &Profile) -> Result<(), UiError> {
+    let ask = async {
+        let c = p.load_config()?;
+        let tls = guide_client::tls::client_config(&std::fs::read(&c.ca_path)?, None)?;
+        guide_client::api::ApiClient::new(&c.edge_url, tls)?.health_live().await
+    };
+    match tokio::time::timeout(PROBE_WAIT, ask).await {
+        Ok(r) => r.map(|_| ()).map_err(|e| (&e).into()),
+        Err(_) => Err(UiError::msg(
+            "Kurum sunucusu yanıt vermiyor. Bu cihazda hiçbir şey değişmedi.",
+        )),
+    }
+}
+
+/// Make a profile openable whose keys are damaged or gone; they are about to be replaced.
+fn drop_lost_keys(p: &Profile, store: &dyn KeyStore) -> guide_client::Result<()> {
+    for item in [
+        ITEM_DEVICE_KEYS,
+        ITEM_TLS_KEY,
+        ITEM_TLS_KEY_NEXT,
+        ITEM_TLS_CSR_NEXT,
+        ITEM_REFRESH,
+    ] {
+        store.delete(item)?;
+    }
+    match std::fs::remove_file(p.cert_path()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -342,22 +456,33 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
     let mut session = Session::None;
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
 
-    let step_evt = |p: &Profile| {
+    // Only tests move it.
+    #[allow(unused_mut)]
+    let mut clock_offset = 0i64;
+
+    let step_evt = |p: &Profile, clock_offset: i64| {
         let step = derive_step(p);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() + clock_offset;
+        let life = std::fs::read(p.cert_path())
+            .ok()
+            .and_then(|c| guide_client::tls::cert_life(&c).ok());
         let csr = p.csr_path().exists().then(|| p.csr_path());
         Evt::Step {
             step,
             csr,
             username: p.load_config().ok().and_then(|c| c.username),
             fingerprint: p.load_config().ok().and_then(|c| c.device_fingerprint),
+            cert_expired: step == Step::Login && life.is_some_and(|l| l.expired(now)),
+            has_messages: p.local_store_path().exists(),
         }
     };
-    out.emit(step_evt(&profile));
+    out.emit(step_evt(&profile, clock_offset));
     let mut offline: Option<LocalStore> = None;
 
-    let open = |out: Out, profile: Profile, store: Arc<dyn KeyStore>| async move {
+    let open = |out: Out, profile: Profile, store: Arc<dyn KeyStore>, clock_offset: i64| async move {
         let o = out.clone();
         Guide::open(profile, store).await.map(|g| {
+            let g = g.with_clock_offset(clock_offset);
             let g = g.with_progress(Arc::new(move |p: &Progress| o.emit(Evt::Progress(p.clone()))));
             match guide_client::p2p::P2pConfig::from_env() {
                 Some(c) => g.with_p2p(c),
@@ -369,7 +494,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::Init { edge, ca } => match Guide::init(&profile, edge.trim(), &ca) {
-                Ok(_) => out.emit(step_evt(&profile)),
+                Ok(_) => out.emit(step_evt(&profile, clock_offset)),
                 Err(e) => out.err(&e),
             },
             Cmd::MakeCsr => {
@@ -385,7 +510,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
                 match tokio::task::spawn_blocking(move || Guide::import_cert(&p, &*s, &path)).await {
                     Ok(Ok(fp)) => {
                         out.emit(Evt::CertImported(fp));
-                        out.emit(step_evt(&profile));
+                        out.emit(step_evt(&profile, clock_offset));
                     }
                     Ok(Err(e)) => out.err(&e),
                     Err(e) => out.emit(Evt::Error(UiError::msg(e.to_string()))),
@@ -399,7 +524,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
             } => {
                 let mut g = match session {
                     Session::Owned(g) => g,
-                    _ => match open(out.clone(), profile.clone(), store.clone()).await {
+                    _ => match open(out.clone(), profile.clone(), store.clone(), clock_offset).await {
                         Ok(g) => g,
                         Err(e) => {
                             out.err(&e);
@@ -423,7 +548,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
             } => {
                 let mut g = match session {
                     Session::Owned(g) => g,
-                    _ => match open(out.clone(), profile.clone(), store.clone()).await {
+                    _ => match open(out.clone(), profile.clone(), store.clone(), clock_offset).await {
                         Ok(g) => g,
                         Err(e) => {
                             out.err(&e);
@@ -436,7 +561,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
                         out.emit(Evt::Enrolled {
                             fingerprint: g.device_fingerprint().ok(),
                         });
-                        out.emit(step_evt(&profile));
+                        out.emit(step_evt(&profile, clock_offset));
                     }
                     Err(e) => out.err(&e),
                 }
@@ -449,7 +574,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
                         session = Session::Live(g);
                         continue;
                     }
-                    Session::None => match open(out.clone(), profile.clone(), store.clone()).await {
+                    Session::None => match open(out.clone(), profile.clone(), store.clone(), clock_offset).await {
                         Ok(g) => g,
                         Err(e) => {
                             out.err(&e);
@@ -471,11 +596,56 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
                             .ok()
                             .and_then(|c| guide_client::tls::cert_fingerprint(&c).ok());
                         out.emit(Evt::Approved { cert_fingerprint: fp });
-                        out.emit(step_evt(&profile));
+                        out.emit(step_evt(&profile, clock_offset));
                     }
                     Ok(EnrollmentState::Rejected) => out.emit(Evt::Rejected),
                     Err(e) => out.err(&e),
                 }
+                session = Session::Owned(g);
+            }
+            Cmd::Reenroll {
+                code,
+                user,
+                pass,
+                device,
+            } => {
+                if matches!(session, Session::Live(_)) {
+                    continue;
+                }
+                // Nothing is given up before the edge answers and the account is the right one.
+                let checked = match same_user(&profile, &user) {
+                    Ok(()) => probe(&profile).await,
+                    e => e,
+                };
+                if let Err(e) = checked {
+                    out.emit(Evt::Error(e));
+                    continue;
+                }
+                session = Session::None;
+                offline = None;
+                let opened = match open(out.clone(), profile.clone(), store.clone(), clock_offset).await {
+                    // Locked for the moment, not lost.
+                    Err(e) if e.code() != "KEYSTORE_UNAVAILABLE" => match drop_lost_keys(&profile, &*store) {
+                        Ok(()) => open(out.clone(), profile.clone(), store.clone(), clock_offset).await,
+                        Err(e) => Err(e),
+                    },
+                    r => r,
+                };
+                let mut g = match opened {
+                    Ok(g) => g,
+                    Err(e) => {
+                        out.err(&e);
+                        continue;
+                    }
+                };
+                match g.reenroll(code.trim(), user.trim(), &pass, device.trim()).await {
+                    Ok(_) => out.emit(Evt::Enrolled {
+                        fingerprint: g.device_fingerprint().ok(),
+                    }),
+                    Err(e) => out.err(&e),
+                }
+                // Also after a failure: the old certificate is gone, a new code is all that is needed.
+                out.emit(step_evt(&profile, clock_offset));
                 session = Session::Owned(g);
             }
             Cmd::Login { user, pass } => {
@@ -485,7 +655,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
                         session = Session::Live(g);
                         continue;
                     }
-                    Session::None => match open(out.clone(), profile.clone(), store.clone()).await {
+                    Session::None => match open(out.clone(), profile.clone(), store.clone(), clock_offset).await {
                         Ok(g) => g,
                         Err(e) => {
                             out.err(&e);
@@ -520,7 +690,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
                                     o.err(&e);
                                 }
                             }
-                            refresh(&w, &o).await;
+                            refresh_or_tell(&w, &o).await;
                         }));
                         session = Session::Live(g);
                     }
@@ -547,7 +717,7 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
                     offline = Some(l);
                     out.emit(Evt::Offline {
                         chats,
-                        reason: "Edge'e bağlı değilsiniz; yalnız bu cihazdaki şifreli yerel kopya gösteriliyor.".into(),
+                        reason: "Sunucuya bağlı değilsiniz. Yalnız bu cihazdaki şifreli mesajlar gösteriliyor.".into(),
                     });
                 }
                 Err(e) => out.err(&e),
@@ -560,20 +730,83 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
                 Some(Err(e)) => out.err(&e),
                 None => out.emit(Evt::Error(UiError::msg("Önce giriş yapın."))),
             },
-            Cmd::Logout => {
-                for t in tasks.drain(..) {
+            Cmd::Logout | Cmd::LogoutAndWipe { .. } => {
+                for t in &tasks {
                     t.abort();
                 }
-                if let Session::Live(g) = &session {
-                    let _ = g.logout().await;
-                }
-                session = Session::None;
+                // What still runs could show something of this user after the logout. File work
+                // that does not notice the abort at once is not waited for.
+                let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    for t in tasks.drain(..) {
+                        let _ = t.await;
+                    }
+                })
+                .await;
+                let g = match std::mem::replace(&mut session, Session::None) {
+                    Session::Live(g) => Some(g),
+                    _ => None,
+                };
+                offline = None;
+                // This device forgets the session first; an edge that does not answer changes nothing.
+                let forgotten = store.delete(ITEM_REFRESH);
                 out.emit(Evt::LoggedOut);
-                out.emit(step_evt(&profile));
+                out.emit(step_evt(&profile, clock_offset));
+                if let Err(e) = forgotten {
+                    out.err(&e);
+                }
+                let Some(g) = g else { continue };
+                if let Cmd::LogoutAndWipe { forget_devices } = cmd {
+                    match g.wipe_local_messages(forget_devices).await {
+                        Ok(()) => {
+                            out.emit(Evt::Wiped);
+                            out.emit(step_evt(&profile, clock_offset));
+                        }
+                        Err(e) => out.err(&e),
+                    }
+                }
+                // Not in the background: the next login must not lose its token to this logout.
+                let told = tokio::time::timeout(LOGOUT_WAIT, g.logout()).await;
+                if let Err(e) = store.delete(ITEM_REFRESH) {
+                    out.err(&e);
+                }
+                match told {
+                    Ok(Ok(())) => {}
+                    // The edge had ended the session before.
+                    Ok(Err(e)) if e.ends_session() => {}
+                    _ => out.emit(Evt::LogoutUnconfirmed),
+                }
+            }
+            Cmd::Wipe { forget_devices } => {
+                let g = match std::mem::replace(&mut session, Session::None) {
+                    Session::Owned(g) => Ok(g),
+                    Session::Live(g) => {
+                        session = Session::Live(g);
+                        continue;
+                    }
+                    Session::None => open(out.clone(), profile.clone(), store.clone(), clock_offset).await,
+                };
+                offline = None;
+                match g {
+                    Ok(g) => {
+                        match g.wipe_local_messages(forget_devices).await {
+                            Ok(()) => out.emit(Evt::Wiped),
+                            Err(e) => out.err(&e),
+                        }
+                        session = Session::Owned(g);
+                    }
+                    Err(e) => out.err(&e),
+                }
+                out.emit(step_evt(&profile, clock_offset));
+            }
+            #[cfg(feature = "test-harness")]
+            Cmd::ClockOffset(seconds) => {
+                clock_offset = seconds;
+                session = Session::None;
+                out.emit(step_evt(&profile, clock_offset));
             }
             cmd => {
                 let Session::Live(g) = &session else {
-                    out.emit(Evt::Error(UiError::msg("Önce giriş yapın.")));
+                    out.no_session(cmd);
                     continue;
                 };
                 tasks.retain(|t| !t.is_finished());
@@ -584,36 +817,68 @@ async fn run_with(profile: Profile, store: Arc<dyn KeyStore>, mut rx: UnboundedR
     }
 }
 
-async fn refresh(g: &Guide, o: &Out) {
-    let inbox = g.inbox().await;
-    let outbox = g.outbox().await;
-    match (inbox, outbox) {
-        (Ok(inbox), Ok(outbox)) => {
-            let journal = g
-                .journal()
-                .map(|j| j.entries.into_values().collect())
-                .unwrap_or_default();
-            o.emit(Evt::Lists { inbox, outbox, journal });
-            if let Ok(st) = g.local_state() {
-                o.emit(Evt::TransferMeta(st.transfers.into_values().collect()));
-            }
-        }
-        (Err(e), _) | (_, Err(e)) => o.err(&e),
+async fn refresh(g: &Guide, o: &Out) -> Result<(), ClientError> {
+    let incoming = g.incoming().await?;
+    let outbox = g.outbox().await?;
+    let senders = incoming.iter().map(|t| (t.view.transfer_id, t.sender_trust)).collect();
+    o.emit(Evt::Lists {
+        inbox: incoming.into_iter().map(|t| t.view).collect(),
+        senders,
+        outbox: outbox.clone(),
+        journal: g.received().unwrap_or_default(),
+    });
+    g.verify_receipts(&outbox).await;
+    if let Ok(st) = g.local_state() {
+        o.emit(Evt::TransferMeta(st.transfers.values().cloned().collect()));
     }
+    Ok(())
+}
+
+async fn refresh_or_tell(g: &Guide, o: &Out) {
+    if let Err(e) = refresh(g, o).await {
+        o.err(&e);
+    }
+}
+
+/// The question a sending device leaves open before its file is downloaded, unless `approvals`
+/// answers it. A file that was accepted earlier is only finished.
+async fn sender_question(
+    g: &Guide,
+    id: Uuid,
+    approvals: &[(Uuid, String)],
+) -> Result<Option<PendingTrust>, ClientError> {
+    if g.received()?.iter().any(|e| e.transfer_id == id) {
+        return Ok(None);
+    }
+    let open = g.incoming_trust(id).await?;
+    Ok(open.filter(|p| {
+        !approvals
+            .iter()
+            .any(|(d, fp)| *d == p.entry.device_id && *fp == p.entry.fingerprint)
+    }))
 }
 
 async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
     match cmd {
-        Cmd::Refresh => refresh(&g, &o).await,
+        Cmd::Refresh => refresh_or_tell(&g, &o).await,
+        Cmd::AutoRefresh => {
+            if refresh(&g, &o).await.is_err() {
+                o.emit(Evt::RefreshFailed);
+            }
+        }
         Cmd::Directory => match g.directory(None).await {
             Ok(list) => {
                 let me = g.config.device_id;
+                let trust = match TrustStore::load(&g.profile.trust_path()) {
+                    Ok(t) => t,
+                    Err(e) => return o.err(&e),
+                };
                 let v = list
                     .into_iter()
                     .filter(|e| Some(e.device_id) != me)
                     .map(|e| {
-                        let t = g.trust_status(&e).unwrap_or(TrustStatus::New);
-                        (e, t)
+                        let t = trust.status(&e);
+                        trust.pending(e, t)
                     })
                     .collect();
                 o.emit(Evt::Directory(v));
@@ -630,9 +895,9 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
                 path,
                 result: r.map_err(|e| (&e).into()),
             });
-            refresh(&g, &o).await;
+            refresh_or_tell(&g, &o).await;
         }
-        Cmd::Resume(id) => match g.drive_upload(id).await {
+        Cmd::Resume(id) => match g.resume_transfer(id).await {
             Ok(v) => o.emit(Evt::Updated(v)),
             Err(e) => o.err(&e),
         },
@@ -645,26 +910,22 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
             Err(e) => o.err(&e),
         },
         Cmd::Receive { id, dir, approvals } => {
-            match g.receive_approved(id, &dir, &approvals).await {
-                Ok(r) => o.emit(Evt::Received {
+            let r = match sender_question(&g, id, &approvals).await {
+                Ok(Some(pending)) => return o.emit(Evt::SenderCheck { id, dir, pending }),
+                Ok(None) => g.receive_approved(id, &dir, &approvals).await,
+                Err(e) => Err(e),
+            };
+            o.emit(match r {
+                Ok(r) => Evt::Received {
                     id,
                     path: r.path,
                     status: r.status,
-                }),
-                Err(e) => {
-                    let err = (&e).into();
-                    o.emit(match e {
-                        ClientError::SenderKeyChanged(p) => Evt::SenderChanged {
-                            id,
-                            dir,
-                            pending: *p,
-                            err,
-                        },
-                        _ => Evt::ReceiveFailed { id, err },
-                    });
-                }
-            }
-            refresh(&g, &o).await;
+                    warning: r.warning,
+                },
+                Err(ClientError::SenderKeyChanged(p)) => Evt::SenderCheck { id, dir, pending: *p },
+                Err(e) => Evt::ReceiveFailed { id, err: (&e).into() },
+            });
+            refresh_or_tell(&g, &o).await;
         }
         Cmd::ResumeReceipts => {
             for (_, r) in g.resume().await {
@@ -672,14 +933,14 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
                     o.err(&e);
                 }
             }
-            refresh(&g, &o).await;
+            refresh_or_tell(&g, &o).await;
         }
         Cmd::Health => {
             let live = g.api.health_live().await;
             let ready = g.api.health_ready().await;
             o.emit(Evt::Health(match (live, ready) {
-                (Ok(_), Ok(_)) => Ok("Edge çalışıyor ve hazır".into()),
-                (Ok(_), Err(_)) => Ok("Edge çalışıyor, henüz hazır değil".into()),
+                (Ok(_), Ok(_)) => Ok("Kurum sunucusu çalışıyor ve hazır".into()),
+                (Ok(_), Err(_)) => Ok("Kurum sunucusu çalışıyor, henüz hazır değil".into()),
                 (Err(e), _) => Err((&e).into()),
             }));
         }
@@ -698,6 +959,10 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
             Err(e) => o.err(&e),
         },
         Cmd::OpenChat(conv) => open_chat(&g, &o, conv).await,
+        Cmd::ShowLocal(conv) => match g.conversation_messages(conv) {
+            Ok(messages) => o.emit(Evt::ChatLocal { conv, messages }),
+            Err(e) => o.err(&e),
+        },
         Cmd::NewDirect(user) => match g.create_direct(user).await {
             Ok(v) => {
                 o.emit(Evt::ChatCreated(v.clone()));
@@ -741,11 +1006,14 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
                     o.emit(Evt::Posted { conv: msg.conv, missed });
                     open_chat(&g, &o, msg.conv).await;
                     if msg.file.is_some() {
-                        refresh(&g, &o).await;
+                        refresh_or_tell(&g, &o).await;
                     }
                 }
                 Err(ClientError::TrustRequired(pending)) => o.emit(Evt::TrustNeeded { msg, pending }),
-                Err(e) => o.emit(Evt::PostFailed { err: (&e).into() }),
+                Err(e) => o.emit(Evt::PostFailed {
+                    conv: msg.conv,
+                    err: (&e).into(),
+                }),
             }
         }
         _ => {}
@@ -753,7 +1021,10 @@ async fn live(cmd: Cmd, g: Arc<Guide>, o: Out) {
 }
 
 async fn chats(g: &Guide, o: &Out) {
-    let _ = g.sync_messages().await;
+    if let (Ok(r), Ok(failed)) = (g.sync_messages().await, g.failed_message_count()) {
+        let newer = r.skipped.len();
+        o.emit(Evt::HiddenMessages { failed, newer });
+    }
     match g.conversations().await {
         Ok(c) => o.emit(Evt::Chats(c)),
         Err(e) => o.err(&e),
@@ -768,7 +1039,7 @@ async fn open_chat(g: &Guide, o: &Out, conv: Uuid) {
     if let Err(e) = g.sync_conversation(conv).await {
         o.err(&e);
     }
-    let _ = g.mark_read(conv);
+    // Read is what was on screen: the UI says so with `Cmd::MarkRead`.
     match g.conversation_messages(conv) {
         Ok(messages) => o.emit(Evt::Chat { view, messages }),
         Err(e) => o.err(&e),

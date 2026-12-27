@@ -24,6 +24,8 @@
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>GUIDE, kurumunuzun sunucusuna yerel ağ üzerinden bağlanır.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<true/>
 </dict>

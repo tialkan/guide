@@ -115,6 +115,7 @@
 | `profiles/<ad>/trust.json` | TOFU alıcı parmak izleri ve görünen adlar | Evet (başkalarına ait) | 0600 | Profil ömrü |
 | `profiles/<ad>/journal.json` | transferId, hedef dizin, aşama, imzalı makbuz | Evet | 0600 | Silme kuralı belgelenmemiş (A6) |
 | `profiles/<ad>/local.enc` | Açılmış mesajlar, dosya ve kişi adları gibi yalnız yerel veriler | Evet | AES-256-GCM ile şifreli, 0600; anahtarı işletim sisteminin anahtar deposunda | Profil ömrü |
+| `profiles/<ad>/local.enc.bozuk-<tarih>` | Bozulan yerel deponun kenara alınmış hali | Evet | `local.enc` ile aynı | Yerel geçmiş silinene kadar |
 | Gönderici şifreli geçici alanı (`spool`) | Şifreli parçalar | İçerik | 0600 | Kuyruk onayı veya terminal durumdan sonra silinir (`remove_spool`) |
 | Alınan dosya | Açık içerik | Evet | Kullanıcının seçtiği dizin | Edge TTL'si bu kopyayı silmez (§6.2.5). Kullanıcının sorumluluğundadır. |
 

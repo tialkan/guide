@@ -15,6 +15,7 @@ struct GuideApp: App {
         if let small = UIFont(name: "Lato-Bold", size: 17) {
             nav.titleTextAttributes = [.font: UIFontMetrics(forTextStyle: .headline).scaledFont(for: small), .foregroundColor: UIColor(named: "Ink")!]
         }
+        Curtain.shared.install()
     }
 
     var body: some Scene {
@@ -24,7 +25,7 @@ struct GuideApp: App {
                 .task { await model.start() }
                 .onChange(of: phase) { _, p in
                     // iOS drops the realtime connection in background; resume on return (ADR 0011).
-                    if p == .active, model.me != nil { Task { await model.start() } }
+                    if p == .active, model.status != nil { Task { await model.start() } }
                 }
         }
     }
@@ -40,14 +41,16 @@ struct RootView: View {
                 ProgressView().tint(.white).accessibilityLabel("Profil açılıyor")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background { SetupBackground() }
-            } else if m.me == nil {
+            } else if !m.inside {
                 SetupView()
             } else {
                 MainTabs()
             }
         }
         .overlay(alignment: .top) { TopBanners() }
-        .sheet(item: Binding(get: { m.trustPrompt }, set: { if $0 == nil { m.cancelTrust() } })) { TrustSheet(prompt: $0).presentationDetents([.medium, .large]) }
+        .sheet(item: Binding(get: { m.trustPrompt }, set: { if $0 == nil { m.cancelTrust() } }), onDismiss: { m.nextTrust() }) {
+            TrustSheet(prompt: $0).presentationDetents([.medium, .large])
+        }
     }
 }
 
@@ -92,30 +95,62 @@ struct TopBanners: View {
 /// Error banner inside screens (suggestion text only, never raw codes).
 struct Banners: View {
     @EnvironmentObject var m: AppModel
+    @State private var confirmErase = false
     var body: some View {
-        if let e = m.error {
-            Notice(tone: .err, text: e).onTapGesture { m.error = nil }
-                .accessibilityHint("Kapatmak için iki kez dokunun").accessibilityIdentifier("errorBanner")
+        VStack(spacing: 8) {
+            if let e = m.error {
+                Notice(tone: .err, text: e).onTapGesture { m.error = nil }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityHint("Kapatmak için iki kez dokunun").accessibilityIdentifier("errorBanner")
+            }
+            if m.storeDamaged {
+                ActionNotice(tone: .warn, text: "Bu telefondaki mesaj geçmişinin bir kısmı okunamıyor. Okunabilen mesajlar kurtarılabilir; bozuk dosya kenarda saklanır.",
+                             action: "Mesajları kurtar") { Task { await m.recoverStore() } }
+            }
+            if m.otherUser {
+                ActionNotice(tone: .warn, text: "Bu telefonda başka bir kullanıcının mesajları duruyor.", action: "Bu mesajları sil") { confirmErase = true }
+            }
         }
+        .confirmationDialog("Önceki kullanıcının mesajları silinsin mi?", isPresented: $confirmErase, titleVisibility: .visible) {
+            Button("Mesajları sil", role: .destructive) { Task { await m.eraseOtherUser() } }
+        } message: { Text("Bu telefondaki mesajlar ve onaylanmış cihaz kayıtları silinir. Geri alınamaz.") }
     }
 }
 
-/// Plain "verify this person" sheet, like Messages' contact key verification.
+struct ActionNotice: View {
+    let tone: Tone, text: String, action: String
+    let run: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(text).font(G.body(14, .callout)).foregroundStyle(tone.fg).fixedSize(horizontal: false, vertical: true)
+            Button(action, action: run).font(G.bold(15, .callout)).buttonStyle(.borderless).tint(tone.fg).frame(minHeight: 44)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 10).padding(.leading, 13).padding(.trailing, 10)
+        .background(alignment: .leading) { Rectangle().fill(tone.fg).frame(width: 3) }
+        .background(tone.bg)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Plain "verify this person" sheet, like Messages' contact key verification. A changed device is
+/// ticked by itself, and the prominent button is then the one that does not send.
 struct TrustSheet: View {
     @EnvironmentObject var m: AppModel
     let prompt: TrustPrompt
-    var changed: Bool { prompt.pending.contains { $0.contact.trust == .changed } }
+    @State private var ticked: Set<String> = []
     var body: some View {
+        let changed = prompt.pending.contains(where: needsOwnTick)
+        let buttons = trustButtons(prompt.pending, receiving: prompt.receiving)
         ScrollView {
             VStack(spacing: 18) {
                 Image("icon-fingerprint").renderingMode(.template).resizable().scaledToFit()
                     .frame(width: 44, height: 44).foregroundStyle(changed ? Color("Err") : G.steel).padding(.top, 24)
                     .accessibilityHidden(true)
-                Text(changed ? "Parmak izi değişti" : "Kişiyi doğrulayın").font(G.display(26, .title)).foregroundStyle(G.ink)
+                Text(trustTitle(prompt.pending)).font(G.display(26, .title)).foregroundStyle(G.ink).multilineTextAlignment(.center)
                     .accessibilityAddTraits(.isHeader)
-                Text(changed
-                     ? "Bu kişinin cihazının parmak izi daha önce doğruladığınızdan farklı. Yüz yüze ya da telefonda karşılaştırmadan \(prompt.receiving ? "dosyayı almayın. Dosya henüz indirilmedi." : "göndermeyin.")"
-                     : "Aşağıdaki parmak izini kişinin kendi Ayarlar ekranındakiyle yüz yüze ya da telefonda karşılaştırın. Aynıysa gönderebilirsiniz.")
+                Text(prompt.receiving ? "Dosya henüz indirilmedi. Onayınız hatırlanır, bu cihaz için yeniden sorulmaz."
+                                      : "Henüz hiçbir şey gönderilmedi. Onayınız hatırlanır, bu cihaz için yeniden sorulmaz.")
                     .font(G.body(15, .subheadline)).foregroundStyle(G.muted).multilineTextAlignment(.center)
                 ForEach(prompt.pending, id: \.contact.deviceId) { p in
                     VStack(alignment: .leading, spacing: 8) {
@@ -126,21 +161,43 @@ struct TrustSheet: View {
                                 Text(p.contact.deviceName).font(G.body(13, .footnote)).foregroundStyle(G.muted)
                             }
                         }
+                        .accessibilityElement(children: .combine)
+                        Text(trustText(p, myId: m.myId)).font(G.body(15, .subheadline)).foregroundStyle(G.text)
+                            .fixedSize(horizontal: false, vertical: true)
                         FingerprintView(value: p.contact.fingerprint)
-                        if p.contact.trust == .changed, let old = p.storedFingerprint {
+                        if p.reason == .keyChanged, let old = p.storedFingerprint {
                             Text("Önceki parmak izi: \(groupFingerprint(old))").font(G.body(13, .footnote)).foregroundStyle(G.muted)
                         }
+                        if needsOwnTick(p) {
+                            Toggle("Bu cihazın izini kişiyle karşılaştırdım, aynı", isOn: tick(p.contact.deviceId))
+                                .font(G.bold(15, .subheadline)).accessibilityIdentifier("tick-\(p.contact.deviceId)")
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 VStack(spacing: 10) {
-                    Button(prompt.receiving ? "Doğruladım, al" : "Doğruladım, gönder") { m.approveTrust() }
-                    .buttonStyle(PrimaryButton()).accessibilityIdentifier("approveFingerprint")
-                    Button("Vazgeç") { m.cancelTrust() }.font(G.bold(16)).frame(minHeight: 44)
+                    if buttons.declineFirst {
+                        Button(buttons.decline) { m.cancelTrust() }.buttonStyle(PrimaryButton()).accessibilityIdentifier("declineFingerprint")
+                        approve(buttons.approve).font(G.bold(16)).frame(minHeight: 44).tint(Color("Err"))
+                    } else {
+                        approve(buttons.approve).buttonStyle(PrimaryButton())
+                        Button(buttons.decline) { m.cancelTrust() }.font(G.bold(16)).frame(minHeight: 44).accessibilityIdentifier("declineFingerprint")
+                    }
                 }
                 .padding(.top, 6)
             }
             .padding(.horizontal, 22).padding(.bottom, 24)
         }
         .background(G.surface)
+    }
+
+    private func approve(_ title: String) -> some View {
+        Button(title) { m.approveTrust(ticked: ticked) }
+            .disabled(approvals(prompt.pending, ticked: ticked) == nil)
+            .accessibilityIdentifier("approveFingerprint")
+    }
+
+    private func tick(_ id: String) -> Binding<Bool> {
+        Binding(get: { ticked.contains(id) }, set: { if $0 { ticked.insert(id) } else { ticked.remove(id) } })
     }
 }

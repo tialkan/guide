@@ -13,7 +13,7 @@ use crate::profile::{Profile, TrustDecision, TrustStore};
 use crate::recv::{self, ChunkSource};
 use crate::{publish, spool};
 
-fn key(name: &str) -> DeviceKeys {
+pub(crate) fn key(name: &str) -> DeviceKeys {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../guide-crypto/tests/vectors/test_keys.json");
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
     let seed: [u8; 32] = unb64(v[name]["signSeed"].as_str().unwrap())
@@ -23,7 +23,7 @@ fn key(name: &str) -> DeviceKeys {
     DeviceKeys::from_parts(&seed, &unb64(v[name]["wrapPkcs8"].as_str().unwrap()).unwrap()).unwrap()
 }
 
-fn tdir(tag: &str) -> PathBuf {
+pub(crate) fn tdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("guide-client-{tag}-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -79,15 +79,15 @@ impl ChunkSource for SpoolSource {
     }
 }
 
-struct Fixture {
-    root: PathBuf,
-    spool: PathBuf,
-    dest: PathBuf,
-    env: Envelope,
-    rdev: Uuid,
+pub(crate) struct Fixture {
+    pub(crate) root: PathBuf,
+    pub(crate) spool: PathBuf,
+    pub(crate) dest: PathBuf,
+    pub(crate) env: Envelope,
+    pub(crate) rdev: Uuid,
 }
 
-fn seal_fixture(size: usize, name: &str) -> (Fixture, Vec<u8>) {
+pub(crate) fn seal_fixture(size: usize, name: &str) -> (Fixture, Vec<u8>) {
     let root = tdir("rt");
     let src = root.join("src.bin");
     let plain = data(size);
@@ -413,6 +413,52 @@ impl ChunkSource for FlakySource {
             f.await
         }
     }
+}
+
+/// Replaying what was already downloaded reads no network, but other tasks (the WebSocket) still
+/// get their turn after every chunk.
+#[tokio::test(flavor = "current_thread")]
+async fn replaying_a_long_prefix_lets_other_tasks_run() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let n = 5;
+    let (f, _) = seal_fixture(CHUNK_SIZE as usize * n, "uzun.bin");
+    let side = f.root.join("side");
+    std::fs::create_dir(&side).unwrap();
+    let sealed: Vec<u8> = (1..=n as u64)
+        .flat_map(|i| std::fs::read(spool::chunk_path(&f.spool, i)).unwrap())
+        .collect();
+    std::fs::write(side.join(recv::SIDECAR_SEALED), sealed).unwrap();
+    std::fs::write(side.join(recv::SIDECAR_TAG), &f.env.envelope_hash).unwrap();
+    let turns = Arc::new(AtomicU64::new(0));
+    let t = turns.clone();
+    let other = tokio::spawn(async move {
+        loop {
+            t.fetch_add(1, SeqCst);
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut seen = vec![];
+    let mut src = SpoolSource {
+        dir: f.spool.clone(),
+        corrupt: None,
+    };
+    let o = recv::open_verify_resumable(
+        &f.env,
+        &key("sender").sign_public_b64(),
+        &key("recipient"),
+        f.rdev,
+        &mut src,
+        &f.dest,
+        Some(&side),
+        |_, _| seen.push(turns.load(SeqCst)),
+    )
+    .await
+    .unwrap();
+    other.abort();
+    assert_eq!(o.replayed, n as u64);
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    std::fs::remove_dir_all(&f.root).unwrap();
 }
 
 #[tokio::test]

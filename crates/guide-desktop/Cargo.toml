@@ -25,10 +25,16 @@ guide-contracts.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 serde_json.workspace = true
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard", "accesskit"] }
 # No "wayland" feature: it links libwayland via pkg-config (breaks cross-checks); the XDG portal works on Wayland too.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 time = { version = "0.3", features = ["local-offset", "formatting", "parsing"] }
 zeroize = "1"
 # Embedded PNG icons/textures (assets/), already in the lock via eframe; no egui_extras/resvg.
 png = "0.18"
+
+[dev-dependencies]
+# Finds widgets by role and name in the accessibility tree; draws nothing (no snapshot/wgpu features).
+egui_kittest = { version = "0.38", default-features = false }
+# The real edge process for tests/e2e_edge.rs, as in guide-mobile-core.
+guide-system = { path = "../../tests/system" }

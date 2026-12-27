@@ -20,6 +20,13 @@ pub fn delay(attempt: u32) -> Duration {
     Duration::from_millis(ms.min(MAX_SECS * 1000))
 }
 
+/// Extra delay in [0, `max`] so that every client of a restarting edge does not return at once.
+pub fn spread(max: Duration) -> Duration {
+    let mut b = [0u8; 2];
+    let _ = getrandom_fill(&mut b);
+    max * u32::from(u16::from_le_bytes(b)) / 65535
+}
+
 fn getrandom_fill(b: &mut [u8]) -> Option<()> {
     // Jitter only; uses the crypto crate's nonce RNG to avoid another dependency.
     let s = guide_crypto::random_nonce_prefix();
@@ -42,5 +49,8 @@ mod tests {
             assert!(d <= Duration::from_secs(30));
             assert!(d >= base_delay(i) / 2);
         }
+        let five = Duration::from_secs(5);
+        let spreads: Vec<_> = (0..8).map(|_| spread(five)).collect();
+        assert!(spreads.iter().all(|d| *d <= five) && spreads.iter().any(|d| *d != spreads[0]));
     }
 }

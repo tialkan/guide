@@ -16,6 +16,8 @@ pub const TEXT: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
 pub const MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
 pub const LINE: Color32 = Color32::from_rgb(0xe5, 0xe5, 0xe5);
 pub const LINE_STRONG: Color32 = Color32::from_rgb(0xad, 0xad, 0xad);
+/// Border of a text field (4.5:1 on white).
+pub const FIELD_LINE: Color32 = Color32::from_rgb(0x76, 0x76, 0x76);
 pub const CANVAS: Color32 = Color32::from_rgb(0xf5, 0xf5, 0xf5);
 pub const SURFACE: Color32 = Color32::WHITE;
 
