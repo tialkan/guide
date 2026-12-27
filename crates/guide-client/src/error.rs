@@ -45,6 +45,10 @@ pub enum ClientError {
     KeyStore(String),
     #[error("TLS yapılandırma hatası: {0}")]
     Tls(String),
+    /// The device certificate (or the issuing CA above it) is past its end: the edge refuses the
+    /// connection, and only a new enrollment helps.
+    #[error("cihaz sertifikasının süresi doldu")]
+    CertExpired,
     #[error("dosya çok büyük: {size} bayt (en çok {max})")]
     TooLarge { size: u64, max: u64 },
     #[error("yetersiz disk alanı: gereken {needed}, boş {free}")]
@@ -173,6 +177,9 @@ impl ClientError {
             Self::KeyStoreUnavailable(_) => KEYSTORE_HELP,
             Self::KeyStore(_) => "Anahtar deposuna erişilemedi. Anahtar Zinciri erişim iznini kontrol edin.",
             Self::Tls(_) => "CA dosyasını ve cihaz sertifikasını kontrol edin (`guide import-cert`).",
+            Self::CertExpired => {
+                "Cihaz sertifikasının süresi doldu. Yöneticinizden yeni kayıt kodu isteyin ve `guide enroll --reenroll` ile cihazı yeniden kaydedin."
+            }
             Self::TooLarge { .. } => "En çok 1.000.000.000 baytlık dosya gönderilebilir.",
             Self::NoSpace { .. } => "Diskte yer açın ve yeniden deneyin.",
             Self::FingerprintChanged { .. } => {
@@ -212,6 +219,9 @@ impl ClientError {
             }
             Self::Profile(_) => "Kurulum sihirbazındaki adımları tamamlayın.",
             Self::Tls(_) => "CA dosyasını ve kurumca imzalanmış cihaz sertifikasını kontrol edin.",
+            Self::CertExpired => {
+                "Cihaz sertifikasının süresi doldu. Yöneticinizden yeni kayıt kodu isteyin ve cihazı yeniden kaydedin."
+            }
             Self::KeyStore(_) => "Anahtar deposuna erişilemedi. İşletim sisteminin anahtar deposu iznini kontrol edin.",
             Self::FingerprintChanged { .. } => {
                 "Alıcının anahtarı değişti. Parmak izini ayrı kanaldan doğrulayın, sonra yeni anahtarı onaylayın."
@@ -242,6 +252,7 @@ impl ClientError {
             Self::KeyStoreUnavailable(_) => "KEYSTORE_UNAVAILABLE".into(),
             Self::KeyStore(_) => "KEYSTORE".into(),
             Self::Tls(_) => "TLS".into(),
+            Self::CertExpired => "CERT_EXPIRED".into(),
             Self::TooLarge { .. } => "TOO_LARGE".into(),
             Self::NoSpace { .. } => "NO_SPACE".into(),
             Self::FingerprintChanged { .. } => "FINGERPRINT_CHANGED".into(),

@@ -421,6 +421,42 @@ async fn a_second_code_enrolls_after_a_lost_answer(w: &World, edge: &Edge) {
     assert_eq!(me.device_id.map(|d| d.to_string()), Some(r.device_id));
 }
 
+/// The issuing CA of the lab lives 30 days, so a device certificate is due after 20.
+async fn login_renews_a_certificate_that_is_due(w: &World, password: &str) {
+    use guide_client::keystore::{ITEM_TLS_CSR_NEXT, ITEM_TLS_KEY_NEXT};
+    const DAY: i64 = 24 * 3600;
+    let fingerprint = |g: &Guide| {
+        guide_client::tls::cert_fingerprint(&std::fs::read(g.profile.cert_path()).unwrap()).unwrap()
+    };
+    let (mut alice, _) = w.guide("alice").await;
+    let first = fingerprint(&alice);
+    alice.login("alice", password).await.unwrap();
+    assert_eq!(fingerprint(&alice), first, "yeni sertifika yenilenmez");
+
+    let mut alice = alice.with_clock_offset(21 * DAY);
+    alice.login("alice", password).await.unwrap();
+    let renewed = fingerprint(&alice);
+    assert_ne!(renewed, first);
+    let old = alice.api.access_token().await.unwrap();
+    alice.api.refresh_now(&old).await.unwrap();
+    alice.whoami().await.unwrap();
+    // Near the end of the CA the new certificate is due at once, but one renewal a day is enough.
+    let mut alice = alice.with_clock_offset(21 * DAY + 3600);
+    alice.login("alice", password).await.unwrap();
+    assert_eq!(fingerprint(&alice), renewed);
+
+    // The answer to a renewal is lost: the edge has already revoked the certificate in use.
+    let store = member::store_for(&w.clients, "alice").unwrap();
+    let (key, csr) = guide_client::tls::generate_tls_key_and_csr("guide-device-alice").unwrap();
+    store.put(ITEM_TLS_KEY_NEXT, &key).unwrap();
+    store.put(ITEM_TLS_CSR_NEXT, csr.as_bytes()).unwrap();
+    alice.api.renew_certificate(&csr).await.unwrap();
+    let (mut alice, _) = w.guide("alice").await;
+    alice.login("alice", password).await.unwrap();
+    assert_ne!(fingerprint(&alice), renewed);
+    assert!(store.get(ITEM_TLS_KEY_NEXT).unwrap().is_none());
+}
+
 async fn scenario(root: &Path) {
     let mut edge = Edge::new(root).unwrap();
     edge.setup().unwrap();
@@ -428,7 +464,7 @@ async fn scenario(root: &Path) {
     let admin = Admin::login(&edge).await.unwrap();
     let clients = member::clients_root(root);
     let mut steps = vec![];
-    member::create(&mut edge, &admin, &clients, "alice", &mut steps)
+    let alice = member::create(&mut edge, &admin, &clients, "alice", &mut steps)
         .await
         .unwrap();
     let carol = member::create(&mut edge, &admin, &clients, "carol", &mut steps)
@@ -447,6 +483,7 @@ async fn scenario(root: &Path) {
     };
     std::fs::create_dir_all(&w.files).unwrap();
 
+    login_renews_a_certificate_that_is_due(&w, &alice.password).await;
     resume_during_a_download(&w).await;
     closed_transfer_leaves_nothing_behind(&w).await;
     queued_transfer_during_a_direct_receive(&w).await;

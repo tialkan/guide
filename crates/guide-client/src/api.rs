@@ -106,8 +106,13 @@ pub struct ApiClient {
     tokens: Mutex<Option<TokenPair>>,
     refresh_sink: Option<RefreshSink>,
     refresh_source: Option<RefreshSource>,
+    /// End of the presented client certificate, Unix seconds.
+    cert_ends: Option<i64>,
     max_attempts: u32,
 }
+
+/// Attempts for certificate calls: they run inside a login, which must not wait for them long.
+const CERT_ATTEMPTS: u32 = 2;
 
 impl std::fmt::Debug for ApiClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -137,6 +142,7 @@ impl ApiClient {
             tokens: Mutex::new(None),
             refresh_sink: None,
             refresh_source: None,
+            cert_ends: None,
             max_attempts: 6,
         })
     }
@@ -149,6 +155,22 @@ impl ApiClient {
     pub fn with_refresh_source(mut self, s: RefreshSource) -> Self {
         self.refresh_source = Some(s);
         self
+    }
+
+    /// End of the presented client certificate: a connection that fails after it is reported as
+    /// [`ClientError::CertExpired`], since the edge ends the TLS handshake without saying why.
+    pub fn with_cert_end(mut self, not_after: Option<i64>) -> Self {
+        self.cert_ends = not_after;
+        self
+    }
+
+    /// `e`, or the reason behind it when the client certificate has expired.
+    pub(crate) fn explain(&self, e: ClientError) -> ClientError {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        match e {
+            ClientError::Network(_) if self.cert_ends.is_some_and(|end| now > end) => ClientError::CertExpired,
+            e => e,
+        }
     }
 
     pub fn base(&self) -> &str {
@@ -262,9 +284,9 @@ impl ApiClient {
             Body::Json(b) => rb.header("content-type", "application/json").body(b.clone()),
             Body::Raw(b) => rb.header("content-type", "application/octet-stream").body(b.clone()),
         };
-        let resp = rb.send().await?;
+        let resp = rb.send().await.map_err(|e| self.explain(e.into()))?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await?;
+        let bytes = resp.bytes().await.map_err(|e| self.explain(e.into()))?;
         if (200..300).contains(&status) {
             Ok((status, bytes))
         } else {
@@ -275,6 +297,21 @@ impl ApiClient {
     /// Authenticated (or not) request with 401→refresh once, and backoff on transient errors.
     async fn call(
         &self,
+        method: Method,
+        path: &str,
+        body: Body,
+        auth: bool,
+        idem: Option<String>,
+        extra: Option<(&str, String)>,
+    ) -> Result<Bytes> {
+        self.call_up_to(self.max_attempts, method, path, body, auth, idem, extra)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_up_to(
+        &self,
+        max_attempts: u32,
         method: Method,
         path: &str,
         body: Body,
@@ -302,7 +339,7 @@ impl ApiClient {
                     refreshed = true;
                     self.refresh_after(token.as_deref().unwrap_or("")).await?;
                 }
-                Err(e) if e.is_retryable() && attempt + 1 < self.max_attempts => {
+                Err(e) if e.is_retryable() && attempt + 1 < max_attempts => {
                     tokio::time::sleep(backoff::delay(attempt)).await;
                     attempt += 1;
                 }
@@ -392,19 +429,24 @@ impl ApiClient {
     }
     /// `POST /devices/me/certificate` over the current mTLS session.
     pub async fn renew_certificate(&self, csr_pem: &str) -> Result<EnrollmentStatus> {
-        self.post(
-            paths::CERT_RENEW,
-            &CertificateRenewRequest { csr: csr_pem.into() },
-            true,
-        )
-        .await
+        let request = CertificateRenewRequest { csr: csr_pem.into() };
+        self.certificate(paths::CERT_RENEW, &request, true).await
     }
     /// `POST /devices/certificate/recover` (ADR 0008), sent without a client certificate.
     pub async fn recover_certificate(
         &self,
         request: &guide_contracts::CertificateRecoverRequest,
     ) -> Result<EnrollmentStatus> {
-        self.post(paths::CERT_RECOVER, request, false).await
+        self.certificate(paths::CERT_RECOVER, request, false).await
+    }
+    async fn certificate<B: Serialize>(&self, path: &str, request: &B, auth: bool) -> Result<EnrollmentStatus> {
+        let body = Body::Json(serde_json::to_vec(request).expect("json"));
+        let key = Some(new_idempotency_key());
+        decode(
+            &self
+                .call_up_to(CERT_ATTEMPTS, Method::POST, path, body, auth, key, None)
+                .await?,
+        )
     }
     pub async fn login(&self, username: &str, password: &str) -> Result<TokenPair> {
         let pair: TokenPair = self

@@ -111,6 +111,10 @@ impl Profile {
     pub fn cert_path(&self) -> PathBuf {
         self.dir.join("device.crt.pem")
     }
+    /// When a certificate renewal was last tried (Unix seconds).
+    pub fn renewal_mark_path(&self) -> PathBuf {
+        self.dir.join("cert-renewal")
+    }
     /// Encrypted local message/metadata store (see `localstore`).
     pub fn local_store_path(&self) -> PathBuf {
         self.dir.join("local.enc")

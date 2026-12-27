@@ -33,6 +33,8 @@ use direct::DirectOutcome;
 
 /// Rows in an unpaged `GET /transfers` reply.
 const LIST_CAP: usize = 200;
+/// A certificate renewal that did not succeed is tried again after this long.
+const RENEWAL_RETRY_SECS: i64 = 24 * 3600;
 /// Messages in one `pending` reply.
 const PENDING_CAP: usize = 500;
 
@@ -158,6 +160,7 @@ pub struct Guide {
     local: std::sync::OnceLock<Arc<LocalStore>>,
     read_setting: std::sync::Mutex<Option<ReadReceiptsSetting>>,
     msg_lock: Mutex<()>,
+    clock_offset: i64,
 }
 
 /// A prepared outgoing transfer: created on the edge (id known), not yet sealed/uploaded.
@@ -350,6 +353,8 @@ impl Guide {
             _ => tls::client_config(&ca, None)?,
         };
         let api = Self::build_api(&config, &store, tls.clone()).await?;
+        let cert_ends = cert.as_deref().and_then(|c| tls::cert_life(c).ok()).map(|l| l.not_after);
+        let api = api.with_cert_end(cert_ends);
         Ok(Self {
             profile,
             config,
@@ -364,6 +369,7 @@ impl Guide {
             local: Default::default(),
             read_setting: Default::default(),
             msg_lock: Mutex::new(()),
+            clock_offset: 0,
         })
     }
 
@@ -428,7 +434,9 @@ impl Guide {
             .get(ITEM_TLS_KEY)?
             .ok_or_else(|| ClientError::Tls("TLS anahtarı yok".into()))?;
         self.tls = tls::client_config(&ca, Some((&cert, &key)))?;
-        self.api = Arc::new(Self::build_api(&self.config, &self.store, self.tls.clone()).await?);
+        let api = Self::build_api(&self.config, &self.store, self.tls.clone()).await?;
+        let cert_ends = tls::cert_life(&cert).ok().map(|l| l.not_after);
+        self.api = Arc::new(api.with_cert_end(cert_ends));
         Ok(())
     }
 
@@ -439,6 +447,13 @@ impl Guide {
 
     pub fn with_progress(mut self, p: ProgressSink) -> Self {
         self.progress = p;
+        self
+    }
+
+    /// Tests: shift the clock that decides whether the certificate is due for renewal.
+    #[doc(hidden)]
+    pub fn with_clock_offset(mut self, seconds: i64) -> Self {
+        self.clock_offset = seconds;
         self
     }
 
@@ -635,9 +650,48 @@ impl Guide {
             Ok(st) => self.finish_renewal(&key, &csr, &st).await,
             Err(error) => match self.recover_renewal_with(&key, &csr).await {
                 Ok(fp) => Ok(fp),
-                Err(_) => Err(error),
+                Err(recover) => {
+                    // The edge answered both: nothing was issued for this CSR, so there is no
+                    // certificate a later attempt could still fetch.
+                    if error.status().is_some() && recover.status() == Some(404) {
+                        self.store.delete(ITEM_TLS_KEY_NEXT)?;
+                        self.store.delete(ITEM_TLS_CSR_NEXT)?;
+                    }
+                    Err(error)
+                }
             },
         }
+    }
+
+    /// The lifetime of the installed device certificate, up to the earliest end in its chain.
+    /// `None` without a certificate.
+    pub fn cert_life(&self) -> Option<tls::CertLife> {
+        tls::cert_life(&std::fs::read(self.profile.cert_path()).ok()?).ok()
+    }
+
+    /// Whether a renewal was requested whose answer never arrived.
+    fn renewal_pending(&self) -> Result<bool> {
+        Ok(self.store.get(ITEM_TLS_KEY_NEXT)?.is_some() && self.store.get(ITEM_TLS_CSR_NEXT)?.is_some())
+    }
+
+    /// Renew the device certificate once two thirds of its life are over, at most one try a day; a
+    /// renewal whose answer was lost is always finished first. `true`: a new certificate is
+    /// installed. The edge has then ended the session, so the caller has to log in again.
+    /// [`Guide::login`] does both; needs a logged-in session.
+    pub async fn renew_if_due(&mut self) -> Result<bool> {
+        if !self.renewal_pending()? {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp() + self.clock_offset;
+            if !self.cert_life().is_some_and(|l| l.renewal_due(now) && !l.expired(now)) {
+                return Ok(false);
+            }
+            let mark = self.profile.renewal_mark_path();
+            let last = std::fs::read_to_string(&mark).ok().and_then(|s| s.trim().parse().ok());
+            if last.is_some_and(|t: i64| (0..RENEWAL_RETRY_SECS).contains(&(now - t))) {
+                return Ok(false);
+            }
+            crate::fsutil::write_atomic(&mark, now.to_string().as_bytes())?;
+        }
+        self.renew_certificate().await.map(|_| true)
     }
 
     /// Fetch the certificate the edge issued for the pending candidate (ADR 0008).
@@ -773,8 +827,19 @@ impl Guide {
         Ok(resp)
     }
 
+    /// Log in with the password. Also renews the device certificate when it is due
+    /// ([`Guide::renew_if_due`]), so an active device never runs into its end.
     pub async fn login(&mut self, username: &str, password: &str) -> Result<MeView> {
+        // The answer to an earlier renewal was lost: the edge may already refuse the old certificate.
+        if self.renewal_pending()? {
+            let _ = self.recover_renewal().await;
+        }
         self.api.login(username, password).await?;
+        // Renewal needs a session and ends it, and only here is the password at hand to log in
+        // again. It never stands in the way of the login itself.
+        if matches!(self.renew_if_due().await, Ok(true)) {
+            self.api.login(username, password).await?;
+        }
         self.config.username = Some(username.into());
         self.whoami().await
     }
