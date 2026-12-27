@@ -74,6 +74,7 @@ pub struct Limits {
     pub ldap: Option<Duration>,
     pub ws_ping: Option<Duration>,
     pub body_gap: Option<Duration>,
+    pub anonymous_life: Option<Duration>,
 }
 
 /// Keyed by data directory: nodes of other tests in this process keep the production limits.

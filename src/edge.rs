@@ -32,7 +32,9 @@ use crate::services::audit::{self, Event};
 use crate::services::auth::{PEER_CERT_HEADER, PEER_IP_HEADER, PeerInfo};
 use crate::services::support::tx;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Long enough for a person choosing a certificate in the browser; silent connections are
+/// displaced before that when places run out.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Handshakes running at once. Not part of GUIDE_MAX_CONNECTIONS.
 const MAX_HANDSHAKES: usize = 256;
 /// Connections one client certificate may hold; a WebSocket leaves its place on upgrade.
@@ -43,6 +45,14 @@ const ANONYMOUS_LIFE: Duration = Duration::from_secs(30);
 /// Longest wait for the next piece of a request body. Covers reads outside the route timeout
 /// (middleware), where nothing else would end a half-sent form.
 const BODY_GAP: Duration = Duration::from_secs(15);
+
+fn anonymous_life() -> Duration {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(life) = crate::testing::limits().anonymous_life {
+        return life;
+    }
+    ANONYMOUS_LIFE
+}
 
 fn body_gap() -> Duration {
     #[cfg(any(test, feature = "testing"))]
@@ -205,6 +215,7 @@ struct Listener {
     handshakes: Arc<Pool>,
     anonymous: Arc<Pool>,
     certified: Arc<Pool>,
+    anonymous_life: Duration,
     body_gap: Duration,
     /// Last audited refusal of an outside address, and refusals since.
     outside: Mutex<(Option<Instant>, u32)>,
@@ -228,6 +239,7 @@ pub async fn serve(
         handshakes: Pool::new(MAX_HANDSHAKES, usize::MAX, true),
         anonymous: Pool::new(max_anonymous, guide.max_anonymous_per_ip(), true),
         certified: Pool::new(max - max_anonymous, MAX_PER_CERTIFICATE, false),
+        anonymous_life: anonymous_life(),
         body_gap: body_gap(),
         outside: Mutex::new((None, 0)),
     });
@@ -340,7 +352,7 @@ impl Listener {
         tokio::select! {
             _ = connection.as_mut() => return,
             _ = &mut place.evicted => return,
-            () = tokio::time::sleep(ANONYMOUS_LIFE), if anonymous => {}
+            () = tokio::time::sleep(self.anonymous_life), if anonymous => {}
             _ = stopping.changed() => {}
         }
         connection.as_mut().graceful_shutdown();

@@ -109,8 +109,8 @@ async fn silent_connections_do_not_keep_devices_out(app: Application) {
     let started = Instant::now();
     alice.client.get("/api/v1/me").await.expect(200);
     let took = started.elapsed();
-    // Well under the 5 s handshake timeout, with room for a loaded test machine.
-    assert!(took < Duration::from_secs(2), "answered after {took:?}");
+    // Well under the 10 s handshake timeout, with room for a loaded test machine.
+    assert!(took < Duration::from_secs(5), "answered after {took:?}");
     drop(silent);
 }
 
@@ -149,6 +149,26 @@ async fn the_address_limit_applies_only_without_a_certificate(app: Application) 
         hold(&node.client(Some(&pki.identity("last")))).await.is_some(),
         "one greedy device does not affect another"
     );
+}
+
+/// Steady small requests do not keep a connection without a certificate open for ever.
+#[laravel::test(app = node)]
+async fn a_connection_without_a_certificate_is_short_lived(app: Application) {
+    app::testing::set_limits(app::testing::Limits {
+        anonymous_life: Some(Duration::from_secs(2)),
+        ..Default::default()
+    });
+    migrate(&app).await;
+    let pki = Pki::new();
+    let node = Node::start(&app, &pki).await;
+    let mut device = hold(&node.client(Some(&pki.identity("laptop")))).await.unwrap();
+    let mut anonymous = hold(&node.client(None)).await.unwrap();
+    let started = Instant::now();
+    while ask(&mut anonymous).await {
+        assert!(started.elapsed() < Duration::from_secs(20), "still open");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ask(&mut device).await, "a device keeps its connection");
 }
 
 /// GUIDE_ALLOWED_CIDRS closes an outside address before TLS. The audit chain still learns of it,
