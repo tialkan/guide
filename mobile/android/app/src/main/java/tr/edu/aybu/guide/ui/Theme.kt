@@ -36,23 +36,28 @@ object Brand {
     val Warn = Color(0xFF7A4B00); val WarnBg = Color(0xFFFBF2DF)
     val Err = Color(0xFF8B1D1D); val ErrBg = Color(0xFFF8E9E9)
     val Info = Color(0xFF15263B); val InfoBg = Color(0xFFE8EEF6)
+    /** Giden balon iki temada da koyudur (iOS gibi); metin beyaz, tikler açık renktir. */
+    val Bubble = Ink
+    val BubbleDark = Color(0xFF2C5588)
+    /** Okundu (çift mavi tik), giden balonun üstünde. */
+    val ReadTick = Color(0xFF8AD4FF)
 }
 
 @Immutable
 data class Tones(
     val ok: Pair<Color, Color>, val warn: Pair<Color, Color>, val err: Pair<Color, Color>, val info: Pair<Color, Color>,
-    val line: Color, val muted: Color,
+    val line: Color, val muted: Color, val bubble: Color,
 )
 
 private val LightTones = Tones(
     Brand.Ok to Brand.OkBg, Brand.Warn to Brand.WarnBg, Brand.Err to Brand.ErrBg, Brand.Info to Brand.InfoBg,
-    Brand.Line, Brand.Muted,
+    Brand.Line, Brand.Muted, Brand.Bubble,
 )
 // Koyu kip: aynı tonların koyu zemin üzerinde okunur karşılıkları (masaüstünde koyu tema yok; buradan türetildi).
 private val DarkTones = Tones(
     Color(0xFF8CC7A3) to Color(0xFF16291E), Color(0xFFE3B866) to Color(0xFF2E2310),
     Color(0xFFE59A9A) to Color(0xFF331616), Color(0xFFAFC4E0) to Color(0xFF17212E),
-    Color(0xFF2A323C), Color(0xFF9AA3AD),
+    Color(0xFF2A323C), Color(0xFF9AA3AD), Brand.BubbleDark,
 )
 val LocalTones = staticCompositionLocalOf { LightTones }
 

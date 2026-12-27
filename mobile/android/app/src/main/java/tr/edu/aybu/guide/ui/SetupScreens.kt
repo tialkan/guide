@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -82,6 +84,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tr.edu.aybu.guide.AppState
 import tr.edu.aybu.guide.R
+import tr.edu.aybu.guide.Tone
+import tr.edu.aybu.guide.certNotice
+import uniffi.guide_mobile_core.CertState
 import uniffi.guide_mobile_core.EnrollmentPoll
 import uniffi.guide_mobile_core.SetupStep
 
@@ -102,12 +107,21 @@ fun SetupBackdrop(content: @Composable BoxScope.() -> Unit) {
 fun SetupWizard(s: AppState) {
     val step = s.status?.step ?: SetupStep.INSTITUTION
     var page by rememberSaveable(step) { mutableIntStateOf(0) }
+    // Giriş adımında "Bu cihazı yeniden kaydet" seçildi: kayıt sayfaları burada açılır.
+    var renewing by rememberSaveable(step) { mutableStateOf(false) }
+    // Her sayfa AnimatedContent içinde ayrı kurulur: bir sayfada yazılıp ötekinde kullanılan alanlar burada durur.
+    val url = rememberSaveable { mutableStateOf(s.status?.edgeUrl ?: "https://") }
+    val pem = rememberSaveable { mutableStateOf("") }
+    val code = rememberSaveable(step) { mutableStateOf("") }
+    val user = rememberSaveable(step) { mutableStateOf(s.status?.username ?: "") }
     if (page > 0) BackHandler { page-- }
+    else if (renewing) BackHandler { renewing = false }
+    if (s.otherUser) EraseOtherUser(s)
     val dot = when (step) {
         SetupStep.INSTITUTION -> page
         SetupStep.ENROLL -> 2 + page
         SetupStep.AWAITING -> 5
-        SetupStep.LOGIN -> 6
+        SetupStep.LOGIN -> if (renewing) 2 + page else 6
     }
     SetupBackdrop {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding().testTag("setup")) {
@@ -119,15 +133,21 @@ fun SetupWizard(s: AppState) {
                 if (s.busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
             }
             AnimatedContent(
-                step to page, modifier = Modifier.weight(1f),
+                Triple(step, page, renewing), modifier = Modifier.weight(1f),
                 transitionSpec = { (slideInHorizontally { it / 6 } + fadeIn()) togetherWith fadeOut() }, label = "setup",
-            ) { (st, pg) ->
+            ) { (st, pg, renew) ->
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
                     when (st) {
-                        SetupStep.INSTITUTION -> Institution(s, pg) { page = 1 }
-                        SetupStep.ENROLL -> Enroll(s, pg, next = { page++ }, back = { if (page > 0) page-- else s.backToInstitution() })
+                        SetupStep.INSTITUTION -> Institution(s, pg, url, pem) { page = 1 }
+                        SetupStep.ENROLL -> Enroll(
+                            s, pg, code, user, next = { page++ }, back = { if (page > 0) page-- else s.backToInstitution() },
+                            firstBack = "Kurum bilgilerini değiştir", submitLabel = "Cihazı kaydet", submit = { c, u, p, d -> s.enroll(c, u, p, d) },
+                        )
                         SetupStep.AWAITING -> Awaiting(s)
-                        SetupStep.LOGIN -> Login(s)
+                        SetupStep.LOGIN -> if (renew) Enroll(
+                            s, pg, code, user, next = { page++ }, back = { if (page > 0) page-- else renewing = false },
+                            firstBack = "Giriş ekranına dön", submitLabel = "Yeniden kaydet", submit = { c, u, p, d -> s.reenroll(c, u, p, d) },
+                        ) else Login(s) { page = 0; renewing = true }
                     }
                 }
             }
@@ -193,15 +213,43 @@ private fun BigButton(text: String, enabled: Boolean, tag: String = "", onClick:
 }
 
 @Composable
-private fun Ghost(text: String, onClick: () -> Unit) =
-    TextButton(onClick, Modifier.fillMaxWidth().height(48.dp)) { Text(text, color = Color.White) }
+private fun Ghost(text: String, tag: String = "", onClick: () -> Unit) =
+    TextButton(onClick, Modifier.fillMaxWidth().height(48.dp).testTag(tag)) { Text(text, color = Color.White) }
+
+/** Ekran kilidi olmayan telefonu eline alan herkes mesajları okur. */
+@Composable
+fun ScreenLockNotice() {
+    val lock = LocalContext.current.getSystemService(android.app.KeyguardManager::class.java)
+    if (lock?.isDeviceSecure == false) {
+        Callout(
+            "Bu telefonda ekran kilidi yok. Telefonu eline alan herkes mesajlarınızı okuyabilir. Telefonun ayarlarından ekran kilidi kurun.",
+            Tone.Warn, Modifier.padding(top = 16.dp).testTag("noScreenLock"),
+        )
+    }
+}
 
 @Composable
-private fun ColumnScope.Institution(s: AppState, page: Int, next: () -> Unit) {
+private fun Ask(title: String, body: String, confirm: String, tag: String, onDismiss: () -> Unit, onConfirm: () -> Unit) = AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(title) }, text = { Text(body) },
+    confirmButton = { TextButton({ onDismiss(); onConfirm() }, Modifier.testTag(tag)) { Text(confirm) } },
+    dismissButton = { TextButton(onDismiss) { Text("Vazgeç") } },
+)
+
+/** Kayıt, telefonda başka bir kullanıcının mesajları durduğu için olmadı. */
+@Composable
+private fun EraseOtherUser(s: AppState) = Ask(
+    "Önceki kullanıcının mesajları silinsin mi?",
+    "Bu telefonda başka bir kullanıcının mesajları duruyor. Silerseniz mesajlar ve onaylanmış cihaz kayıtları geri gelmez. Aynı kullanıcı adıyla devam etmek için vazgeçin.",
+    "Mesajları sil", "eraseOtherUser", onDismiss = s::dismissOtherUser, onConfirm = { s.eraseOtherUser() },
+)
+
+@Composable
+private fun ColumnScope.Institution(s: AppState, page: Int, urlState: MutableState<String>, pemState: MutableState<String>, next: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var url by rememberSaveable { mutableStateOf(s.status?.edgeUrl ?: "https://") }
-    var pem by rememberSaveable { mutableStateOf("") }
+    var url by urlState
+    var pem by pemState
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
             pem = try {
@@ -231,10 +279,15 @@ private fun ColumnScope.Institution(s: AppState, page: Int, next: () -> Unit) {
     }
 }
 
+/** İlk kayıt ve yeniden kayıt aynı üç soruyu sorar; [submit] sırasıyla kod, kullanıcı adı, parola ve cihaz adını alır. */
 @Composable
-private fun ColumnScope.Enroll(s: AppState, page: Int, next: () -> Unit, back: () -> Unit) {
-    var code by rememberSaveable { mutableStateOf("") }
-    var user by rememberSaveable { mutableStateOf(s.status?.username ?: "") }
+private fun ColumnScope.Enroll(
+    s: AppState, page: Int, codeState: MutableState<String>, userState: MutableState<String>,
+    next: () -> Unit, back: () -> Unit, firstBack: String, submitLabel: String,
+    submit: (String, String, String, String) -> Unit,
+) {
+    var code by codeState
+    var user by userState
     var pass by remember { mutableStateOf("") }
     val device = remember { "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".trim() }
     when (page) {
@@ -248,21 +301,22 @@ private fun ColumnScope.Enroll(s: AppState, page: Int, next: () -> Unit, back: (
             }
             DarkField(code, { code = it.trim() }, "Kayıt kodu", "code", onDone = { if (code.isNotBlank()) next() })
             BigButton("Devam", code.isNotBlank(), "next", next)
-            Ghost("Kurum bilgilerini değiştir", back)
+            Ghost(firstBack, onClick = back)
         }
         1 -> {
             Question("Kullanıcı adınız", "Kurum hesabınızın kullanıcı adı.")
             DarkField(user, { user = it.trim() }, "Kullanıcı adı", "user", onDone = { if (user.isNotBlank()) next() })
             BigButton("Devam", user.isNotBlank(), "next", next)
-            Ghost("Geri", back)
+            Ghost("Geri", onClick = back)
         }
         else -> {
             Question("Parolanız", "Bu cihaz “$device” adıyla kaydedilecek. Anahtarlar telefonda üretilir ve Android Keystore ile korunur.")
             DarkField(pass, { pass = it }, "Parola", "password", password = true, onDone = {
-                if (pass.isNotEmpty()) { s.enroll(code, user, pass, device); pass = "" }
+                if (pass.isNotEmpty() && !s.busy) { submit(code, user, pass, device); pass = "" }
             })
-            BigButton("Cihazı kaydet", pass.isNotEmpty() && !s.busy, "enroll") { s.enroll(code, user, pass, device); pass = "" }
-            Ghost("Geri", back)
+            ScreenLockNotice()
+            BigButton(submitLabel, pass.isNotEmpty() && !s.busy, "enroll") { submit(code, user, pass, device); pass = "" }
+            Ghost("Geri", onClick = back)
         }
     }
 }
@@ -290,6 +344,13 @@ private fun ColumnScope.Awaiting(s: AppState) {
         color = Color.White, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
     )
     Ghost("Şimdi denetle") { s.poll() }
+    var cancel by remember { mutableStateOf(false) }
+    Ghost("Kaydı iptal et", "cancelEnrollment") { cancel = true }
+    if (cancel) Ask(
+        "Kayıt iptal edilsin mi?",
+        "Bu telefon onay beklemeyi bırakır. Yeniden kaydolmak için yeni bir kayıt kodu gerekir. Yöneticinize haber verin, bekleyen isteği o reddetsin.",
+        "Kaydı iptal et", "cancelEnrollmentConfirm", onDismiss = { cancel = false }, onConfirm = { s.cancelEnrollment() },
+    )
 }
 
 @Composable
@@ -303,18 +364,31 @@ private fun DarkFingerprint(fp: String?) {
 }
 
 @Composable
-private fun ColumnScope.Login(s: AppState) {
+private fun ColumnScope.Login(s: AppState, renew: () -> Unit) {
     var user by rememberSaveable { mutableStateOf(s.status?.username ?: "") }
     var pass by remember { mutableStateOf("") }
     var editUser by remember { mutableStateOf(user.isBlank()) }
+    var ask by remember { mutableStateOf(false) }
+    val expired = s.status?.certState == CertState.EXPIRED
+    if (ask) Ask(
+        "Bu cihaz yeniden kaydedilsin mi?",
+        "Yöneticinizden yeni bir kayıt kodu almış olmanız gerekir. Kaydı gönderince bu telefonun eski anahtarları ve sertifikası silinir; yöneticiniz onaylayana kadar giriş yapamazsınız. Mesajlarınız bu telefonda kalır. Telefonun anahtar deposu bozulduysa eski mesajlar açılamaz.",
+        "Devam et", "reenrollConfirm", onDismiss = { ask = false }, onConfirm = renew,
+    )
     Question("Hoş geldiniz", if (user.isNotBlank() && !editUser) "$user olarak giriş yapın." else "Kurum hesabınızla giriş yapın.")
+    (if (expired) certNotice(s.status?.certState, s.status?.certExpiresAt) else s.sessionNote)?.let {
+        Callout(it, Tone.Warn, Modifier.testTag("sessionNote").semantics { liveRegion = LiveRegionMode.Polite })
+        Spacer(Modifier.height(16.dp))
+    }
     if (editUser) {
         DarkField(user, { user = it.trim() }, "Kullanıcı adı", "loginUser")
         Spacer(Modifier.height(12.dp))
     }
     DarkField(pass, { pass = it }, "Parola", "loginPassword", password = true, onDone = {
-        if (pass.isNotEmpty() && user.isNotBlank()) { s.login(user, pass); pass = "" }
+        if (pass.isNotEmpty() && user.isNotBlank() && !s.busy) { s.login(user, pass); pass = "" }
     })
     BigButton("Giriş yap", user.isNotBlank() && pass.isNotEmpty() && !s.busy, "loginButton") { s.login(user, pass); pass = "" }
+    if (s.history) Ghost("Telefondaki mesajlara dön", "showHistory") { s.showHistory() }
     if (!editUser) Ghost("Başka bir hesap") { editUser = true }
+    Ghost("Bu cihazı yeniden kaydet", "reenroll") { ask = true }
 }

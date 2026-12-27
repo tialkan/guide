@@ -15,6 +15,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -39,12 +40,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -81,6 +84,7 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,6 +109,8 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -115,16 +121,35 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import java.io.File
 import java.time.LocalDate
-import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import tr.edu.aybu.guide.AppState
+import tr.edu.aybu.guide.Blank
+import tr.edu.aybu.guide.ListState
 import tr.edu.aybu.guide.R
+import tr.edu.aybu.guide.TR
+import tr.edu.aybu.guide.Tone
 import tr.edu.aybu.guide.TrustPrompt
+import tr.edu.aybu.guide.approvals
+import tr.edu.aybu.guide.blank
+import tr.edu.aybu.guide.certNotice
+import tr.edu.aybu.guide.deadline
+import tr.edu.aybu.guide.failedNotice
 import tr.edu.aybu.guide.groupFingerprint
+import tr.edu.aybu.guide.needsOwnTick
+import tr.edu.aybu.guide.notedTransfer
+import tr.edu.aybu.guide.parseTime
+import tr.edu.aybu.guide.senderNote
+import tr.edu.aybu.guide.sharedState
+import tr.edu.aybu.guide.transferLabel
+import tr.edu.aybu.guide.transferNote
+import tr.edu.aybu.guide.trustButtons
+import tr.edu.aybu.guide.trustIntro
+import tr.edu.aybu.guide.trustStateText
+import tr.edu.aybu.guide.trustText
+import tr.edu.aybu.guide.trustTitle
 import uniffi.guide_mobile_core.Chat
 import uniffi.guide_mobile_core.Contact
 import uniffi.guide_mobile_core.Direction
@@ -132,8 +157,7 @@ import uniffi.guide_mobile_core.Message
 import uniffi.guide_mobile_core.MessageStatus
 import uniffi.guide_mobile_core.TransferInfo
 import uniffi.guide_mobile_core.Trust
-
-private val TR = Locale.forLanguageTag("tr")
+import uniffi.guide_mobile_core.TrustReason
 
 enum class Tab(val title: String, val icon: Int) {
     Chats("Sohbetler", R.drawable.ic_chat),
@@ -148,13 +172,13 @@ enum class Tab(val title: String, val icon: Int) {
 fun GuideRoot(s: AppState) {
     val snack = remember { SnackbarHostState() }
     LaunchedEffect(s.notice) { s.notice?.let { snack.showSnackbar(it); s.notice = null } }
-    s.trustPrompt?.let { TrustSheet(it, onApprove = s::approveTrust, onCancel = s::cancelTrust) }
+    s.trustPrompt?.let { p -> key(p) { TrustSheet(p, s.myId, onApprove = { s.approveTrust(p, it) }, onCancel = { s.cancelTrust(p) }) } }
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val f = s.fatal
         when {
             f != null -> Column(Modifier.padding(24.dp).testTag("fatal")) { Spacer(Modifier.height(64.dp)); Callout(f, Tone.Err) }
             s.status == null -> SetupBackdrop {}
-            s.me == null -> SetupWizard(s)
+            !s.inside -> SetupWizard(s)
             else -> Home(s)
         }
         TopBanner(s)
@@ -170,7 +194,7 @@ private fun TopBanner(s: AppState) {
         if (s.banner != null) { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); delay(3500); s.banner = null }
     }
     Column(Modifier.fillMaxWidth().statusBarsPadding()) {
-        AnimatedVisibility(s.reconnecting && s.me != null, enter = slideInVertically(), exit = slideOutVertically()) {
+        AnimatedVisibility(s.reconnecting && s.inside, enter = slideInVertically(), exit = slideOutVertically()) {
             Text(
                 "Bağlanıyor…", color = Color.White, fontSize = 12.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().background(Brand.Warn).padding(vertical = 3.dp)
@@ -202,6 +226,7 @@ private fun Home(s: AppState) {
         ChatScreen(s, chat)
         return
     }
+    if (s.me == null) return OfflineHome(s)
     if (tab != Tab.Chats) BackHandler { tab = Tab.Chats }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -237,6 +262,15 @@ private fun Home(s: AppState) {
         }
     }
 }
+
+/** Oturum henüz sürdürülemedi: yalnız telefondaki sohbetler okunur, parolayla giriş her an açıktır. */
+@Composable
+private fun OfflineHome(s: AppState) = Scaffold(
+    containerColor = MaterialTheme.colorScheme.background,
+    bottomBar = {
+        TextButton({ s.askLogin() }, Modifier.fillMaxWidth().navigationBarsPadding().height(56.dp).testTag("askLogin")) { Text("Parolayla giriş yap") }
+    },
+) { pad -> Box(Modifier.padding(bottom = pad.calculateBottomPadding()).testTag("offline")) { ChatsScreen(s) } }
 
 /** Büyük başlık + arama: arama açılınca başlık bir arama alanına dönüşür. [query] yoksa arama da yok. */
 @Composable
@@ -295,12 +329,6 @@ private fun ListScaffold(
 
 // ------------------------------------------------------------------------------ biçim yardımcıları
 
-private fun parseTime(iso: String?): OffsetDateTime? = try {
-    iso?.let { OffsetDateTime.parse(it) }
-} catch (_: Exception) {
-    null
-}
-
 private fun localDate(iso: String?): LocalDate? = parseTime(iso)?.atZoneSameInstant(ZoneId.systemDefault())?.toLocalDate()
 private fun clock(iso: String?): String =
     parseTime(iso)?.atZoneSameInstant(ZoneId.systemDefault())?.format(DateTimeFormatter.ofPattern("HH:mm")) ?: ""
@@ -326,7 +354,7 @@ private fun dayLabel(d: LocalDate): String {
 }
 
 private fun chatName(s: AppState, c: Chat?): String =
-    c?.title ?: c?.members?.filter { it.userId != s.me?.userId }?.joinToString { it.displayName }?.ifBlank { null } ?: "Sohbet"
+    c?.title ?: c?.members?.filter { it.userId != s.myId }?.joinToString { it.displayName }?.ifBlank { null } ?: "Sohbet"
 
 // ------------------------------------------------------------------------------ avatar
 
@@ -356,6 +384,26 @@ private fun EmptyState(icon: Int, title: String, body: String) {
     }
 }
 
+/** Boş listenin yerine: bekleniyor, alınamadı ya da gerçekten boş ([title], [body]). */
+@Composable
+private fun EmptyList(state: ListState, icon: Int, title: String, body: String, retry: () -> Unit) = when (state.blank()) {
+    Blank.LOADING -> Column(
+        Modifier.fillMaxWidth().padding(64.dp).testTag("listLoading").semantics(mergeDescendants = true) { contentDescription = "Yükleniyor" },
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) { CircularProgressIndicator() }
+    Blank.FAILED -> Column(Modifier.fillMaxWidth().testTag("listFailed"), horizontalAlignment = Alignment.CenterHorizontally) {
+        EmptyState(icon, "Alınamadı", state.problem ?: "Yeniden deneyin.")
+        OutlinedButton(retry, shape = RoundedCornerShape(12.dp)) { Text("Yeniden dene") }
+    }
+    Blank.NONE -> EmptyState(icon, title, body)
+}
+
+/** Dolu listenin üstünde: gösterilenler neden güncel değil. */
+@Composable
+private fun StaleNotice(state: ListState) {
+    state.problem?.let { Callout(it, Tone.Warn, Modifier.padding(horizontal = 16.dp, vertical = 6.dp).testTag("stale")) }
+}
+
 // ------------------------------------------------------------------------------ Sohbetler
 
 @Composable
@@ -375,7 +423,10 @@ private fun ChatsScreen(s: AppState) {
     if (confirmLeave) AlertDialog(
         onDismissRequest = { confirmLeave = false },
         title = { Text("Gruplardan ayrıl") },
-        text = { Text("Seçilen ${selected.size} gruptan ayrılacaksınız. Bu işlem geri alınamaz.") },
+        text = {
+            val names = s.chats.filter { it.conversationId in selected }.joinToString("\n") { "• ${chatName(s, it)}" }
+            Text("Şu gruplardan ayrılacaksınız:\n$names\n\nBu işlem geri alınamaz.", Modifier.testTag("leaveNames"))
+        },
         confirmButton = { TextButton({ confirmLeave = false; selected.toList().forEach { s.leaveChat(it) }; selected.clear() }) { Text("Ayrıl") } },
         dismissButton = { TextButton({ confirmLeave = false }) { Text("Vazgeç") } },
     )
@@ -383,7 +434,7 @@ private fun ChatsScreen(s: AppState) {
     ListScaffold(
         "Sohbetler", q, { q = it },
         fab = {
-            if (selected.isEmpty()) ExtendedFloatingActionButton(
+            if (selected.isEmpty() && s.me != null) ExtendedFloatingActionButton(
                 onClick = { s.refreshContacts(); create = true },
                 icon = { Icon(painterResource(R.drawable.ic_chat), null) }, text = { Text("Yeni sohbet") },
                 containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -392,11 +443,11 @@ private fun ChatsScreen(s: AppState) {
         },
         selectionBar = if (selected.isEmpty()) null else ({
             TopAppBar(
-                title = { Text("${selected.size} seçildi") },
+                title = { Text("${selected.size} seçildi", Modifier.semantics { liveRegion = LiveRegionMode.Polite }) },
                 navigationIcon = { IconButton({ selected.clear() }) { Icon(painterResource(R.drawable.ic_cancel), "Seçimi kaldır") } },
                 actions = {
                     // İkili sohbetten ayrılınamaz (edge reddeder).
-                    if (selected.all { id -> s.chats.any { it.conversationId == id && it.group } }) {
+                    if (s.me != null && selected.all { id -> s.chats.any { it.conversationId == id && it.group } }) {
                         IconButton({ confirmLeave = true }) { Icon(painterResource(R.drawable.ic_logout), "Gruptan ayrıl") }
                     }
                 },
@@ -406,8 +457,22 @@ private fun ChatsScreen(s: AppState) {
     ) { pad ->
         PullToRefreshBox(isRefreshing = refreshing, onRefresh = { refreshing = true }, modifier = Modifier.padding(pad).fillMaxSize()) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+                certNotice(s.status?.certState, s.status?.certExpiresAt)?.let { text ->
+                    item("cert") { Callout(text, Tone.Warn, Modifier.padding(horizontal = 16.dp, vertical = 6.dp).testTag("certNotice")) }
+                }
+                if (s.storeDamaged) item("damaged") {
+                    Callout(
+                        "Bu telefondaki mesaj geçmişinin bir kısmı okunamıyor. Okunabilen mesajlar kurtarılabilir; bozuk dosya kenarda saklanır.",
+                        Tone.Warn, Modifier.padding(horizontal = 16.dp, vertical = 6.dp), "Mesajları kurtar",
+                    ) { s.recoverStore() }
+                }
+                failedNotice(s.failedMessages)?.let { text ->
+                    item("failed") { Callout(text, Tone.Warn, Modifier.padding(horizontal = 16.dp, vertical = 6.dp).testTag("failedMessages")) }
+                }
+                if (list.isNotEmpty()) item("stale") { StaleNotice(s.chatState) }
                 if (list.isEmpty()) item("empty") {
-                    EmptyState(R.drawable.ic_chat, if (q.isBlank()) "Henüz sohbet yok" else "Sonuç yok", "Bir kişiyle konuşmaya başlamak için “Yeni sohbet”e dokunun.")
+                    if (s.chats.isNotEmpty()) EmptyState(R.drawable.ic_chat, "Sonuç yok", "Aramayı değiştirip yeniden deneyin.")
+                    else EmptyList(s.chatState, R.drawable.ic_chat, "Henüz sohbet yok", "Bir kişiyle konuşmaya başlamak için “Yeni sohbet”e dokunun.") { s.refreshChats() }
                 }
                 items(list, key = { it.conversationId }) { c ->
                     val name = chatName(s, c)
@@ -426,6 +491,8 @@ private fun ChatsScreen(s: AppState) {
                                 },
                                 onLongClickLabel = "Seç",
                             )
+                            .semantics { if (selected.isNotEmpty()) this.selected = isSel }
+                            .testTag("chat_${c.conversationId}")
                             .padding(horizontal = 16.dp, vertical = 10.dp)
                             .animateItem(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -487,13 +554,13 @@ private fun ChatScreen(s: AppState, id: String) {
     var confirmLeave by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val attach = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) s.shareFile(uri)
+        if (uri != null) s.shareFile(id, uri)
     }
     val rows = remember(s.messages.toList()) {
         val out = mutableListOf<ChatRow>()
         var last: LocalDate? = null
         s.messages.forEach { m ->
-            val d = localDate(m.sentAt)
+            val d = localDate(m.displayTime)
             if (d != null && d != last) { out += ChatRow.Day(d); last = d }
             out += ChatRow.Msg(m)
         }
@@ -527,7 +594,7 @@ private fun ChatScreen(s: AppState, id: String) {
                     }
                 },
                 actions = {
-                    if (chat?.group == true) Box {
+                    if (chat?.group == true && s.me != null) Box {
                         IconButton({ menu = true }) { Icon(painterResource(R.drawable.ic_more), "Diğer") }
                         DropdownMenu(menu, { menu = false }) {
                             DropdownMenuItem({ Text("Gruptan ayrıl") }, { menu = false; confirmLeave = true })
@@ -539,13 +606,17 @@ private fun ChatScreen(s: AppState, id: String) {
         },
     ) { pad ->
         Column(Modifier.padding(top = pad.calculateTopPadding()).fillMaxSize().imePadding().navigationBarsPadding()) {
+            if (rows.isNotEmpty()) StaleNotice(s.messageState)
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(), state = list,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (rows.isEmpty()) item("empty") {
-                    EmptyState(R.drawable.ic_chat_encrypted, "Henüz mesaj yok", "Mesajlar ve dosyalar uçtan uca şifrelenir. İlk mesajı siz yazın.")
+                    EmptyList(
+                        s.messageState, R.drawable.ic_chat_encrypted, "Henüz mesaj yok",
+                        "Mesajlar ve dosyalar uçtan uca şifrelenir. İlk mesajı siz yazın.",
+                    ) { s.refreshMessages() }
                 }
                 items(rows, key = { it.key }, contentType = { if (it is ChatRow.Day) 0 else 1 }) { r ->
                     when (r) {
@@ -554,7 +625,8 @@ private fun ChatScreen(s: AppState, id: String) {
                     }
                 }
             }
-            Composer(s, text, { s.drafts[id] = it }, onAttach = { attach.launch(arrayOf("*/*")) }, onSend = {
+            // Oturum yokken yalnız telefondaki geçmiş okunur.
+            if (s.me != null) Composer(s, id, text, { s.drafts[id] = it }, onAttach = { attach.launch(arrayOf("*/*")) }, onSend = {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 s.sendMessage()
             }, chat = chat)
@@ -574,7 +646,7 @@ private fun DayChip(d: LocalDate) {
 }
 
 @Composable
-private fun Composer(s: AppState, text: String, onText: (String) -> Unit, onAttach: () -> Unit, onSend: () -> Unit, chat: Chat?) {
+private fun Composer(s: AppState, id: String, text: String, onText: (String) -> Unit, onAttach: () -> Unit, onSend: () -> Unit, chat: Chat?) {
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         s.replyTo?.let { r ->
@@ -592,14 +664,15 @@ private fun Composer(s: AppState, text: String, onText: (String) -> Unit, onAtta
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.Bottom) {
-            IconButton(onAttach, Modifier.testTag("attach"), enabled = !s.busy) { Icon(painterResource(R.drawable.ic_attach), "Dosya ekle") }
+            IconButton(onAttach, Modifier.testTag("attach")) { Icon(painterResource(R.drawable.ic_attach), "Dosya ekle") }
             OutlinedTextField(
                 text, onText, placeholder = { Text("Mesaj") }, maxLines = 6,
                 shape = RoundedCornerShape(22.dp),
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("messageInput"),
             )
             Spacer(Modifier.width(4.dp))
-            val enabled = text.isNotBlank() && !s.busy
+            // Yalnız aynı sohbette yolda olan mesaj bekletir; süren dosya aktarımı yazışmayı durdurmaz.
+            val enabled = text.isNotBlank() && id !in s.sending
             IconButton(
                 onSend, enabled = enabled,
                 modifier = Modifier.padding(bottom = 2.dp).size(48.dp)
@@ -624,18 +697,18 @@ private fun Bubble(s: AppState, m: Message, chat: Chat?, onReply: () -> Unit) {
     var drag by remember { mutableStateOf(0f) }
     val shown by animateFloatAsState(drag, label = "swipe")
     val threshold = with(density) { 64.dp.toPx() }
-    val bg = if (out) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface
-    val fg = if (out) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+    val bg = if (out) LocalTones.current.bubble else MaterialTheme.colorScheme.surface
+    val fg = if (out) Color.White else MaterialTheme.colorScheme.onSurface
     val shape = if (out) RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp) else RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp)
     val replied = m.replyTo?.let { rid -> s.messages.firstOrNull { it.messageId == rid } }
-    val time = clock(m.sentAt)
+    val time = clock(m.displayTime)
     // Tek tik: gönderildi; çift gri tik: teslim edildi; çift mavi tik: herkes okudu.
     val tick = when {
         !out -> ""
         m.status == MessageStatus.READ -> "okundu"
         m.readCount > 0u -> "${m.readCount}/${m.recipientUsers} kişi okudu"
         m.status == MessageStatus.DELIVERED -> "teslim edildi"
-        m.deliveredDevices > 0u -> "kısmen teslim edildi"
+        m.deliveredDevices > 0u -> "${m.deliveredDevices}/${m.recipientDevices} cihaza teslim edildi"
         else -> "gönderildi"
     }
     Box(Modifier.fillMaxWidth()) {
@@ -675,7 +748,10 @@ private fun Bubble(s: AppState, m: Message, chat: Chat?, onReply: () -> Unit) {
                         },
                 ) {
                     if (!out && chat?.group == true) Text(senderName(chat, m), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
-                    if (!out && m.senderTrust != Trust.KNOWN) TrustBadge(m.senderTrust)
+                    if (!out && m.senderTrust != Trust.KNOWN) Box(
+                        Modifier.heightIn(min = 48.dp).clickable(onClickLabel = "Cihazı doğrula", role = Role.Button) { s.review(m) }.testTag("reviewSender"),
+                        contentAlignment = Alignment.CenterStart,
+                    ) { TrustBadge(m.senderTrust) }
                     if (replied != null) Row(
                         Modifier.padding(vertical = 4.dp).background(fg.copy(alpha = 0.10f), RoundedCornerShape(6.dp)),
                     ) {
@@ -688,10 +764,12 @@ private fun Bubble(s: AppState, m: Message, chat: Chat?, onReply: () -> Unit) {
                     // Paylaşım her alıcı cihaz için ayrı aktarım üretir; yalnız bu cihazı ilgilendirenler gösterilir.
                     val mine = m.transferIds.filter { s.transfer(it) != null || s.received[it] != null }
                     val attached = m.text.removePrefix("\uD83D\uDCCE").trim().takeIf { m.text.startsWith("\uD83D\uDCCE") }
-                    (if (out) mine.take(1) else mine).forEach { tid -> FileCard(s, tid, out, fg, attached) }
+                    if (out) { if (mine.isNotEmpty()) FileCard(s, mine, m.transferIds.size, true, fg, attached) }
+                    else mine.forEach { tid -> FileCard(s, listOf(tid), 1, false, fg, attached) }
                     // A bare "📎 ad" caption only repeats the file card above it.
                     val caption = if (attached != null && mine.isNotEmpty()) "" else m.text
                     if (caption.isNotEmpty()) Text(caption, style = MaterialTheme.typography.bodyLarge, color = fg)
+                    m.clockNote?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = 0.8f)) }
                     Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
                         Text(time, style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = 0.7f))
                         if (out) {
@@ -699,7 +777,7 @@ private fun Bubble(s: AppState, m: Message, chat: Chat?, onReply: () -> Unit) {
                             Icon(
                                 painterResource(if (m.status == MessageStatus.SENT) R.drawable.ic_tick else R.drawable.ic_tick_double),
                                 tick,
-                                tint = if (m.status == MessageStatus.READ) ReadBlue else fg.copy(alpha = 0.8f),
+                                tint = if (m.status == MessageStatus.READ) Brand.ReadTick else fg.copy(alpha = 0.8f),
                                 modifier = Modifier.size(14.dp),
                             )
                         }
@@ -716,33 +794,18 @@ private fun Bubble(s: AppState, m: Message, chat: Chat?, onReply: () -> Unit) {
     }
 }
 
-/** Masaüstüyle aynı etiketler (guide-desktop `state_label`); gelen dosyada alıcının gözünden. */
-private fun transferLabel(t: TransferInfo, saved: Boolean): Pair<String, Tone> {
-    val incoming = t.direction == Direction.INCOMING
-    if (saved) return "Kaydedildi" to Tone.Ok
-    return when (t.state) {
-        "PREPARING" -> "Hazırlanıyor" to Tone.Info
-        "NEGOTIATING" -> "Bağlantı kuruluyor" to Tone.Info
-        "DIRECT" -> "Doğrudan aktarılıyor" to Tone.Info
-        "UPLOADING" -> "Yükleniyor" to Tone.Info
-        "QUEUED" -> (if (incoming) "Onayınızı bekliyor" else "Kuyrukta, alıcı bekleniyor") to Tone.Warn
-        "DOWNLOADING" -> (if (incoming) "İndiriliyor" else "Alıcı indiriyor") to Tone.Info
-        "DELIVERED" -> (if (incoming) "Kaydedildi" else "Teslim edildi") to Tone.Ok
-        "EXPIRED" -> "Süresi doldu" to Tone.Err
-        "CANCELLED" -> "İptal edildi" to Tone.Info
-        "REJECTED" -> (if (incoming) "Reddedildi" else "Alıcı reddetti") to Tone.Err
-        "FAILED" -> "Başarısız" to Tone.Err
-        else -> "İşleniyor" to Tone.Info
-    }
-}
-
-/** Balon içindeki dosya kartı: ad, boyut, ilerleme, durum; gelen dosyada Kabul/Reddet, alındıysa Aç/Paylaş. */
+/**
+ * Balon içindeki dosya kartı: ad, boyut, ilerleme, durum; gelen dosyada Kabul/Reddet, alındıysa Aç/Paylaş/Sil.
+ * Giden paylaşım [tids] ile alıcı cihaz sayısı ([devices]) kadar aktarımı tek kartta gösterir.
+ */
 @Composable
-private fun FileCard(s: AppState, tid: String, out: Boolean, fg: Color, nameHint: String? = null) {
+private fun FileCard(s: AppState, tids: List<String>, devices: Int, out: Boolean, fg: Color, nameHint: String? = null) {
     val ctx = LocalContext.current
-    val t = s.transfer(tid)
+    val tid = tids.first()
+    val all = tids.mapNotNull { s.transfer(it) }
+    val t = all.firstOrNull()
     val saved = s.received[tid]
-    val p = s.progress[tid]
+    val p = tids.firstNotNullOfOrNull { s.progress[it] }
     Column(
         Modifier.padding(vertical = 4.dp).widthIn(min = 220.dp).background(fg.copy(alpha = 0.08f), RoundedCornerShape(10.dp)).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -755,7 +818,7 @@ private fun FileCard(s: AppState, tid: String, out: Boolean, fg: Color, nameHint
             Column(Modifier.weight(1f)) {
                 Text(t?.fileName ?: saved?.let { File(it).name } ?: nameHint ?: "Dosya", color = fg, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(
-                    listOfNotNull(t?.let { humanSize(it.sizeBytes.toLong()) }, t?.let { transferLabel(it, saved != null).first }).joinToString(" · "),
+                    listOfNotNull(t?.let { humanSize(it.sizeBytes.toLong()) }, t?.let { if (devices > 1) sharedState(all, devices) else transferLabel(it, saved != null).first }).joinToString(" · "),
                     color = fg.copy(alpha = 0.75f), style = MaterialTheme.typography.labelSmall,
                 )
             }
@@ -767,16 +830,54 @@ private fun FileCard(s: AppState, tid: String, out: Boolean, fg: Color, nameHint
                 modifier = Modifier.fillMaxWidth().semantics { contentDescription = "İlerleme yüzde ${(frac * 100).toInt()}" },
             )
         }
-        if (!out && t != null && !t.terminal && saved == null && p == null) {
+        if (p == null && tids.any { it in s.activeTransfers }) Waiting(fg)
+        if (saved == null) notedTransfer(all)?.let { FileNotes(it, if (out) fg else null) }
+        val stopped = all.filter { s.canResume(it) }
+        if (stopped.isNotEmpty()) TextButton({ stopped.forEach { s.resume(it.transferId) } }) { Text("Devam et", color = fg) }
+        if (!out && t != null && !t.terminal && saved == null && p == null && tid !in s.activeTransfers && s.me != null) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button({ s.accept(tid) }, Modifier.weight(1f).testTag("acceptInline"), shape = RoundedCornerShape(8.dp)) { Text("Kabul et") }
                 OutlinedButton({ s.reject(tid) }, Modifier.weight(1f), shape = RoundedCornerShape(8.dp)) { Text("Reddet") }
             }
         }
-        if (saved != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton({ openFile(ctx, saved, s) }) { Text("Aç", color = fg) }
-            TextButton({ shareFile(ctx, saved, s) }) { Text("Paylaş", color = fg) }
-        }
+        if (saved != null) SavedActions(s, tid, saved, ctx, fg)
+    }
+}
+
+/** Kabul edildi ama ilk ilerleme henüz gelmedi (gönderen denetleniyor ya da sorusu yanıt bekliyor). */
+@Composable
+private fun Waiting(color: Color) =
+    LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = "Bekleniyor" }, color = color, trackColor = color.copy(alpha = 0.2f))
+
+/** Durumun altındaki satırlar: onaylanmamış gönderen, son alma zamanı, makbuz ve neden. [color]: koyu balonun metin rengi. */
+@Composable
+private fun FileNotes(t: TransferInfo, color: Color? = null) {
+    val tones = LocalTones.current
+    val plain = color ?: MaterialTheme.colorScheme.onSurfaceVariant
+    @Composable fun line(text: String, tone: Tone) = Text(
+        text, style = MaterialTheme.typography.bodySmall,
+        color = color ?: when (tone) { Tone.Ok -> tones.ok.first; Tone.Warn -> tones.warn.first; Tone.Err -> tones.err.first; Tone.Info -> plain },
+    )
+    senderNote(t)?.let { line(it.first, it.second) }
+    if (!t.terminal) deadline(t.expiresAt)?.let { line(it.first, it.second) }
+    transferNote(t)?.let { line(it, Tone.Info) }
+}
+
+/** Aç, Paylaş ve dosyayı kaydıyla birlikte silen "Telefondan sil". */
+@Composable
+private fun SavedActions(s: AppState, tid: String, path: String, ctx: Context, color: Color) {
+    var ask by remember { mutableStateOf(false) }
+    if (ask) AlertDialog(
+        onDismissRequest = { ask = false },
+        title = { Text("Dosya telefondan silinsin mi?") },
+        text = { Text("${File(path).name} bu telefondan silinir. Yeniden almak için gönderenden istemeniz gerekir.") },
+        confirmButton = { TextButton({ ask = false; s.deleteReceived(tid) }, Modifier.testTag("deleteFileConfirm")) { Text("Telefondan sil") } },
+        dismissButton = { TextButton({ ask = false }) { Text("Vazgeç") } },
+    )
+    Row {
+        TextButton({ openFile(ctx, path, s) }) { Text("Aç", color = color) }
+        TextButton({ shareFile(ctx, path, s) }) { Text("Paylaş", color = color) }
+        TextButton({ ask = true }, Modifier.testTag("deleteFile")) { Text("Sil", color = color) }
     }
 }
 
@@ -810,40 +911,48 @@ fun shareFile(ctx: Context, path: String, s: AppState) {
 
 // ------------------------------------------------------------------------------ Parmak izi
 
-/** TrustRequired: kişinin adı, 4'erli parmak izi, "Doğruladım, gönder" (alımda "al") / "Vazgeç". */
+/**
+ * Onay sayfası: her cihaz için neden sorulduğu, kişinin adı ve 4'erli parmak izi. Değişmiş cihaz kendi kutusuyla
+ * onaylanır ve büyük düğme o zaman vazgeçmektir.
+ */
 @Composable
-private fun TrustSheet(p: TrustPrompt, onApprove: () -> Unit, onCancel: () -> Unit) {
-    val changed = p.pending.any { it.contact.trust == Trust.CHANGED }
+private fun TrustSheet(p: TrustPrompt, myId: String?, onApprove: (Set<String>) -> Unit, onCancel: () -> Unit) {
+    val ticked = remember { mutableStateListOf<String>() }
+    val buttons = trustButtons(p.pending, p.use)
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
     ModalBottomSheet(onDismissRequest = onCancel, sheetState = state, containerColor = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Icon(painterResource(R.drawable.ic_fingerprint), null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.secondary)
-            Text(if (changed) "Parmak izi değişti" else "Kişiyi doğrulayın", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-            Text(
-                if (changed) "Bu kişinin cihazının parmak izi daha önce doğruladığınızdan farklı. Yüz yüze ya da telefonda karşılaştırmadan ${if (p.receiving) "dosyayı almayın. Dosya henüz indirilmedi." else "göndermeyin."}"
-                else "Aşağıdaki parmak izini kişinin kendi Ayarlar ekranındakiyle yüz yüze ya da telefonda karşılaştırın. Aynıysa gönderebilirsiniz.",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Text(trustTitle(p.pending), style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+            Text(trustIntro(p.use), style = MaterialTheme.typography.bodyMedium, color = muted)
             p.pending.forEach { d ->
+                val id = d.contact.deviceId
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Avatar(d.contact.displayName, 40)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(d.contact.displayName, style = MaterialTheme.typography.titleSmall)
-                        Text(d.contact.deviceName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(d.contact.deviceName, style = MaterialTheme.typography.bodySmall, color = muted)
                     }
                     TrustBadge(d.contact.trust)
                 }
+                Text(trustText(d, myId), style = MaterialTheme.typography.bodyMedium)
                 Fingerprint(d.contact.fingerprint)
-                if (d.contact.trust == Trust.CHANGED) d.storedFingerprint?.let {
-                    Text("Önceki parmak izi: ${groupFingerprint(it)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (d.reason == TrustReason.KEY_CHANGED) d.storedFingerprint?.let {
+                    Text("Önceki parmak izi: ${groupFingerprint(it)}", style = MaterialTheme.typography.bodySmall, color = muted)
                 }
+                if (needsOwnTick(d)) CheckRow(OWN_TICK, id in ticked, "tick_$id") { on -> if (on) ticked.add(id) else ticked.remove(id) }
             }
-            Button(
-                onClick = onApprove,
-                modifier = Modifier.fillMaxWidth().height(52.dp).testTag("trustApprove"), shape = RoundedCornerShape(12.dp),
-            ) { Text(if (p.receiving) "Doğruladım, al" else "Doğruladım, gönder") }
-            TextButton(onCancel, Modifier.fillMaxWidth().height(48.dp)) { Text("Vazgeç") }
+            val ok = approvals(p.pending, ticked.toSet()) != null
+            val approve = { onApprove(ticked.toSet()) }
+            if (buttons.declineFirst) {
+                Button(onCancel, Modifier.fillMaxWidth().height(52.dp).testTag("trustDecline"), shape = RoundedCornerShape(12.dp)) { Text(buttons.decline) }
+                TextButton(approve, Modifier.fillMaxWidth().height(48.dp).testTag("trustApprove"), enabled = ok) { Text(buttons.approve) }
+            } else {
+                Button(approve, Modifier.fillMaxWidth().height(52.dp).testTag("trustApprove"), shape = RoundedCornerShape(12.dp)) { Text(buttons.approve) }
+                TextButton(onCancel, Modifier.fillMaxWidth().height(48.dp).testTag("trustDecline")) { Text(buttons.decline) }
+            }
         }
     }
 }
@@ -866,12 +975,17 @@ fun ContactSheet(s: AppState, title: String, multi: Boolean, onDismiss: () -> Un
             Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 8.dp).semantics { heading() })
             OutlinedTextField(q, { q = it }, placeholder = { Text("Kişi ara") }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
             LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                if (people.isEmpty()) item("e") { Text("Kişi bulunamadı.", Modifier.padding(16.dp)) }
+                if (people.isEmpty()) item("e") {
+                    if (s.contacts.isNotEmpty()) Text("Kişi bulunamadı.", Modifier.padding(16.dp))
+                    else EmptyList(s.contactState, R.drawable.ic_members, "Kişi bulunamadı", "Kurum dizininde henüz başka kişi yok.") { s.refreshContacts() }
+                }
                 items(people, key = { it.deviceId }) { c ->
+                    // Çoklu seçimde satır bir onay kutusudur: ekran okuyucu seçili olup olmadığını söyler.
+                    val pick = if (multi) Modifier.toggleable(c.deviceId in chosen, role = Role.Checkbox) { on ->
+                        if (on) chosen.add(c.deviceId) else chosen.remove(c.deviceId)
+                    } else Modifier.clickable(role = Role.Button) { onPick(listOf(c), "") }
                     Row(
-                        Modifier.fillMaxWidth().combinedClickable(onClick = {
-                            if (multi) { if (c.deviceId in chosen) chosen.remove(c.deviceId) else chosen.add(c.deviceId) } else onPick(listOf(c), "")
-                        }).padding(vertical = 10.dp).testTag("contact_${c.displayName}"),
+                        Modifier.fillMaxWidth().then(pick).padding(vertical = 10.dp).testTag("contact_${c.displayName}"),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Avatar(c.displayName, 40)
@@ -908,9 +1022,8 @@ private fun FilesScreen(s: AppState) {
     var target by rememberSaveable { mutableStateOf<String?>(null) }
     var refreshing by remember { mutableStateOf(false) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val contact = s.contacts.firstOrNull { it.deviceId == target }
+        if (uri != null) s.sendFile(target, uri)
         target = null
-        if (uri != null && contact != null) s.sendFile(contact, uri)
     }
     LaunchedEffect(Unit) { s.refreshTransfers(); if (s.contacts.isEmpty()) s.refreshContacts() }
     LaunchedEffect(refreshing) { if (refreshing) { s.refreshTransfers(); delay(700); refreshing = false } }
@@ -940,12 +1053,14 @@ private fun FilesScreen(s: AppState) {
                 .sortedByDescending { it.createdAt }
             PullToRefreshBox(isRefreshing = refreshing, onRefresh = { refreshing = true }, modifier = Modifier.fillMaxSize()) {
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+                    if (list.isNotEmpty()) item("stale") { StaleNotice(s.transferState) }
                     if (list.isEmpty()) item("empty") {
-                        EmptyState(
-                            if (sub == 0) R.drawable.ic_inbox else R.drawable.ic_outbox,
+                        if (all.isNotEmpty()) EmptyState(R.drawable.ic_search, "Sonuç yok", "Aramayı değiştirip yeniden deneyin.")
+                        else EmptyList(
+                            s.transferState, if (sub == 0) R.drawable.ic_inbox else R.drawable.ic_outbox,
                             if (sub == 0) "Gelen dosya yok" else "Gönderilen dosya yok",
                             if (sub == 0) "Size gönderilen dosyalar burada görünür; kabul edince doğrulanıp kaydedilir." else "“Dosya gönder”e dokunun, kişiyi ve dosyayı seçin.",
-                        )
+                        ) { s.refreshTransfers() }
                     }
                     items(list, key = { it.transferId }) { t -> TransferItem(s, t, ctx, Modifier.animateItem()) }
                 }
@@ -998,34 +1113,22 @@ private fun TransferItem(s: AppState, t: TransferInfo, ctx: Context, modifier: M
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatusChip(label, tone)
                 Spacer(Modifier.weight(1f))
-                if (incoming && !t.terminal && saved == null && s.progress[t.transferId] == null) {
+                if (s.canResume(t)) OutlinedButton({ s.resume(t.transferId) }, Modifier.testTag("resume"), shape = RoundedCornerShape(20.dp)) { Text("Devam et") }
+                if (incoming && !t.terminal && saved == null && s.progress[t.transferId] == null && t.transferId !in s.activeTransfers) {
                     OutlinedButton({ s.reject(t.transferId) }, shape = RoundedCornerShape(20.dp)) { Text("Reddet") }
                     Button({ s.accept(t.transferId) }, shape = RoundedCornerShape(20.dp), modifier = Modifier.testTag("accept")) { Text("Kabul et") }
                 }
-                if (saved != null) {
-                    TextButton({ openFile(ctx, saved, s) }) { Text("Aç") }
-                    TextButton({ shareFile(ctx, saved, s) }) { Text("Paylaş") }
-                }
             }
+            if (saved != null) SavedActions(s, t.transferId, saved, ctx, MaterialTheme.colorScheme.primary)
+            if (t.transferId in s.activeTransfers && s.progress[t.transferId] == null) Waiting(MaterialTheme.colorScheme.primary)
             s.progress[t.transferId]?.let { p ->
                 val frac = if (p.total > 0) p.done.toFloat() / p.total else 0f
                 LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "İlerleme yüzde ${(frac * 100).toInt()}" })
             }
-            reasonText(t)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            if (saved == null) FileNotes(t)
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 72.dp))
     }
-}
-
-/** Sunucunun durum kodlarını kullanıcı diline çevirir; bilgi niteliğindeki kodlar gösterilmez. */
-private fun reasonText(t: TransferInfo): String? = when (t.reason) {
-    "RECIPIENT_OFFLINE" -> if (t.terminal) null else "Alıcı şu an çevrimdışı; çevrimiçi olunca iletilecek."
-    "TTL_EXPIRED" -> "Saklama süresi doldu."
-    "SENDER_CANCELLED" -> if (t.direction == Direction.INCOMING) "Gönderen iptal etti." else null
-    "INTEGRITY_FAILED" -> "Dosya doğrulanamadı; yeniden gönderilmesi gerekir."
-    "NO_CAPACITY" -> "Kurum sunucusunda yer yok. Daha sonra yeniden deneyin."
-    "CHUNK_LOST", "CHUNK_CORRUPT", "RESTORED_WITHOUT_DATA" -> "Dosya sunucuda kullanılamıyor; yeniden gönderilmesi gerekir."
-    else -> null
 }
 
 /** Çekirdek gönderen/alıcı adını vermezse dizinden bulunur. */
@@ -1049,35 +1152,49 @@ private fun StatusChip(text: String, tone: Tone) {
 private fun ContactsScreen(s: AppState) {
     var q by rememberSaveable { mutableStateOf("") }
     var selected by remember { mutableStateOf<Contact?>(null) }
-    var sendTo by remember { mutableStateOf<Contact?>(null) }
+    // Seçici açıkken ekran yeniden kurulabilir; alıcı cihaz kimliğiyle saklanır.
+    var sendTo by rememberSaveable { mutableStateOf<String?>(null) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val c = sendTo
-        if (uri != null && c != null) s.sendFile(c, uri)
+        if (uri != null) s.sendFile(sendTo, uri)
         sendTo = null
     }
     LaunchedEffect(Unit) { s.refreshContacts() }
     val people = s.contacts.matching(q)
-    selected?.let { c ->
+    // Kart açıkken onaylanan cihazın yeni durumu görünsün.
+    selected?.let { old -> s.contacts.firstOrNull { it.deviceId == old.deviceId } ?: old }?.let { c ->
         ModalBottomSheet({ selected = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Avatar(c.displayName, 72)
                 Text(c.displayName, style = MaterialTheme.typography.titleLarge)
                 Text(c.deviceName, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TrustBadge(c.trust)
+                Text(
+                    trustStateText(c, s.contacts.filter { it.userId == c.userId && it.deviceId != c.deviceId }, s.myId),
+                    style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("trustState"),
+                )
                 Fingerprint(c.fingerprint)
+                var ticked by remember(c) { mutableStateOf(false) }
+                if (c.trust == Trust.CHANGED) CheckRow(OWN_TICK, ticked, "cardTick") { ticked = it }
+                if (c.trust != Trust.KNOWN) TextButton(
+                    { s.confirm(c) }, Modifier.testTag("confirmContact"), enabled = c.trust == Trust.NEW || ticked,
+                ) { Text("Karşılaştırdım, doğrula") }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button({ selected = null; s.createChat(listOf(c), "") }, Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(12.dp)) { Text("Mesaj") }
-                    OutlinedButton({ selected = null; sendTo = c; pick.launch(arrayOf("*/*")) }, Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(12.dp)) { Text("Dosya gönder") }
+                    OutlinedButton({ selected = null; sendTo = c.deviceId; pick.launch(arrayOf("*/*")) }, Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(12.dp)) { Text("Dosya gönder") }
                 }
             }
         }
     }
     ListScaffold("Kişiler", q, { q = it }) { pad ->
         LazyColumn(Modifier.padding(pad).fillMaxSize()) {
-            if (people.isEmpty()) item("empty") { EmptyState(R.drawable.ic_members, "Kişi bulunamadı", if (q.isBlank()) "Kurum dizininde henüz başka kişi yok." else "Aramayı değiştirip yeniden deneyin.") }
+            if (people.isNotEmpty()) item("stale") { StaleNotice(s.contactState) }
+            if (people.isEmpty()) item("empty") {
+                if (s.contacts.isNotEmpty()) EmptyState(R.drawable.ic_members, "Kişi bulunamadı", "Aramayı değiştirip yeniden deneyin.")
+                else EmptyList(s.contactState, R.drawable.ic_members, "Kişi bulunamadı", "Kurum dizininde henüz başka kişi yok.") { s.refreshContacts() }
+            }
             items(people, key = { it.deviceId }) { c ->
                 Row(
-                    Modifier.fillMaxWidth().combinedClickable(onClick = { selected = c }).padding(horizontal = 16.dp, vertical = 10.dp),
+                    Modifier.fillMaxWidth().clickable(role = Role.Button) { selected = c }.padding(horizontal = 16.dp, vertical = 10.dp).testTag("person_${c.deviceId}"),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Avatar(c.displayName)
@@ -1095,18 +1212,26 @@ private fun ContactsScreen(s: AppState) {
 
 // ------------------------------------------------------------------------------ Ayarlar
 
-/** Okundu (çift mavi tik); giden balonun koyu zemininde okunur açık mavi. */
-private val ReadBlue = Color(0xFF8AD4FF)
-
 @Composable
 private fun SettingsScreen(s: AppState) {
     var confirm by remember { mutableStateOf(false) }
+    // Silme seçenekleri her açılışta kapalı başlar.
+    var wipe by remember(confirm) { mutableStateOf(false) }
+    var files by remember(confirm) { mutableStateOf(false) }
     LaunchedEffect(Unit) { s.refreshReadReceipts() }
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
         title = { Text("Çıkış yap") },
-        text = { Text("Oturum kapatılacak. Cihaz kaydı ve anahtarlar bu telefonda kalır; parolanızla yeniden girebilirsiniz.") },
-        confirmButton = { TextButton({ confirm = false; s.logout() }, modifier = Modifier.testTag("logoutConfirm")) { Text("Çıkış yap") } },
+        text = {
+            Column {
+                Text("Oturum kapatılacak. Cihaz kaydı ve anahtarlar bu telefonda kalır; parolanızla yeniden girebilirsiniz. Seçmezseniz mesajlar ve alınan dosyalar da telefonda kalır.")
+                Spacer(Modifier.height(8.dp))
+                CheckRow("Bu telefondaki mesajları da sil", wipe, "wipeMessages") { wipe = it }
+                CheckRow("Alınan dosyaları da sil", files, "wipeFiles") { files = it }
+                if (wipe || files) Text("Silinenler geri gelmez.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = { TextButton({ confirm = false; s.logout(wipe, files) }, modifier = Modifier.testTag("logoutConfirm")) { Text("Çıkış yap") } },
         dismissButton = { TextButton({ confirm = false }) { Text("Vazgeç") } },
     )
     val st = s.status
@@ -1120,6 +1245,8 @@ private fun SettingsScreen(s: AppState) {
                     Text("@" + (s.me?.username ?: ""), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+            ScreenLockNotice()
+            certNotice(st?.certState, st?.certExpiresAt)?.let { Callout(it, Tone.Warn, Modifier.padding(horizontal = 16.dp)) }
             Section("Bu cihazın parmak izi")
             Panel {
                 Text("Başkaları size ilk kez dosya ya da mesaj gönderirken bu izi görür. Sorulursa buradan okuyun.", style = MaterialTheme.typography.bodySmall)
@@ -1134,7 +1261,7 @@ private fun SettingsScreen(s: AppState) {
                     Switch(
                         checked = rr?.enabled ?: true,
                         onCheckedChange = { s.setReadReceipts(it) },
-                        enabled = org && !s.busy,
+                        enabled = org,
                         modifier = Modifier.testTag("readReceipts"),
                     )
                 }
@@ -1148,6 +1275,7 @@ private fun SettingsScreen(s: AppState) {
             Panel {
                 KV("Sunucu", st?.edgeUrl)
                 KV("Cihaz kimliği", st?.deviceId)
+                KV("Kayıt bitişi", localDate(st?.certExpiresAt)?.format(DateTimeFormatter.ofPattern("d MMMM yyyy", TR)))
                 KV("Anahtar deposu", st?.keystore)
                 KV("Doğrudan bağlantı (P2P)", "Mobilde kapalı; aktarımlar sunucu üzerinden şifreli")
             }
@@ -1159,6 +1287,21 @@ private fun SettingsScreen(s: AppState) {
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+/** Onaylanandan farklı olan cihazın kendi kutusu. */
+private const val OWN_TICK = "Bu cihazın izini kişiyle karşılaştırdım, aynı"
+
+@Composable
+private fun CheckRow(text: String, checked: Boolean, tag: String, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox, onValueChange = onChange).heightIn(min = 48.dp).testTag(tag),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked, null)
+        Spacer(Modifier.width(12.dp))
+        Text(text)
     }
 }
 

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -23,6 +24,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import tr.edu.aybu.guide.Tone
+import tr.edu.aybu.guide.TR
 import tr.edu.aybu.guide.groupFingerprint
 import uniffi.guide_mobile_core.Trust
 
@@ -32,7 +35,7 @@ val OnDarkMuted = Color(0xFFD5DDE7)
 @Composable
 fun Section(title: String) {
     Text(
-        title.uppercase(java.util.Locale.forLanguageTag("tr")),
+        title.uppercase(TR),
         style = SectionLabel,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp).semantics { heading() },
@@ -52,14 +55,12 @@ fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> 
     )
 }
 
-enum class Tone { Ok, Warn, Err, Info }
-
 @Composable
 fun Badge(text: String, tone: Tone) {
     val t = LocalTones.current
     val (fg, bg) = when (tone) { Tone.Ok -> t.ok; Tone.Warn -> t.warn; Tone.Err -> t.err; Tone.Info -> t.info }
     Text(
-        text.uppercase(java.util.Locale.forLanguageTag("tr")), color = fg, fontSize = 11.sp, letterSpacing = 0.8.sp,
+        text.uppercase(TR), color = fg, fontSize = 11.sp, letterSpacing = 0.8.sp,
         fontFamily = Oswald, fontWeight = FontWeight.Medium,
         modifier = Modifier.background(bg, MaterialTheme.shapes.small).border(1.dp, fg.copy(alpha = 0.25f), MaterialTheme.shapes.small)
             .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -67,13 +68,16 @@ fun Badge(text: String, tone: Tone) {
 }
 
 @Composable
-fun Callout(text: String, tone: Tone = Tone.Info) {
+fun Callout(text: String, tone: Tone = Tone.Info, modifier: Modifier = Modifier, action: String? = null, onAction: () -> Unit = {}) {
     val t = LocalTones.current
     val (fg, bg) = when (tone) { Tone.Ok -> t.ok; Tone.Warn -> t.warn; Tone.Err -> t.err; Tone.Info -> t.info }
-    Row(Modifier.fillMaxWidth().background(bg, MaterialTheme.shapes.small).padding(12.dp)) {
+    Row(modifier.fillMaxWidth().background(bg, MaterialTheme.shapes.small).padding(12.dp)) {
         Box(Modifier.width(3.dp).height(18.dp).background(fg))
         Spacer(Modifier.width(10.dp))
-        Text(text, color = fg, style = MaterialTheme.typography.bodyMedium)
+        Column {
+            Text(text, color = fg, style = MaterialTheme.typography.bodyMedium)
+            if (action != null) TextButton(onAction) { Text(action, color = fg) }
+        }
     }
 }
 
@@ -98,7 +102,7 @@ fun Fingerprint(fp: String?, label: String = "Parmak izi") {
 
 /** Masaüstü ve iOS ile aynı: ondalık birim, Türkçe virgül. */
 fun humanSize(b: Long): String {
-    fun dec(unit: Double) = "%.1f".format(java.util.Locale.forLanguageTag("tr"), b / unit)
+    fun dec(unit: Double) = "%.1f".format(TR, b / unit)
     return when {
         b < 1_000 -> "$b bayt"
         b < 1_000_000 -> "${dec(1e3)} kB"

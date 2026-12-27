@@ -1,5 +1,6 @@
 package tr.edu.aybu.guide
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -11,11 +12,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Son uygulamalar listesinde mesajların küçük resmi görünmez.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
         val state = (application as GuideApplication).state
         setContent {
             GuideTheme {
                 // Kurulum (koyu doku) ve koyu temada açık renkli durum çubuğu simgeleri.
-                val dark = androidx.compose.foundation.isSystemInDarkTheme() || state.me == null
+                val dark = androidx.compose.foundation.isSystemInDarkTheme() || !state.inside
                 val view = androidx.compose.ui.platform.LocalView.current
                 androidx.compose.runtime.SideEffect {
                     androidx.core.view.WindowCompat.getInsetsController(window, view).apply {
@@ -30,10 +33,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Ön plana dönüşte oturumu sürdür (gerçek zamanlı bağlantı kopmuşsa yeniden başlatır).
+        // Açılışta ve ön plana dönüşte oturumu sürdür (gerçek zamanlı bağlantı kopmuşsa yeniden başlatır).
         val s = (application as GuideApplication).state
         s.foreground = true
-        if (s.me != null) s.restore()
+        s.start()
         s.markRead()
     }
 
