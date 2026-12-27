@@ -498,6 +498,8 @@ pub async fn run(args: &[String]) -> R<()> {
                     load_ok += o;
                     load_failed += f;
                 }
+                // The tail of the load must not reach the next repetition's byte window.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
             }
             for w in &watches {
                 w.abort();

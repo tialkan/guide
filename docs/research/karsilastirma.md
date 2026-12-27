@@ -9,12 +9,12 @@
 | İnternet bağımlılığı | Yok; saha ölçümünde GUIDE süreçlerinden kurum dışına 0 paket [G1] | Federasyon izinli sunucularla sınırlanabilir [M3]; internetsiz çalışma belirsiz | Kapalı ağ için ayarı var [N4]; eklentilerin durumu belirsiz | Yok, yerel ağda çalışır [L1] | Bluetooth, Wi-Fi ya da bellek kartıyla internetsiz; internet varken Tor üzerinden [B1] | Tor onion hizmeti kullanır [O2]; gönderen bilgisayar internette olmalı [O1] |
 | Uçtan uca şifreleme | Dosya ve mesajda var; ileri gizlilik yok [G2] | Odada açılınca Megolm ile [M1]; ileri gizlilik kısmi [M2] | Yalnız istemci uygulamasından ve boş klasörde açılır; tarayıcıda salt okunur [N1] | Cihazdan cihaza HTTPS [L1]; şifreleme kapatılabilir [L2] | Cihazlar arası bütün iletişimde var [B1] | Onion hizmeti ile Tor Browser arasında var [O2] |
 | Teslim bildirimi | Alıcı cihazın Ed25519 imzalı makbuzu; imzayı sunucu doğrular [G2] | Okundu bildirimi var [M1]; cihaz imzası taşıyıp taşımadığı belirsiz | Dosya etkinlik kaydı var [N2]; alıcı imzalı makbuz belirsiz | Alıcı isteğe bağlı SHA-256 denetler [L2]; imzalı makbuz belirsiz | belirsiz | belirsiz |
-| Çevrimdışı alıcı | Şifreli içerik sunucuda süre sonuna kadar bekler [G1] | Olaylar sunucuda kalır, istemci eşitleyince alır [M1] | Dosya sunucuda durur [N3] | Alıcı açık olmalı: gönderen onun HTTP sunucusuna yazar [L2] | Yedek bir Android cihaza kurulan Mailbox şifreli mesajı tutar [B2] | Gönderen açık olmalı; bilgisayar uyursa hizmet durur [O1] |
+| Çevrimdışı alıcı | Şifreli içerik sunucuda süre sonuna kadar bekler [G1] | İstemci dönünce sunucuyla kaldığı yerden eşitlenir [M1] | Dosya sunucunun yerel ya da harici depolamasında durur [N3] | Alıcı açık olmalı: gönderen onun HTTP sunucusuna yazar [L2] | Yedek bir Android cihaza kurulan Mailbox şifreli mesajı tutar [B2] | Gönderen açık olmalı; bilgisayar uyursa hizmet durur [O1] |
 | Kurulum | Tek küçük düğüm; Pi 5 16 GB'ta ölçüldü [G1] | Sunucu; PostgreSQL önerilir, SQLite yalnız deneme içindir [M4] | Web sunucusu, PHP ve veritabanı [N5] | Sunucu yok [L1] | Merkezi sunucu yok [B1] | Üçüncü taraf sunucu yok; gönderenin bilgisayarı sunucudur [O1] |
-| Yönetici içeriği görebilir mi | Hayır; ama kötü niyetli yönetici sahte cihaz onaylayabilir [G3] | Şifreli odada mesaj içeriği şifreli gider [M1]; görünen üst verinin kapsamı belirsiz | Uçtan uca şifreli klasörde hayır; sunucu taraflı şifreleme kötü niyetli yöneticiye karşı korumaz [N3] | Sunucu ve yönetici yok [L1] | Merkezi sunucu yok [B1] | Üçüncü taraf erişemez [O1] |
+| Yönetici içeriği görebilir mi | Hayır; ama kötü niyetli yönetici gizli bir cihaz onaylayabilir [G3] | Şifreli odada mesaj içeriği şifreli gider [M1]; görünen üst verinin kapsamı belirsiz | Uçtan uca şifreli klasörde hayır; sunucu taraflı şifreleme kötü niyetli yöneticiye karşı korumaz [N3] | Sunucu ve yönetici yok [L1] | Merkezi sunucu yok [B1] | Üçüncü taraf erişemez [O1] |
 | Mobil | iOS ve Android; anlık bildirim ve mobilde P2P yok [G4] | Android uygulaması var [M6]; anlık bildirim APNs ya da GCM gibi dış sağlayıcıdan geçer [M5] | Uygulamalar var; anlık bildirim Nextcloud'un vekil sunucusundan geçer [N6] | Android 7.0 ve iOS 13.0 sonrası [L1] | Android [B3]; iOS belirsiz | Mobil uygulama var [O3] |
 | Denetim izi | Özet zincirli, imzalı kontrol noktalı [G3] | belirsiz | İsteğe bağlı `admin_audit` günlüğü [N7]; zincirli imza belirsiz | belirsiz | belirsiz | belirsiz |
-| Lisans | EUPL-1.2 [G5] | Synapse: AGPL-3.0 ya da ücretli Element lisansı [M7] | Sunucu: AGPL-3.0 [N8] | Apache-2.0 [L1] | GPL-3.0 ya da sonrası [B3] | GPL-3.0 [O4] |
+| Lisans | EUPL-1.2; bağımlılıklarda MPL-2.0 (UniFFI) [G5] | Synapse: AGPL-3.0 ya da ücretli Element lisansı [M7] | Sunucu: AGPL-3.0 [N8] | Apache-2.0 [L1] | GPL-3.0 ya da sonrası [B3] | GPL-3.0 [O4] |
 
 USB bellek bir yazılım ürünü olmadığı için tabloda yer almaz. Kendi değerlendirmemiz: internet ve kurulum istemez, ama belleği eline alan içeriği okur, teslim kaydı ve denetim izi bırakmaz; disk şifrelemesi ayrıca gerekir.
 
@@ -24,11 +24,11 @@ Hepsine 27.12.2026'da erişildi. Sürüm sütunu, o gün geçerli olan sürümü
 
 | No | Kaynak | Sürüm |
 |---|---|---|
-| G1 | [field-pi5.md](field-pi5.md) | GUIDE 0.1.0, 17.12.2026 ölçümü |
-| G2 | [protocol.md](../crypto/protocol.md), [tehdit modeli](../security/threat-model.md) §4 c | GUIDE 0.1.1 |
+| G1 | [field-pi5.md](field-pi5.md) | 17.12.2026 ölçümü; paket 0.1.0, koşu sırasında güncellendi |
+| G2 | [protocol.md](../crypto/protocol.md) §8, [mimari, teslim kuralı](../design/architecture.md), [tehdit modeli](../security/threat-model.md) §4 c | GUIDE 0.1.1 |
 | G3 | [tehdit modeli](../security/threat-model.md) §4 b, e | GUIDE 0.1.1 |
 | G4 | [ADR 0011](../adr/0011-mobil.md) | GUIDE 0.1.1 |
-| G5 | [LICENSE](../../LICENSE) | GUIDE 0.1.1 |
+| G5 | [LICENSE](../../LICENSE), [NOTICE](../../NOTICE.md) | GUIDE 0.1.1 |
 | M1 | [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/) | Matrix 1.20 |
 | M2 | [Megolm tanımı, Partial Forward Secrecy](https://gitlab.matrix.org/matrix-org/olm/-/blob/master/docs/megolm.md) | sürümsüz |
 | M3 | [Synapse yapılandırması, `federation_domain_whitelist`](https://element-hq.github.io/synapse/latest/usage/configuration/config_documentation.html) | Synapse 1.167.1 |

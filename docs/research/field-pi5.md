@@ -29,7 +29,7 @@ URL + CA + yönetici sertifikası + parola dosyası ile bağlanır (parola yaln�
 | T13 (paket düzeyi, Pi) | GEÇTİ (GUIDE süreçleri: kurum dışı 0 paket, DNS 0, STUN 0) | `T13-field/README.md` |
 | T16/T18 (H3/H2) | KISMİ (12 hücre koşuldu, 1 GB TCP/STORE ve 50 kullanıcı TCP/STORE koşulmadı) | `artifacts/runs/20261217T025132Z-bench-remote-82670/`, `…/20261217T041634Z-bench-remote-90876/` |
 | T17 (H1) | GEÇTİ (sistem davranışı) | `T17-field/summary.json` |
-| T19 (24 sa soak) | GEÇTİ (ikinci koşu; bu rapor yazılırken sürüyordu) | `T19-soak-start/`, `docs/research/soak.md` |
+| T19 (24 sa soak) | Rapor yazılırken ÇALIŞIYOR (ilk koşu, sonra kesildi); ikinci koşu GEÇTİ | `T19-soak-start/`, `docs/research/soak.md` |
 | Panel genel bakış (Pi ölçümleri) | GEÇTİ | `docs/admin/screens/pi-genel-bakis.html`, `panel-pi-truth.txt` |
 
 
@@ -86,8 +86,8 @@ düzeyinde gözlenmedi. Proton0 aday bulgusu yukarıda.
 ## T16/T18 — bench (H3, H2)
 
 Komut: `cargo xtask bench --profile remote --edge https://192.0.2.168:8443 --ca … --clients … --pi <USER>@192.0.2.168 --users bu01,…,bu51 --probe bprobe --reps 5 --warmup 1 --budget-secs 7200 --cells …`
-Maskeli veri hazır, yayını proje sahibinin kararına bağlı: `evidence/research/README.md`.
 (xtask `remote` profili → `tests/field` `field bench`). Plan sonuçlardan önce yazıldı: `bench/PLAN.md`.
+Maskeli veri hazır, yayını proje sahibinin kararına bağlı: `evidence/research/README.md`.
 Örnekleyici Pi'de tek ssh oturumunda 1 sn: edge CPU tik/RSS, /proc/stat, MemAvailable, mmcblk0, wlan0, `vcgencmd`, nft tcp/8443.
 
 | Hücre | n | başarı | bozuk | edge MB/tekrar medyan [ortalamanın %95 GA'sı] | aktarım ms medyan / p95 / en kötü | kontrol API ms p95 (örnek) | tekrar başına API p95 ms (örnek) | edge CPU p95 (%4 çekirdek) | edge RSS p95 MiB | sistem CPU p95 | sıcaklık max °C | kısıtlama örneği |
@@ -150,8 +150,9 @@ Plan 02:43:39Z'de yazıldı, ilk ölçüm 02:52:18Z'de başladı. Plan ve ham ve
 doğrulanamaz.
 
 - **Eklenen iki hücre.** Plan 10 MB × 25 P2P ve 1 GB × 1 P2P hücrelerini "baştan koşulmayacak" diye işaretlemişti. İkisi de ikinci
-  koşuda ölçüldü (04:16:53Z–04:21:48Z), yani ilk on hücrenin sonuçları oluştuktan sonra. Gerekçesi o gün kaydedilmedi. 10 MB × 25 P2P,
-  H3'teki API p95'ini kötüleştirdi (627 ms). İkisi de H2 hesabına girmez, çünkü TCP karşılıkları yoktur.
+  koşuda ölçüldü (04:16:53Z–04:21:48Z), yani ilk on hücrenin sonuçları oluştuktan sonra. Koşu kayıtlarında gerekçesi yazmıyor. 10 MB × 25 P2P,
+  H3'teki API p95'ini kötüleştirdi (627 ms). İkisi de H2 hesabında yok: 1 GB'ın TCP hücresi hiç koşulmadı, 10 MB × 25'in TCP hücresi ise
+  ilk koşuda, ayrı zamanda ölçüldü ve eşleştirilmedi.
 - **Sabit sıra.** Kılavuz hücre sırasının rastgele olmasını ister. Hücreler plandaki öncelik sırasıyla, bir kez ve arka arkaya koşuldu.
   Zamanla değişen etkiler (Wi-Fi, sıcaklık, Mac'teki başka işler) hücre farklarından ayrılamaz.
 
@@ -190,7 +191,7 @@ MemTotal 16 603 424 kB, 47,7 °C (`panel-pi-truth.txt`). HTML: `docs/admin/scree
 
 ## T19 — soak
 
-Bu rapor yazılırken ilk koşu sürüyordu (planlanan bitiş 2026-12-18T04:24:33Z). O koşu kesildi, ikinci koşu tamamlandı.
+Rapor yazıldığında durum: ÇALIŞIYOR (ilk koşu, planlanan bitiş 2026-12-18T04:24:33Z). O koşu kesildi, ikinci koşu tamamlandı.
 Sonuç ve sınırları: `docs/research/soak.md`.
 
 ## Hipotez kararları (kılavuz 11.2)
