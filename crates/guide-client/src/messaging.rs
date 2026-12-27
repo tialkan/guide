@@ -86,6 +86,7 @@ pub type Approvals = [(Uuid, String)];
 /// for exactly the listed fingerprint. All pending devices are returned together. A
 /// declined device is never silently dropped (the edge requires the exact set).
 pub fn check_devices(trust_path: &Path, devices: &[DirectoryEntry], me: &Me<'_>, approvals: &Approvals) -> Result<()> {
+    let _writing = TrustStore::writing();
     let mut store = TrustStore::load(trust_path)?;
     let (pending, changed) = examine(&mut store, devices, me, approvals, &|_| false)?;
     if changed {
@@ -301,6 +302,7 @@ pub async fn check_conversation<A: MessageApi>(
         }
     }
     let newcomer = |user: Uuid| user != me.user_id && known.as_ref().is_some_and(|k| !k.contains(&user));
+    let _trust = TrustStore::writing();
     let mut store = TrustStore::load(trust_path)?;
     let (pending, changed) = examine(&mut store, &devs.devices, me, approvals, &newcomer)?;
     if save {

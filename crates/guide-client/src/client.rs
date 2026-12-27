@@ -1026,8 +1026,7 @@ impl Guide {
         path: &Path,
         conversation: Option<Uuid>,
     ) -> Result<SendHandle> {
-        let tp = self.profile.trust_path();
-        TrustStore::load(&tp)?.check(&tp, to, trust)?;
+        TrustStore::confirm_in(&self.profile.trust_path(), &[to], trust)?;
         let size = spool::check_source(path)?;
         let file_name = path
             .file_name()
@@ -1650,7 +1649,7 @@ impl Guide {
             .sender_entry(h.sender_device_id, h.sender_user_id, h.sender_key_version)
             .await?;
         let path = self.profile.trust_path();
-        let mut store = TrustStore::load(&path)?;
+        let store = TrustStore::load(&path)?;
         let status = store.compare(entry.device_id, entry.user_id, &entry.fingerprint);
         let approved = approvals
             .iter()
@@ -1658,12 +1657,16 @@ impl Guide {
         match status {
             TrustStatus::Known => {}
             _ if approved => {
+                if !self.name_sender(&mut entry).await {
+                    entry.display_name.clear();
+                }
+                // Read again: the user may have confirmed something while the name was fetched.
+                let _writing = TrustStore::writing();
+                let mut store = TrustStore::load(&path)?;
                 // A file sealed under an older key must not take the place of a newer confirmed one.
                 let held = store.devices.get(&entry.device_id);
-                if held.is_none_or(|t| t.key_version <= entry.key_version) {
-                    if !self.name_sender(&mut entry).await {
-                        entry.display_name.clear();
-                    }
+                let older = held.is_some_and(|t| t.key_version > entry.key_version);
+                if !older && store.compare(entry.device_id, entry.user_id, &entry.fingerprint) != TrustStatus::Known {
                     store.confirm(&entry);
                     store.save(&path)?;
                 }
@@ -2630,6 +2633,8 @@ impl Guide {
             self.profile.journal_path(),
         ];
         files.extend(set_aside_copies(&self.profile.local_store_path()));
+        let _peers = forget_devices.then(Peers::writing);
+        let _trust = forget_devices.then(TrustStore::writing);
         if forget_devices {
             files.extend([self.profile.trust_path(), self.profile.peers_path()]);
         }

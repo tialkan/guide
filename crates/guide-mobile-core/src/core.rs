@@ -843,19 +843,11 @@ impl GuideCore {
                     })?;
                 confirmed.push(e);
             }
-            let path = g.profile.trust_path();
-            let mut store = TrustStore::load(&path)?;
-            for e in confirmed {
-                store.check(
-                    &path,
-                    e,
-                    TrustDecision {
-                        accept_new: true,
-                        accept_changed: true,
-                    },
-                )?;
-            }
-            Ok(())
+            let yes = TrustDecision {
+                accept_new: true,
+                accept_changed: true,
+            };
+            Ok(TrustStore::confirm_in(&g.profile.trust_path(), &confirmed, yes)?)
         })
         .await
     }

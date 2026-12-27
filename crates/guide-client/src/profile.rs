@@ -289,6 +289,20 @@ impl TrustStore {
         );
     }
 
+    /// Held from reading the file to writing it, and never while waiting for the network. Whoever
+    /// also needs `Peers::writing` takes that one first.
+    pub(crate) fn writing() -> std::sync::MutexGuard<'static, ()> {
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        WRITING.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// [`TrustStore::check`] for each of `devices`, on the file as it is now.
+    pub fn confirm_in(path: &Path, devices: &[&DirectoryEntry], d: TrustDecision) -> Result<()> {
+        let _writing = Self::writing();
+        let mut store = Self::load(path)?;
+        devices.iter().try_for_each(|e| store.check(path, e, d))
+    }
+
     /// TOFU: verify the directory fingerprint matches the keys, then require explicit
     /// confirmation for first use and for any change. Persists on acceptance.
     pub fn check(&mut self, path: &Path, e: &DirectoryEntry, d: TrustDecision) -> Result<()> {

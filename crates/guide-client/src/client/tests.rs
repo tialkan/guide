@@ -904,3 +904,56 @@ async fn a_certificate_is_installed_only_with_the_ca_that_signed_it() {
     e.guide.recover_renewal().await.unwrap();
     assert!(installed(&e) != before && !e.guide.renewal_pending().unwrap());
 }
+
+/// While the sender's name is being looked up, the user confirms other devices elsewhere in the app.
+#[tokio::test]
+async fn an_approval_keeps_the_confirmations_made_meanwhile() {
+    let e = Edge::new().await;
+    let h = e.f.env.body.header.clone();
+    let path = e.guide.profile.trust_path();
+    let yes = [(h.sender_device_id, key("sender").fingerprint())];
+    let carol = listed(Uuid::new_v4(), Uuid::new_v4(), &DeviceKeys::generate());
+    // The same device with the key that has replaced the one in the file.
+    let newer = DirectoryEntry {
+        key_version: 2,
+        ..listed(h.sender_user_id, h.sender_device_id, &DeviceKeys::generate())
+    };
+    for meanwhile in [carol, newer] {
+        let _ = std::fs::remove_file(&path);
+        let (p, m) = (path.clone(), meanwhile.clone());
+        e.react(move |line, _| {
+            if line == "GET /directory" {
+                let mut store = TrustStore::load(&p).unwrap();
+                store.confirm(&m);
+                store.save(&p).unwrap();
+            }
+            None
+        });
+        let (_, trust) = e.guide.check_sender(&h, &yes).await.unwrap();
+        assert_eq!(trust, SenderTrust::Known);
+        let store = TrustStore::load(&path).unwrap();
+        assert_eq!(store.status(&meanwhile), TrustStatus::Known);
+        assert!(store.devices.contains_key(&h.sender_device_id));
+    }
+}
+
+/// Two confirmations at the same moment, each reading the file before either writes it.
+#[test]
+fn confirmations_from_two_threads_are_both_kept() {
+    let path = crate::tests::tdir("trust").join("trust.json");
+    let both = TrustDecision {
+        accept_new: true,
+        accept_changed: true,
+    };
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..10 {
+                    let e = listed(Uuid::new_v4(), Uuid::new_v4(), &DeviceKeys::generate());
+                    TrustStore::confirm_in(&path, &[&e], both).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(TrustStore::load(&path).unwrap().devices.len(), 80);
+}
