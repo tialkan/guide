@@ -74,7 +74,7 @@ Panelde **Kullanıcılar → Yeni kullanıcı**: kullanıcı adı, görünen ad 
 ## 6. Cihazları kaydedin
 
 1. Her iki bilgisayara masaüstü uygulamasını kurun ([indirme sayfası](https://kurumici.com/indir/)) ve `ca.crt` dosyasını kopyalayın.
-2. Panelde **Cihazlar → Kayıt kodu üret**. Kod 15 dakika geçerlidir ve bir kez kullanılır.
+2. Panelde **Cihazlar → Kayıt kodu üret**. Kod 15 dakika geçerlidir (0.1.2 ve sonrasında 30 ya da 60 da seçilebilir) ve bir kez kullanılır.
 3. Uygulamada sunucu adresini (`https://192.168.1.50:9443`) ve `ca.crt` dosyasını seçin, kayıt kodunu, kullanıcı adını ve parolayı girin. Ekranda cihazın parmak izi görünür.
 4. Uygulamadaki parmak izini okuyun. Yönetici panelde **Cihazlar → Onay bekleyen cihazlar** bölümünde o cihazın satırına bu izi yazar ve **Eşleşiyorsa onayla** düğmesine basar.
    Panel izin yalnız kısaltılmış halini gösterir ve yazılanı kendisi karşılaştırır. Büyük ve küçük harf, tire ve alt çizgi önemlidir. Uygulama izi dörderli öbeklerle gösterir; 0.1.1 sunucusunda **boşluk bırakmadan** yazın.

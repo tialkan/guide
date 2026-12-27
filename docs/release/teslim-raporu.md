@@ -206,3 +206,9 @@ Bekleyenler:
 - **T19 GEÇTİ:** 24 saat, 1378/1378 aktarım SHA eşit, 24/24 yeniden başlatmada 160-211 ms'de hazır, RSS sabit (~51 MiB, sızıntı yok), en çok 57,6 °C, kısma yok. Ayrıntı: `docs/research/soak.md` (Koşu 2), kanıt `artifacts/runs/20261217T132053Z-soak2-pi5/`.
 - **Son sürüm Pi'de:** Kurulumda F-33 ve F-34 bulundu ve düzeltildi (bkz. `docs/security/findings.md`). Pi düzeltilmiş paketle çalışıyor; okundu bilgisi göçü (000700) uygulandı.
 - **Pi temizliği:** soak birimi ve `~/guide-field` (parola dosyaları dahil) silindi; `soaka`/`soakb` GUIDE kullanıcıları DISABLED. `/etc/sudoers.d/90-guide-kurulum` sahibin onayıyla 19.12.2026'da kaldırıldı; Pi'de artık parolasız sudo yok. Kalan: Pi Chromium'undaki yönetici sertifikası (sahibin isteğine bağlı).
+
+## Düzeltme notu (27.12.2026)
+
+- "Paketler" bölümündeki "Her pakette şunlar var" cümlesi eksiktir. v0.1.1'in `.deb`, `.msi` ve `.apk` dosyalarının **içinde** üçüncü taraf lisans metinleri ve SBOM yoktu. 0.1.2'den itibaren bu paketler `LICENSES.txt` taşır, SBOM ayrı dosyadır.
+- v0.1.1'in APK'sı hata ayıklamaya açık geliştirme derlemesidir; gerçek veriyle kullanılmaz.
+- H2 yalnız doğrudan yol kurulduğunda geçerlidir. Masaüstü alıcısı bugün doğrudan yolu kullanmaz.
