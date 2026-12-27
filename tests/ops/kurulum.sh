@@ -16,7 +16,7 @@ grep -aq 'backup:seal-archive' "$W/ham/bin/guide-edge" && YENI=evet || YENI=hay�
 ADIM=""
 adim() { ADIM="$1"; printf '\n### %s\n' "$1"; }
 tamam() { printf 'GEÇTİ  %s\n' "$*"; }
-hata() { printf 'KALDI  [%s] %s\n' "$ADIM" "$*" >&2; journalctl -u guide-edge -n 20 --no-pager >&2 || true; exit 1; }
+hata() { printf 'KALDI  [%s] %s\n' "$ADIM" "$*" >&2; journalctl -u guide-edge -u guide-backup -u "mnt*.mount" -n 30 --no-pager >&2 || true; exit 1; }
 bekle() { [ "$2" = "$3" ] && tamam "$1: $3" || hata "$1: beklenen '$2', gelen '$3'"; }
 kos() { local rc=0; "$@" || rc=$?; RC=$rc; }
 calisiyor() { systemctl is-active guide-edge.service || true; }
@@ -72,6 +72,12 @@ kos systemctl start guide-checkpoint.service; bekle "edge açıkken kontrol nokt
 kos systemctl start guide-disk-alarm.service; bekle "disk alarmı" 0 "$RC"
 
 adim "düğüm dışı yedek yalnız bağlı hedefe yazılır"
+# CI makinesinin fstab dosyasında olmayan bir disk için /mnt satırı bulunabilir. RequiresMountsFor üst dizinleri de
+# bekler, birim o yüzden başlamazdı.
+if grep -E "^[^#].*[[:space:]]/mnt[[:space:]]" /etc/fstab && ! mountpoint -q /mnt; then
+  sed -i -E "s|^([^#].*[[:space:]]/mnt[[:space:]].*)|# \1|" /etc/fstab; systemctl daemon-reload
+fi
+systemctl list-units --all --no-pager --no-legend "mnt*.mount" || true
 mkdir -p /mnt/guide-backup
 kos systemctl start guide-backup.service; [ "$RC" -ne 0 ] && tamam "bağlama yokken hata ($RC)" || hata "bağlama yokken yedek alındı"
 bekle "bağlanmamış dizin boş" 0 "$(find /mnt/guide-backup -type f | wc -l)"

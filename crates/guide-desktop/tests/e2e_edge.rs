@@ -266,12 +266,13 @@ async fn messages(alice: &Desk, bob: &Desk) -> Uuid {
     conv
 }
 
-/// The issuing CA of the lab lives 30 days, so a device certificate is due after 20.
+/// A device certificate lives 90 days and is due after 60. The issuing CA of the lab outlives it:
+/// an edge refuses a renewal that would end no later.
 async fn the_certificate_is_renewed_without_a_break(alice: &Desk) {
     let cert = alice.profile.cert_path();
     let first = std::fs::read(&cert).unwrap();
     alice.logout();
-    alice.w.send(Cmd::ClockOffset(21 * DAY));
+    alice.w.send(Cmd::ClockOffset(61 * DAY));
     assert_eq!(alice.step(), (Step::Login, false, true));
     alice.login();
     assert_ne!(std::fs::read(&cert).unwrap(), first, "yeni sertifika");
@@ -281,7 +282,7 @@ async fn the_certificate_is_renewed_without_a_break(alice: &Desk) {
 }
 
 async fn an_expired_device_enrolls_again(edge: &mut Edge, admin: &Admin, alice: &Desk, conv: Uuid) {
-    alice.w.send(Cmd::ClockOffset(60 * DAY));
+    alice.w.send(Cmd::ClockOffset(100 * DAY));
     assert_eq!(alice.step(), (Step::Login, true, true));
     alice.w.send(Cmd::ClockOffset(0));
     assert_eq!(alice.step(), (Step::Login, false, true));

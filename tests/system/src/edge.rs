@@ -221,7 +221,7 @@ impl Edge {
         Ok((code, text))
     }
 
-    fn ok(&mut self, args: &[&str], stdin: Option<&str>) -> R<String> {
+    pub fn ok(&mut self, args: &[&str], stdin: Option<&str>) -> R<String> {
         let (code, out) = self.command(args, stdin)?;
         if code != 0 {
             return Err(format!("guide-edge {} çıkış {code}: {out}", args.join(" ")));
@@ -237,7 +237,7 @@ impl Edge {
         let m2 = self.ok(&["migrate", "--force"], None)?;
         let ca = self.ca_dir().display().to_string();
         self.ok(&["pki:init", "--ca-dir", &ca, "--root"], None)?;
-        self.ok(&["pki:issue-intermediate", "--ca-dir", &ca, "--days", "30"], None)?;
+        self.ok(&["pki:issue-intermediate", "--ca-dir", &ca, "--days", "120"], None)?;
         let ac = self.admin_cert().display().to_string();
         self.ok(
             &[

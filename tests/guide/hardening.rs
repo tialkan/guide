@@ -1190,6 +1190,11 @@ fn no_dns_resolution_outside_configured_hosts() {
             "profile edge_url (https_only, no_proxy)",
         ),
         (
+            "guide-mobile-core/src/probe.rs",
+            "reqwest::Client::builder()",
+            "address typed in the setup wizard (https_only, no_proxy, no redirects)",
+        ),
+        (
             "src/services/ldap.rs",
             "LdapConnAsync::with_settings(settings, config.settings.url.trim())",
             "GUIDE_LDAP_URL",

@@ -596,7 +596,13 @@ fn has(l: &ChatMessages, text: &str) -> bool {
 }
 
 /// Without the edge the history stays readable, until the user signs out.
-async fn the_history_is_readable_without_the_edge(edge: &mut Edge, alice: &Phone, bob: Phone, root: &Path) {
+async fn the_history_is_readable_without_the_edge(
+    edge: &mut Edge,
+    admin: &Admin,
+    alice: &Phone,
+    bob: Phone,
+    root: &Path,
+) {
     let chat = alice.core.create_direct_chat(bob.me.user_id.clone()).await.unwrap();
     let conv = chat.conversation_id;
     alice
@@ -649,14 +655,19 @@ async fn the_history_is_readable_without_the_edge(edge: &mut Edge, alice: &Phone
     assert!(core.status().await.unwrap().user_id.is_some());
 
     // This network is not allowed: that ends nothing.
-    edge.extra_env
-        .push(("GUIDE_ALLOWED_CIDRS".into(), "10.99.0.0/16".into()));
-    edge.serve_args.push("--no-cleanup".into());
     edge.start().await.unwrap();
+    admin
+        .expect(
+            reqwest::Method::PATCH,
+            "/admin/settings",
+            Some(serde_json::json!({"expectedVersion": 1, "allowedCidrs": ["10.99.0.0/16"]})),
+            200,
+        )
+        .await
+        .unwrap();
     assert_eq!(code_of(core.restore_session().await.map(|_| ())), "address_not_allowed");
     edge.stop().unwrap();
-    edge.extra_env.pop();
-    edge.serve_args.pop();
+    edge.ok(&["admin:recover-network"], None).unwrap();
     edge.start().await.unwrap();
     assert!(core.restore_session().await.unwrap().is_some());
     assert!(!core.open_chat(conv.clone()).await.unwrap().stale);
@@ -697,14 +708,15 @@ async fn connection_scenario(root: &Path) {
     let bob = phone(&edge, &admin, root, "bob").await;
     the_probe_names_the_cause(&edge, &alice.core).await;
     an_interrupted_upload_goes_on(&mut edge, &alice, &bob, root).await;
-    the_history_is_readable_without_the_edge(&mut edge, &alice, bob, root).await;
+    the_history_is_readable_without_the_edge(&mut edge, &admin, &alice, bob, root).await;
 }
 
-/// The issuing CA of the lab lives 30 days, so a device certificate is due after 20.
+/// A device certificate lives 90 days and is due after 60. The issuing CA of the lab outlives it:
+/// an edge refuses a renewal that would end no later.
 async fn a_login_renews_the_certificate(alice: &Phone, cert: &Path) {
     const DAY: i64 = 24 * 3600;
     let first = std::fs::read(cert).unwrap();
-    alice.core.set_clock_offset(21 * DAY);
+    alice.core.set_clock_offset(77 * DAY);
     assert_eq!(
         alice.core.status().await.unwrap().cert_state,
         Some(CertState::ExpiringSoon)
