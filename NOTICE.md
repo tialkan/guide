@@ -9,10 +9,13 @@ SPDX: `EUPL-1.2`
 
 ## Üçüncü taraf bileşenler
 
-- **Rust bağımlılıkları:** Her paketle birlikte gelen `LICENSES/` dizininde (`THIRD-PARTY.md` ve
-  lisans metinleri) ve CycloneDX SBOM dosyasında (`SBOM/`) listelenir. Bunlar
-  `cargo xtask package:edge` ve `cargo xtask package:desktop` ile `dist/` altında üretilir ve
-  sürüm paketleriyle (GitHub Releases) dağıtılır. Her bağımlılık kendi lisansına tabidir.
+- **Rust bağımlılıkları:** Her bağımlılık kendi lisansına tabidir. Metinler paketin içindedir:
+  - `.tar.gz`, `.zip` ve `.dmg`: `LICENSES/` dizini (`THIRD-PARTY.md` ve lisans metinleri) ve
+    CycloneDX SBOM.
+  - `.deb`, `.msi` ve `.apk`: tek dosya `LICENSES.txt`. Bu paketlerin SBOM'u ayrı dosyadır (`SBOM/`).
+  - v0.1.0 ve v0.1.1'in `.deb`, `.msi` ve `.apk` dosyalarında bu metinler yoktu.
+
+  Dosyaları `cargo xtask package:edge`, `package:desktop` ve `package:android` üretir.
 - **UniFFI** (mobil bağlayıcı üreteci ve çalışma zamanı): Mozilla Public License 2.0 (MPL-2.0).
 - **Yazı tipleri:** Lato, Oswald ve Crimson Pro, SIL Open Font License 1.1 (OFL-1.1). Lisans
   metinleri yazı tipi dosyalarının yanındadır (`public/assets/fonts/OFL-*.txt`,

@@ -42,10 +42,15 @@ GUIDE bir **araştırma prototipidir**. Üretimde kullanıma hazır değildir.
 
 ## Nasıl çalışır
 
-- Dosya, alıcı çevrimiçiyse doğrudan (P2P), değilse edge üzerinden (TCP) gider. Alıcı
-  çevrimdışıysa dosya edge'de şifreli bekler (STORE).
+- Dosya edge üzerinden gider (TCP). Alıcı çevrimdışıysa edge'de şifreli bekler (STORE).
+- Doğrudan aktarım (P2P) bugün yalnız alıcı komut satırında otomatik kabulle dinliyorsa çalışır
+  (`guide watch --auto-accept`). Masaüstü alıcısı edge yolunu kullanır; mobilde ve Windows'ta P2P
+  kapalıdır ([docs/desktop/p2p.md](docs/desktop/p2p.md)).
 - Edge dosya içeriğini çözemez; şifreleme ve çözme uçlarda yapılır.
-- Alıcı dosyayı doğrulayıp imzalı makbuz gönderene kadar dosya "teslim edildi" sayılmaz.
+- Alıcı dosyayı doğrulayıp imzalı makbuz gönderene kadar dosya "teslim edildi" sayılmaz. Makbuzu
+  edge ve gönderenin istemcisi doğrular; doğrulanamayan makbuz ekranda ayrıca yazılır. Makbuz
+  hukuki bir inkâr edilemezlik iddiası taşımaz.
+- Mesaj geçmişi yalnız cihazlarda durur. Cihaz kaybolursa geçmiş sunucudan geri gelmez.
 - Bağlantılar TLS 1.3 ve karşılıklı sertifika doğrulaması kullanır; sertifikaları kurumun kendi
   CA'sı verir. Yönetici işlemleri imzalı bir denetim zincirine yazılır.
 
@@ -74,7 +79,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 
 ### Kaynaktan derlemek (macOS veya Linux)
 
-Önkoşullar: Rust 1.99 veya üstü (`rustup`), `curl`, `openssl`.
+Önkoşullar: `rustup` (derleyici sürümünü `rust-toolchain.toml` seçer: 1.100.1), `curl`, `openssl`.
 
 ```sh
 cargo xtask doctor                         # ortamı denetle
@@ -122,6 +127,7 @@ Tüm `cargo xtask` komutları (paketleme, kabul testleri, ölçüm, mobil derlem
 - Mimari kararlar: [docs/adr/](docs/adr/)
 - Kriptografi: [docs/crypto/](docs/crypto/)
 - Güvenlik bulguları: [docs/security/findings.md](docs/security/findings.md)
+- Kamu mevzuatı eşlemesi (hukuki görüş bekliyor): [docs/security/mevzuat-eslemesi.md](docs/security/mevzuat-eslemesi.md)
 - İşletim: [docs/ops/](docs/ops/)
 - Mobil: [docs/mobile/](docs/mobile/)
 - Saha ve araştırma: [docs/research/](docs/research/)
