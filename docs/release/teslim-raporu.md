@@ -33,23 +33,23 @@ Kanıt: `artifacts/release/verify-local.json`, `artifacts/release/verify-full.js
 - **Üretim (Pi):** `docs/ops/install.md`. Yönetici tarayıcı sertifikası: `docs/admin/browser-certificate.md`.
 - **Panel:** `https://<edge>:8443/admin`. Yönetici sertifikası ve parola gerekir.
 
-## Paketler (v0.1.1 sürümü, hepsi imzasız TEST PAKETİ)
+## Paketler (v0.1.2 sürümü, hepsi imzasız TEST PAKETİ)
 
 Sürüm sayfasındaki `SHA256SUMS.txt` ile doğrulanır. Aynı özetler geliştirme makinesinde `dist/SHA256SUMS` dosyasındadır.
 
 | Dosya | Platform | Boyut | SHA-256 |
 |---|---|---|---|
-| guide-edge_0.1.1_arm64.tar.gz | Pi 5, Raspberry Pi OS 64 bit, glibc ≥ 2.34 | 15,7 MB | cee145695d304bd5e9bcab8df4d483e569632b2416390cfe00c72634ac47be4f |
-| guide-edge_0.1.1_amd64.tar.gz | Linux x86_64 sunucu | 16,5 MB | 7b2408a03091c6ba269d8c57e683b3bc7d2766effa0b2f7ae8882034dd9d66b7 |
-| GUIDE_0.1.1_macos_arm64.dmg | macOS 11+, Apple silikon (ad-hoc imza) | 18,2 MB | 07169195a4d45f5f86e251e5830b98159dabae4e9195d44117d2007e382e3c15 |
-| GUIDE_0.1.1_macos_arm64.zip | aynı, zip | 16,7 MB | ca59fe316e4a24ca6e359e736c5dec79f4a91a17fca4067b0153438d9c98caf2 |
-| guide-desktop_0.1.1_amd64.deb | Debian/Ubuntu x64 | 19,4 MB | 9bd4635780399f5fab5d80aa7f3b6149433c5b32702cde70c9d6a5de54c58d40 |
-| GUIDE_0.1.1_linux_x86_64.tar.gz | Linux x64 | 19,7 MB | 911648c3cd3668b13b6dbf59dd0e624fa255251c3b8eed9e20ed3ae18d09db36 |
-| GUIDE_0.1.1_windows_x86_64.zip | Windows 10/11 x64 | 18,7 MB | 452514ae08ce9d5ae2997000d667eccadf44b9c7ef2fb88072bf1b0a9baae36f |
-| GUIDE_0.1.1_windows_x86_64.msi | Windows 10/11 x64 (wixl ile üretildi; Windows'ta kurulumu denenmedi) | 17,8 MB | 3f2f80c1a8aaaef7b55256d8e09df315dd27cc401491299b26896f73f3162c15 |
-| GUIDE_0.1.1_android_debug.apk (yalnız sürüm sayfasında) | Android 8+, deneme amaçlı debug derlemesi | 27,3 MB | e59ccd7723741400f7561ab6b048accf714fbf400db9f3d85c69324ef31a5163 |
+| guide-edge_0.1.2_arm64.tar.gz | Pi 5, Raspberry Pi OS 64 bit, glibc ≥ 2.34 | 16,0 MB | 461a78107b70e937518f411389e541b4c8b9ff8b87ef1116a8dd3de2d1cf315e |
+| guide-edge_0.1.2_amd64.tar.gz | Linux x86_64 sunucu | 16,8 MB | 99553871912b6e289840efbfde03a7e125e42f675a836c47b921c60b80d1aa11 |
+| GUIDE_0.1.2_macos_arm64.dmg | macOS 11+, Apple silikon (ad-hoc imza) | 19,6 MB | bfb051a61c101f4790d5108d01c485df21da05e0999265bebf0c740e64a21a07 |
+| GUIDE_0.1.2_macos_arm64.zip | aynı, zip | 18,2 MB | 3d2f92b8c6dfac710ebaa8fb9e5e452ce8a5fafbaa0130a3595b9e547eefef1d |
+| guide-desktop_0.1.2_amd64.deb | Debian/Ubuntu x64 | 22,3 MB | 3905105e209213caa472f54cfd54fcaceb33e7e7d052a1457e8b3ec4446123f8 |
+| GUIDE_0.1.2_linux_x86_64.tar.gz | Linux x64 | 22,5 MB | 764143ed8f53c6265a86914e228ad84b20ab73e0d1222b2f4454612f8576a869 |
+| GUIDE_0.1.2_windows_x86_64.zip | Windows 10/11 x64 | 19,9 MB | 1107ab97765adc8cc47e1f96caef734a0f1d1d9ad2c455eb307c53209407f17d |
+| GUIDE_0.1.2_windows_x86_64.msi | Windows 10/11 x64 (wixl ile üretildi; Windows'ta kurulumu denenmedi) | 19,1 MB | 72e388c06d96b0a5d42c76c35a4b9db8b9575309cbd0b345cac9acdfb4379361 |
+| GUIDE_0.1.2_android_deneme.apk (yalnız sürüm sayfasında) | Android 8+, sürüm derlemesi, geliştirme anahtarıyla imzalı | 26,3 MB | 01146cb172b2ed544d62ddbfa2020a55b2459c8fd9dc83dcb26494a985b21b21 |
 
-`shasum -c` ve içerik denetimi geçti. Paketler 23.12.2026'da derlendi. Paket özeti zaman damgaları yüzünden her derlemede değişir. 23.12.2026'da yayımlanan 0.1.1 arm64 paketi root'suz ayrı kurulumda denendi: v0.1.0'dan yükseltme (000800 göçü), bekleyen dosyanın teslimi, önceki kodla derlenmiş istemcinin yeni sunucuyla çalışması, mesaj, şifreli yedek ve geri yükleme geçti. v0.1.0 paketlerinin özetleri kendi sürüm sayfasındadır.
+`shasum -c` geçti. İçerik denetimi APK dışındaki paketlerde geçti; APK'da tek itiraz geliştirme anahtarıyla imzalı olmasıdır, bu bilinerek yayımlandı. SBOM dosyaları sürüm sayfasında ayrıca durur. Paketler 28.12.2026'da derlendi. Paket özeti zaman damgaları yüzünden her derlemede değişir. arm64 paketi Pi 5'te root'suz ayrı kurulumda denendi (`docs/release/v0.1.2.md`, "Testler"). Önceki sürümlerin özetleri kendi sürüm sayfalarındadır.
 
 Saha testleri (T04, T05, T13, T16–T18) eski bir edge derlemesiyle (`e3779e91…`) koşuldu ve bu paketlerle yinelenmedi.
 

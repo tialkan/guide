@@ -27,6 +27,8 @@ GUIDE bir **araştırma prototipidir**. Üretimde kullanıma hazır değildir.
 - Edge sunucusu gerçek bir Raspberry Pi 5 (16 GB, SD kart, Wi-Fi) üzerinde kurulum betiğiyle
   kuruldu, systemd altında çalıştırıldı ve yükseltildi; aynı yerel ağda uzak kayıt ve aktarım
   denendi.
+- v0.1.2 paketi aynı Pi'de ayrı bir deneme kurulumunda sınandı: v0.1.1'den yükseltme, şifreli yedek
+  ve geri yükleme geçti.
 - Aynı Pi üzerinde 24 saatlik dayanıklılık koşusu geçti: 1378 aktarımın tümü teslim edildi
   ([docs/research/soak.md](docs/research/soak.md)).
 - iOS simülatöründe ve Android emülatöründe kayıt, giriş, dosya gönderme ve alma denendi.
@@ -35,7 +37,7 @@ GUIDE bir **araştırma prototipidir**. Üretimde kullanıma hazır değildir.
 
 - Gerçek Windows ve Linux makinelerinde kurulum ve kaldırma.
 - Gerçek iOS ve Android cihazlar.
-- İki gerçek edge düğümü arasında geçiş, Pi üzerinde yedekten geri yükleme.
+- İki gerçek edge düğümü arasında geçiş.
 - Kılavuzun hedef donanımı (NVMe disk ve kablolu ağ).
 - Kurum pilotu.
 - Kod imzalama ve notarize.

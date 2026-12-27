@@ -102,6 +102,7 @@ Tarayıcıya eklenen yönetici sertifikasını ve `ca.crt` kökünü de silin. S
 | Tarih | Ortam | Sonuç |
 |---|---|---|
 | 19.12.2026 | Raspberry Pi 5, Raspberry Pi OS 64 bit, `guide-edge_0.1.0_arm64` (yayımlanan paket), root'suz kullanıcı, 9443 | 1-3. adımlar bu belgedeki komutlarla: kurulum 0,6 sn, hazır yanıtı 200 ve beş denetim true. 4. adımın `openssl pkcs12` komutu çalıştı. 5-7. adımlar aynı istemci çekirdeğini kullanan saha aracıyla (`tests/field`, `setup` ve `agent`): yönetici girişi, iki kullanıcı, iki cihaz kaydı (onay öncesi giriş reddedildi), 5 MB dosya kuyruk üzerinden gönderildi, alıcı kaydetti ve makbuz imzaladı, durum `RECEIPT`, SHA-256 eşit. 8. adım: süreç durdu, klasör silindi; Pi'deki üretim servisi etkilenmedi. |
+| 28.12.2026 | Raspberry Pi 5, Raspberry Pi OS 64 bit, `guide-edge_0.1.2_arm64`, root'suz kullanıcı, 9443 | 1-3. adımlar paketin içindeki betikle: kurulum 0,4 sn, hazır yanıtı 200 ve beş denetim true. 5-7. adımlar saha aracıyla: iki kullanıcı, iki cihaz, 5 MB dosya teslim edildi, makbuz imzalandı, SHA-256 eşit. 8. adım: süreç durdu, klasör silindi. 4. adım (tarayıcı) bu turda yapılmadı. |
 | 27.12.2026 | macOS arm64, bu kaynaktan derlenen ikili, `tests/ops/deneme.sh` | 1-3. adımlar: betik açılmış paketten çalıştı, bozuk paket reddedildi, sunucu yanıt verdi. |
 | — | x86_64 (`amd64` paketi) | Bu betikle çalıştırılmadı. |
 | — | Masaüstü uygulamasının arayüzüyle 5-7. adımlar | Bu turda arayüzden tıklanarak yapılmadı; aynı akış daha önce masaüstü ve mobil uygulamalarla Pi'deki sunucuya karşı denendi (`docs/research/`). |

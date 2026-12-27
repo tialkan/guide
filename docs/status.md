@@ -8,7 +8,7 @@
 | Site | https://kurumici.com yayında |
 | Yerel kabul | `evidence/runs/20261227T222002Z-local-1599`: 17 GEÇTİ, 4 KISMİ (T04, T05B, T12, T13), 0 BAŞARISIZ |
 | Sürüm doğrulama | `verify:release` yerel ve tam kapsamda sıfır dışı çıkar. Yerelde tek zorunlu eksik T13 paket yakalamasıdır; tam kapsamda imza, T14, hedef donanım ölçümü ve pilot da eksiktir |
-| Pi 5 | Tek düğüm, 16 GB, SD kart, Wi-Fi: `install.sh`, systemd ve yükseltme denendi; F-33/F-34 düzeltmeli paket ve 000700 göçü kurulu. PIDENEME Pi'deki kalıcı kurulum v0.1.0'dadır. NVMe ve ikinci düğüm denenmedi |
+| Pi 5 | Tek düğüm, 16 GB, SD kart, Wi-Fi: `install.sh`, systemd ve yükseltme denendi; F-33/F-34 düzeltmeli paket ve 000700 göçü kurulu. 28.12.2026'da 0.1.2 arm64 paketi root'suz ayrı kurulumda denendi: sıfırdan kurulum, v0.1.1'den yükseltme (000900 ve 001000 göçleri), bekleyen dosya ve mesajın teslimi, eski ve yeni istemcilerin birlikte çalışması, şifreli yedek ve geri yükleme geçti. Pi'deki kalıcı kurulum v0.1.0'dadır. NVMe ve ikinci düğüm denenmedi |
 | Dayanıklılık (T19) | GEÇTİ: 24 saat, 1378/1378 aktarım, 24/24 yeniden başlatma (`docs/research/soak.md`) |
 | Güvenlik bulguları | 67 bulgu: 64'ü düzeltildi, 3'ü kısmi (F-06, F-10 Orta; F-22 Düşük); açık Yüksek yok. F-35 ve sonrası v0.1.2 ile düzeltildi, v0.1.1'de yoktur (`docs/security/findings.md`) |
 | Mobil | iOS simülatöründe ve Android emülatöründe denendi; gerçek cihaz yok. Okundu bilgisi var; arka plan bağlantısı, QR kurulum, P2P ve anlık bildirim yok |
