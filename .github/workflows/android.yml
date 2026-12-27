@@ -30,11 +30,17 @@ jobs:
       - run: rustup target add aarch64-linux-android x86_64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo xtask mobile:android
-      - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:compileDebugAndroidTestKotlin
+      - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:compileDebugAndroidTestKotlin
         working-directory: mobile/android
       - run: cargo xtask audit:package --debug-apk mobile/android/app/build/outputs/apk/debug/app-debug.apk
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: guide-android-debug
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      # İmzasız sürüm derlemesi: imzalama yayımlayanın bilgisayarında yapılır, anahtar CI'a verilmez.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: guide-android-release-unsigned
+          path: mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
