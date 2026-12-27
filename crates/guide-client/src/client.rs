@@ -349,7 +349,7 @@ struct ShareOnDisk {
 /// What became of the message of a file share.
 enum ShareFate {
     /// The edge has it, so its transfers belong to a chat. With the local copy, if there is one.
-    Sent(Option<StoredMessage>),
+    Sent(Option<Box<StoredMessage>>),
     Unsent,
     Unknown,
 }
@@ -1205,7 +1205,7 @@ impl Guide {
             state.messages.values().find(names).cloned()
         };
         if let Some(m) = told(&state) {
-            return ShareFate::Sent(Some(m));
+            return ShareFate::Sent(Some(Box::new(m)));
         }
         let conv = match (share.conversation, &share.message) {
             (Some(_), None) => return ShareFate::Unsent,
@@ -1229,7 +1229,7 @@ impl Guide {
                 return ShareFate::Unknown;
             };
             return match told(&state) {
-                Some(m) => ShareFate::Sent(Some(m)),
+                Some(m) => ShareFate::Sent(Some(Box::new(m))),
                 None if whole && rows.iter().all(|r| state.messages.contains_key(&r.message_id)) => ShareFate::Unsent,
                 None => ShareFate::Unknown,
             };
@@ -1244,7 +1244,7 @@ impl Guide {
         // The edge's copy carries the time it arrived; it is gone once everyone has it.
         let _ = self.sync_conversation(conv).await;
         let stored = self.local_state().ok().and_then(|s| told(&s));
-        ShareFate::Sent(stored.or_else(|| self.restore_sent(sealed)))
+        ShareFate::Sent(stored.or_else(|| self.restore_sent(sealed)).map(Box::new))
     }
 
     /// Store a message of this device from its sealed copy.
@@ -3278,7 +3278,10 @@ impl Guide {
                     match self.share_fate(&marker.share).await {
                         ShareFate::Sent(Some(message)) => {
                             marker.finish();
-                            return Ok(SharedFile { message, missed });
+                            return Ok(SharedFile {
+                                message: *message,
+                                missed,
+                            });
                         }
                         ShareFate::Unsent if !answer_lost(&e) => {}
                         // It may still arrive: `close_cut_shares` settles it.
