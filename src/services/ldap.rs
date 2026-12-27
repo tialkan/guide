@@ -767,12 +767,16 @@ pub async fn test_connection() -> ApiResult<LdapTestResult> {
                 ok: true,
                 error_code: None,
                 elapsed_ms,
+                group_found: None,
+                member_count: None,
             }
         }
         Err(code) => LdapTestResult {
             ok: false,
             error_code: Some(code.into()),
             elapsed_ms,
+            group_found: None,
+            member_count: None,
         },
     })
 }

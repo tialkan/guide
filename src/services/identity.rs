@@ -854,6 +854,7 @@ impl DeviceRow {
             created_at: self.created_at,
             approved_at: self.approved_at,
             revoked_at: self.revoked_at,
+            cert_not_after: None,
         }
     }
 }
