@@ -1,0 +1,14 @@
+{% extends "panel::layouts.panel" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}{% from "panel::partials.ui" import icon, tag, empty %}
+<div class="page-head"><div><h1>{{ title }}</h1><p class="lead">Henüz bir şey değişmedi</p></div></div>
+<section class="panel" aria-labelledby="ozet"><h2 id="ozet">Kapatılacak kayıt</h2>
+<div class="table-wrap"><table><tbody>
+{% for r in rows %}<tr><th scope="row">{{ r.label }}</th><td>{{ r.value }}</td></tr>
+{% endfor %}</tbody></table></div></section>
+<div class="notice warn"><strong>{{ icon("warning") }}Bu işlem geri alınamaz</strong>{{ effect }}</div>
+<form class="form" method="POST" action="{{ action }}">{{ csrf_field() }}
+<input type="hidden" name="confirm" value="1">
+<div class="actions"><button type="submit" class="danger">{{ icon("reject") }}{{ button }}</button><a class="btn secondary" href="{{ back }}">Vazgeç</a></div>
+</form>
+{% endblock %}

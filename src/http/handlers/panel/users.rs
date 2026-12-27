@@ -69,6 +69,16 @@ pub fn status_label(status: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Folding for the search box only, never for identity or uniqueness: İ, I, ı and i are one letter,
+/// so "ismail" finds "İsmail" and "ADMIN" finds "admin".
+fn search_fold(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter(|c| *c != '\u{307}')
+        .map(|c| if c == 'ı' { 'i' } else { c })
+        .collect()
+}
+
 pub async fn index(Query(filter): Query<UserFilter>, request: Request) -> laravel::Result<Response> {
     let me = actor(&request)?;
     let q = filter.q.unwrap_or_default();
@@ -76,7 +86,7 @@ pub async fn index(Query(filter): Query<UserFilter>, request: Request) -> larave
         .status
         .filter(|s| ["ACTIVE", "LOCKED", "DISABLED"].contains(&s.as_str()))
         .unwrap_or_default();
-    let needle = q.to_lowercase();
+    let needle = search_fold(q.trim());
     let sources = sources().await?;
     let users = match identity::list_users().await {
         Ok(users) => users,
@@ -85,7 +95,7 @@ pub async fn index(Query(filter): Query<UserFilter>, request: Request) -> larave
     let total = users.len();
     let items: Vec<Value> = users
         .into_iter()
-        .filter(|u| needle.is_empty() || u.username.to_lowercase().contains(&needle) || u.display_name.to_lowercase().contains(&needle))
+        .filter(|u| needle.is_empty() || search_fold(&u.username).contains(&needle) || search_fold(&u.display_name).contains(&needle))
         .filter(|u| status.is_empty() || u.status == status)
         .map(|u| {
             let (label, tone) = status_label(&u.status);
@@ -205,6 +215,31 @@ pub async fn update_status(Params(id): Params<String>, request: Request) -> lara
             ),
         ),
         Ok(user) => back_ok(&request, "/admin/users", format!("{} kilidi açıldı.", user.username)),
+        Err(error) => back_err(&request, "/admin/users", &error),
+    }
+}
+
+#[laravel::input]
+struct PasswordForm {
+    password: Option<String>,
+}
+
+/// A directory account is refused by the service: its password lives in the directory.
+pub async fn update_password(Params(id): Params<String>, request: Request) -> laravel::Result<Response> {
+    let form: PasswordForm = request.parse()?;
+    let patch = UserPatch {
+        password: Some(form.password.unwrap_or_default()),
+        ..Default::default()
+    };
+    match identity::update_user(&actor(&request)?, &id, patch).await {
+        Ok(user) => back_ok(
+            &request,
+            "/admin/users",
+            format!(
+                "{} parolası değişti; açık oturumları kapatıldı. Yeni parolayı kullanıcıya ayrı kanaldan iletin.",
+                user.username
+            ),
+        ),
         Err(error) => back_err(&request, "/admin/users", &error),
     }
 }
