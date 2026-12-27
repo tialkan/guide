@@ -799,6 +799,22 @@ async fn a_revoked_phone_enrolls_again(edge: &mut Edge, admin: &Admin, alice: &P
     assert!(has(&core.open_chat(conv).await.unwrap(), "eski telefon"));
 }
 
+/// The user signs out while a login is still under way: the later wish counts.
+async fn a_logout_during_a_login_wins(alice: &Phone) {
+    let core = &alice.core;
+    core.logout().await.unwrap();
+    let out = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        core.logout().await
+    };
+    let (_, out) = tokio::join!(core.login("alice".into(), alice.password.clone()), out);
+    out.unwrap();
+    assert!(!core.status().await.unwrap().logged_in);
+    assert!(matches!(core.chats().await, Err(CoreError::NotLoggedIn)));
+    core.login("alice".into(), alice.password.clone()).await.unwrap();
+    assert!(core.status().await.unwrap().logged_in);
+}
+
 async fn enrollment_scenario(root: &Path) {
     let mut edge = Edge::new(root).unwrap();
     edge.setup().unwrap();
@@ -808,6 +824,7 @@ async fn enrollment_scenario(root: &Path) {
     let bob = phone(&edge, &admin, root, "bob").await;
     let cert = root.join("phones/profiles/alice/device.crt.pem");
     a_login_renews_the_certificate(&alice, &cert).await;
+    a_logout_during_a_login_wins(&alice).await;
     a_revoked_phone_enrolls_again(&mut edge, &admin, &alice, &bob).await;
     edge.stop().unwrap();
 }

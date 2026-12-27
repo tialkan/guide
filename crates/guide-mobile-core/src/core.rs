@@ -214,10 +214,11 @@ impl Inner {
         vec![watch, resume]
     }
 
-    async fn go_live(self: &Arc<Self>, g: Guide) -> Arc<Guide> {
+    /// `s` is the held session lock: a `logout` that waits for it must find the new session.
+    async fn go_live(self: &Arc<Self>, s: &mut Session, g: Guide) -> Arc<Guide> {
         let g = Arc::new(g);
         let tasks = self.start_background(&g);
-        let old = std::mem::replace(&mut *self.session.lock().await, Session::Live(g.clone(), tasks));
+        let old = std::mem::replace(s, Session::Live(g.clone(), tasks));
         end(old);
         *self.offline.lock().await = None;
         g
@@ -664,8 +665,7 @@ impl GuideCore {
             };
             match g.login(username.trim(), &password).await {
                 Ok(me) => {
-                    drop(s);
-                    i.go_live(g).await;
+                    i.go_live(&mut s, g).await;
                     Ok(me.into())
                 }
                 Err(e) => {
@@ -711,7 +711,9 @@ impl GuideCore {
             let signed_out = i.signed_out.load(Ordering::SeqCst);
             let mut g = i.open().await?;
             let r = g.whoami().await;
+            let mut s = i.session.lock().await;
             if i.signed_out.load(Ordering::SeqCst) != signed_out {
+                drop(s);
                 // The user signed out meanwhile; the token may have been renewed and stored since.
                 let _ = tokio::time::timeout(LOGOUT_WAIT, g.logout()).await;
                 i.store.delete(ITEM_REFRESH)?;
@@ -719,7 +721,7 @@ impl GuideCore {
             }
             match r {
                 Ok(me) => {
-                    i.go_live(g).await;
+                    i.go_live(&mut s, g).await;
                     Ok(Some(me.into()))
                 }
                 Err(e) if e.ends_session() => Ok(None),
