@@ -1058,3 +1058,74 @@ async fn the_list_of_chats_does_not_erase_who_was_known() {
             .chosen(conv, carol.user_id)
     );
 }
+
+/// A first try with a spent code gives up the old keys, not the history or whose it is.
+#[tokio::test]
+async fn the_history_stays_with_its_user_through_every_enrollment() {
+    let mut e = Edge::new().await;
+    e.guide.config.username = Some("bob".into());
+    e.guide.profile.save_config(&e.guide.config).unwrap();
+    let sent = || TransferMeta::new(Uuid::new_v4(), LocalDirection::Out, "a".into(), now_rfc3339());
+    e.guide.record_transfer(sent()).unwrap();
+    let keys = |e: &Edge| e.guide.store.get(ITEM_DEVICE_KEYS).unwrap().map(|k| k.to_vec());
+    let before = keys(&e);
+    let r = e.guide.reenroll("K", "mehmet", "p", "pc").await;
+    assert_eq!(r.unwrap_err().code(), "OTHER_USER");
+    assert!(before.is_some() && keys(&e) == before);
+
+    const ASK: &str = "POST /devices/challenge";
+    let asked = |e: &Edge| e.seen.lock().unwrap().iter().filter(|l| l.starts_with(ASK)).count();
+    assert_eq!(
+        e.guide.reenroll("K", "bob", "p", "pc").await.unwrap_err().code(),
+        "not_found"
+    );
+    let n = asked(&e);
+    assert!(n > 0 && keys(&e) != before);
+    // As after a restart of the program.
+    e.guide.config = e.guide.profile.load_config().unwrap();
+    assert_eq!(
+        e.guide.enroll_csr("K2", "mehmet", "p", "pc").await.unwrap_err().code(),
+        "OTHER_USER"
+    );
+    std::fs::copy(e.f.root.join("ca.pem"), e.guide.profile.cert_path()).unwrap();
+    assert_eq!(
+        e.guide.enroll("K2", "mehmet", "p", "pc").await.unwrap_err().code(),
+        "OTHER_USER"
+    );
+    assert_eq!(asked(&e), n);
+    // The same person tries again with a new code; another one after the history is erased.
+    assert_eq!(
+        e.guide.enroll_csr("K2", " Bob", "p", "pc").await.unwrap_err().code(),
+        "not_found"
+    );
+    e.guide.wipe_local_messages(false).await.unwrap();
+    assert_eq!(
+        e.guide.enroll_csr("K2", "mehmet", "p", "pc").await.unwrap_err().code(),
+        "not_found"
+    );
+}
+
+/// The profile does not know a user name (an early version did not keep it), only the user's id.
+#[tokio::test]
+async fn a_login_as_someone_else_does_not_open_the_history() {
+    let mut e = Edge::new().await;
+    let old = e.guide.config.user_id;
+    let pair = json!({"accessToken": "b", "refreshToken": "N", "accessExpiresAt": "2099-01-01T00:00:00Z", "refreshExpiresAt": "2099-01-01T00:00:00Z"});
+    e.on("POST /auth/login", 200, pair);
+    e.on("POST /auth/logout", 204, json!(null));
+    let other = Uuid::new_v4();
+    let me = json!({"userId": other, "username": "mehmet", "displayName": "Mehmet", "roles": [], "deviceId": e.f.rdev});
+    e.on("GET /me", 200, me);
+    let meta = TransferMeta::new(Uuid::new_v4(), LocalDirection::Out, "a".into(), now_rfc3339());
+    e.guide.record_transfer(meta).unwrap();
+    let r = e.guide.login("mehmet", "p").await;
+    assert_eq!(r.unwrap_err().code(), "OTHER_USER");
+    assert!(e.asked("POST /auth/logout"));
+    assert!(e.guide.store.get(ITEM_REFRESH).unwrap().is_none());
+    let kept = e.guide.profile.load_config().unwrap();
+    assert_eq!((kept.user_id, kept.username, e.guide.config.user_id), (old, None, old));
+    // Nothing is left to protect.
+    e.guide.wipe_local_messages(false).await.unwrap();
+    e.guide.login("mehmet", "p").await.unwrap();
+    assert_eq!(e.guide.config.user_id, Some(other));
+}

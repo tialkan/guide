@@ -140,12 +140,9 @@ impl Inner {
 
     /// The history of one user is not opened to another who enrolls on the same phone.
     fn same_user(&self, username: &str) -> Result<(), CoreError> {
-        let Some(old) = self.profile.load_config()?.username else {
+        let Some(old) = self.profile.other_user(username)? else {
             return Ok(());
         };
-        if old.to_lowercase() == username.trim().to_lowercase() || !self.profile.local_store_path().exists() {
-            return Ok(());
-        }
         Err(CoreError::Failed {
             code: "OTHER_USER".into(),
             message: format!("bu telefonda {old} kullanıcısının mesajları duruyor"),

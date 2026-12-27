@@ -859,7 +859,8 @@ impl Guide {
     /// pending renewal are discarded with its device keys, and new ones are generated: what was
     /// sealed to the revoked device is not served to the new one, and the local history has its
     /// own key (`local-store-key`), which stays. Continue with [`Guide::wait_enrollment`] as for a first
-    /// enrollment; the administrator compares the new key fingerprint.
+    /// enrollment; the administrator compares the new key fingerprint. After a refusal
+    /// [`Guide::enroll_csr`] tries again with a new code.
     pub async fn reenroll(
         &mut self,
         code: &str,
@@ -867,6 +868,7 @@ impl Guide {
         password: &str,
         device_name: &str,
     ) -> Result<EnrollResult> {
+        self.same_user(username)?;
         for item in [
             ITEM_DEVICE_KEYS,
             ITEM_DEVICE_KEYS_PREVIOUS,
@@ -894,6 +896,14 @@ impl Guide {
         self.enroll_csr(code, username, password, device_name).await
     }
 
+    /// Every enrollment asks this first, also the one after a failed [`Guide::reenroll`].
+    fn same_user(&self, username: &str) -> Result<()> {
+        match self.profile.other_user(username)? {
+            None => Ok(()),
+            name => Err(ClientError::OtherUser { name }),
+        }
+    }
+
     async fn enroll_bound(
         &mut self,
         code: &str,
@@ -903,6 +913,7 @@ impl Guide {
         bound_fp: &str,
         csr: Option<String>,
     ) -> Result<serde_json::Value> {
+        self.same_user(username)?;
         let keys = self.ensure_device_keys().await?;
         let ch = self.api.challenge().await?;
         let sig = keys.sign(&guide_crypto::enroll_challenge_bytes(&ch.challenge, bound_fp)?);
@@ -947,17 +958,28 @@ impl Guide {
         if matches!(self.renew_if_due().await, Ok(true)) {
             self.api.login(username, password).await?;
         }
-        self.config.username = Some(username.into());
-        self.whoami().await
+        let before = self.config.username.replace(username.into());
+        let me = self.whoami().await;
+        if let Err(ClientError::OtherUser { .. }) = me {
+            self.config.username = before;
+        }
+        me
     }
 
     pub async fn logout(&self) -> Result<()> {
         self.api.logout().await
     }
 
-    /// `GET /me`; also records user/device ids in config.json.
+    /// `GET /me`; also records user/device ids in config.json. A session of someone else than the
+    /// user whose messages are here is ended.
     pub async fn whoami(&mut self) -> Result<MeView> {
         let me = self.api.me().await?;
+        let other = self.config.user_id.is_some_and(|u| u != me.user_id);
+        if other && self.profile.local_store_path().exists() {
+            let _ = self.api.logout().await;
+            let name = self.profile.load_config()?.username;
+            return Err(ClientError::OtherUser { name });
+        }
         let changed = self.config.user_id != Some(me.user_id)
             || (me.device_id.is_some() && self.config.device_id != me.device_id);
         self.config.user_id = Some(me.user_id);

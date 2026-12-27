@@ -99,6 +99,9 @@ pub enum ClientError {
     /// The enrollment request went out and its answer never arrived: the code may be spent.
     #[error("kayıt isteğinin yanıtı alınamadı: {0}")]
     EnrollmentUnconfirmed(String),
+    /// The messages of another user are on this device (`Profile::other_user`).
+    #[error("bu cihazda {} mesajları duruyor", owner(.name))]
+    OtherUser { name: Option<String> },
     #[error("bu profil başka bir GUIDE sürecinde açık")]
     ProfileInUse,
     #[error("cihaz yönetici onayı bekliyor")]
@@ -113,6 +116,13 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+}
+
+fn owner(name: &Option<String>) -> String {
+    match name {
+        Some(n) => format!("{n} kullanıcısının"),
+        None => "başka bir kullanıcının".into(),
+    }
 }
 
 impl ClientError {
@@ -253,6 +263,9 @@ impl ClientError {
             Self::EnrollmentUnconfirmed(_) => {
                 "Kayıt kodu kullanılmış olabilir. Yöneticinizden yeni kod isteyin ve kaydı yeni kodla yapın. Bu cihaz için onay bekleyen yarım bir kayıt varsa yöneticiniz onu reddetsin."
             }
+            Self::OtherUser { .. } => {
+                "Aynı kullanıcı adıyla devam edin ya da kendinize ayrı bir profil açın (`guide --profile <ad> init`)."
+            }
             Self::ProfileInUse => {
                 "Bu profili kullanan masaüstü uygulamasını ya da diğer `guide` komutunu (ör. `guide watch`) kapatıp yeniden deneyin."
             }
@@ -291,6 +304,7 @@ impl ClientError {
             Self::SenderKeyChanged(_) => {
                 "Gönderenin parmak izi değişti, dosya kaydedilmedi. Gelen dosyayı yeniden kabul edip yeni parmak izini onaylayabilirsiniz."
             }
+            Self::OtherUser { .. } => "Aynı kullanıcı adıyla devam edin ya da önce bu mesajları silin.",
             Self::ProfileInUse => {
                 "Bu profili kullanan diğer GUIDE penceresini ya da komut satırı aracını kapatın; uygulama kendiliğinden devam eder."
             }
@@ -324,6 +338,7 @@ impl ClientError {
             Self::UnsupportedVersion => "UNSUPPORTED_VERSION".into(),
             Self::LocalKeyVersion { .. } => "LOCAL_KEY_VERSION".into(),
             Self::EnrollmentUnconfirmed(_) => "ENROLLMENT_UNCONFIRMED".into(),
+            Self::OtherUser { .. } => "OTHER_USER".into(),
             Self::ProfileInUse => "PROFILE_IN_USE".into(),
             Self::DevicePending { .. } => "DEVICE_PENDING".into(),
             Self::Crypto(_) => "VERIFY_FAILED".into(),
@@ -463,6 +478,7 @@ mod tests {
             ClientError::UnsupportedVersion,
             ClientError::LocalKeyVersion { wanted: 2, held: 1 },
             ClientError::EnrollmentUnconfirmed("x".into()),
+            ClientError::OtherUser { name: None },
             ClientError::ProfileInUse,
             ClientError::Crypto(guide_crypto::CryptoError::Decrypt),
             ClientError::State("x".into()),

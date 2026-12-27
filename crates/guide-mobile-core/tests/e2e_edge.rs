@@ -800,6 +800,8 @@ async fn a_revoked_phone_enrolls_again(edge: &mut Edge, admin: &Admin, alice: &P
     assert_eq!((st.step, st.device_id), (SetupStep::Enroll, None));
     assert_eq!(core.poll_enrollment().await.unwrap(), EnrollmentPoll::NotPending);
     assert!(core.cancel_enrollment().await.is_err());
+    let as_other = core.enroll("kod".into(), "mehmet".into(), "parola".into(), "yeni".into());
+    assert_eq!(code_of(as_other.await), "OTHER_USER");
     let code = admin.enrollment_code(&alice.user_id).await.unwrap();
     let info = core
         .enroll(code, "alice".into(), alice.password.clone(), "yeni".into())
