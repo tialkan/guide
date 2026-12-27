@@ -826,3 +826,52 @@ async fn pending_pages_with_an_optional_cursor(app: Application) {
     .unwrap();
     assert_eq!(delivered, Some(0), "reading the queue delivers nothing");
 }
+
+/// Nobody could read a message whose other members have no active device: it is refused instead of
+/// counting as delivered to the sender's own device.
+#[laravel::test(app = node)]
+async fn a_message_nobody_else_could_receive_is_refused(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob, carol) = (
+        world.member("alice").await,
+        world.member("bob").await,
+        world.member("carol").await,
+    );
+    let _second = second_device(&world, &alice).await;
+    let (_, direct) = conversation(&alice, "DIRECT", &[&bob], None).await;
+    let (_, group) = conversation(&alice, "GROUP", &[&bob, &carol], Some("Ekip")).await;
+    let send = async |id: Uuid| {
+        let set = devices(&alice, id).await;
+        let sealed = seal(&alice, id, set.version, &set, "merhaba");
+        let response = post(&alice, &sealed).await;
+        (response.status, response.code(), sealed)
+    };
+    let (status, _, before) = send(direct.conversation_id).await;
+    assert_eq!(status, 201);
+    let revoke = async |member: &Member| {
+        world
+            .admin
+            .patch(
+                &format!("/api/v1/admin/devices/{}", member.device_id),
+                json!({"action": "revoke"}),
+            )
+            .await
+            .expect(200);
+    };
+
+    revoke(&bob).await;
+    let (status, code, _) = send(direct.conversation_id).await;
+    assert_eq!((status, code.as_str()), (409, "recipient_without_device"));
+    // Carol still reads the group.
+    assert_eq!(send(group.conversation_id).await.0, 201);
+    revoke(&carol).await;
+    let (status, code, _) = send(group.conversation_id).await;
+    assert_eq!((status, code.as_str()), (409, "recipient_without_device"));
+    let stored = laravel::db::query!("SELECT COUNT(*) FROM messages")
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(2));
+    // A repeat of a message stored earlier still gets its answer.
+    post(&alice, &before).await.expect(200);
+}

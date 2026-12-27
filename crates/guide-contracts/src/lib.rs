@@ -670,7 +670,8 @@ pub mod message_api {
     pub const DEVICES: &str = "/conversations/{id}/devices";
     /// POST SealedMessage → 201 MessageView (same messageId + same body → 200 same view; different body → 409).
     /// 409 `conversation_version` if header.conversationVersion is stale; 409 `recipients_mismatch` if the
-    /// recipient set differs from ConversationDevices; 422 on hash/signature failure; 403 if sender device ≠ session device.
+    /// recipient set differs from ConversationDevices; 409 `recipient_without_device` if no other member
+    /// has an active device (nobody could read it); 422 on hash/signature failure; 403 if sender device ≠ session device.
     /// GET ?after=&limit= → MessagePage (only messages wrapped to the caller's device, oldest first).
     pub const MESSAGES: &str = "/conversations/{id}/messages";
     /// GET → Vec<MessageView>: undelivered messages for the caller's device across conversations,
