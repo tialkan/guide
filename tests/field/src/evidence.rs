@@ -195,4 +195,43 @@ mod tests {
         std::fs::remove_file(&f).unwrap();
         assert!(r.unwrap_err().contains("/home/"));
     }
+
+    /// Every product cell of the comparison names a listed source or says "belirsiz".
+    #[test]
+    fn comparison_cells_are_sourced_or_unclear() {
+        let doc = include_str!("../../../docs/research/karsilastirma.md");
+        let section = |name: &str| {
+            let body = doc.split(name).nth(1).unwrap();
+            body.split("\n## ").next().unwrap().to_owned()
+        };
+        let rows = |s: &str| -> Vec<Vec<String>> {
+            s.lines()
+                .filter(|l| l.starts_with("| "))
+                .skip(1)
+                .map(|l| l.trim_matches('|').split('|').map(|c| c.trim().to_owned()).collect())
+                .collect()
+        };
+        let sources = rows(&section("## Kaynaklar\n"));
+        for s in &sources {
+            assert!(
+                s.len() == 3 && s[1].contains("](") && !s[2].is_empty(),
+                "eksik kaynak: {s:?}"
+            );
+        }
+        let table = rows(&section("## Tablo\n"));
+        assert_eq!(table.len(), 9);
+        for row in &table {
+            assert_eq!(row.len(), 7, "{}", row[0]);
+            for cell in &row[1..] {
+                assert!(
+                    cell.contains('[') || cell.contains("belirsiz"),
+                    "{}: kaynaksız hücre: {cell}",
+                    row[0]
+                );
+                for id in cell.split('[').skip(1).filter_map(|x| x.split(']').next()) {
+                    assert!(sources.iter().any(|s| s[0] == id), "{}: {id} kaynaklarda yok", row[0]);
+                }
+            }
+        }
+    }
 }
