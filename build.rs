@@ -5,6 +5,23 @@ fn main() {
     println!("cargo::rerun-if-changed=database/schema");
     println!("cargo::rerun-if-changed=public");
     embed_public_assets();
+    list_migrations();
+}
+
+/// Names of the migrations compiled in, for the `serve` start check (the framework keeps its own
+/// list private).
+fn list_migrations() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("database/migrations");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+        .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    let target = Path::new(&std::env::var("OUT_DIR").unwrap()).join("migration_names.rs");
+    std::fs::write(target, format!("&{names:?}")).unwrap();
 }
 
 /// Embed `public/` into the binary (ADR 0007), so `/assets/*` works whatever the working

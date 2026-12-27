@@ -1,7 +1,7 @@
 use laravel::Application;
 use laravel::console::{Console, clap};
 
-use crate::config::guide::Guide;
+use crate::config::guide::{Guide, is_strict};
 use crate::services::support::TEST_CLOCK_ENV;
 use crate::transfers::cleanup;
 
@@ -24,10 +24,7 @@ impl Serve {
     async fn handle(self, app: &Application, console: &mut Console) -> laravel::Result<u8> {
         let guide = Guide::current();
         if std::env::var_os(TEST_CLOCK_ENV).is_some() {
-            if !crate::services::support::test_clock_permitted(
-                cfg!(feature = "test-clock"),
-                laravel::config().app.env.is_production(),
-            ) {
+            if !crate::services::support::test_clock_permitted(cfg!(feature = "test-clock"), is_strict()) {
                 console.error(format!(
                     "{TEST_CLOCK_ENV} bu derlemede desteklenmiyor (test-clock özelliği yok veya üretim ortamı)."
                 ));
@@ -37,6 +34,17 @@ impl Serve {
                 "TEST SAATİ ETKİN ({TEST_CLOCK_ENV}). Bu süreç üretimde kullanılamaz."
             ));
         }
+        if is_strict() {
+            let app = &laravel::config().app;
+            if app.debug {
+                console.error("APP_DEBUG=true yalnız APP_ENV=local ya da testing ile çalışır: hata sayfası dosya yollarını ve sorguları gösterir. APP_DEBUG=false yapın.");
+                return Ok(1);
+            }
+            if laravel::crypt::Encrypter::from_config(app).is_err() {
+                console.error("APP_KEY boş ya da geçersiz; yönetim paneli onsuz açılmaz. Beklenen biçim: base64:<32 rastgele bayt>. APP_PREVIOUS_KEYS doluysa onu da denetleyin.");
+                return Ok(1);
+            }
+        }
         if let Err(error) = guide.cidrs() {
             console.error(error);
             return Ok(1);
@@ -45,11 +53,11 @@ impl Serve {
             console.error(format!("Denetim anahtarı okunamadı: {error}"));
             return Ok(1);
         }
-        if laravel::config().app.env.is_production() && guide.audit_key.as_deref().is_none_or(str::is_empty) {
+        if is_strict() && guide.audit_key.as_deref().is_none_or(str::is_empty) {
             console.error("Üretimde GUIDE_AUDIT_KEY (veri dizini dışında, ayrı yetkili bir yol) zorunlu.");
             return Ok(1);
         }
-        if laravel::config().app.env.is_production()
+        if is_strict()
             && guide.issuing_ca_key.as_deref().is_some_and(|k| {
                 let key = std::path::Path::new(k);
                 let key = std::fs::canonicalize(key).unwrap_or(key.to_path_buf());
@@ -58,6 +66,16 @@ impl Serve {
             })
         {
             console.error("GUIDE_ISSUING_CA_KEY edge veri dizininin dışında olmalı (ADR 0005).");
+            return Ok(1);
+        }
+        // Extra migrations are fine: a rollback to the previous package starts on the newer schema.
+        let pending = crate::app::pending_migrations().await?;
+        if !pending.is_empty() {
+            console.error(format!(
+                "Veritabanında {} göç eksik ({}). Önce `migrate --force` çalıştırın.",
+                pending.len(),
+                pending.join(", ")
+            ));
             return Ok(1);
         }
         let (cert, key, ca) = guide.tls_paths();

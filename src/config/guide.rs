@@ -1,6 +1,13 @@
 use std::path::PathBuf;
 
 use laravel::config::Section;
+use laravel::config::app::Environment;
+
+/// Every environment except `local` and `testing` runs with the production checks: `Production`,
+/// `prod` or `staging` is a misspelling or a copy of production, never a reason to drop them.
+pub fn is_strict() -> bool {
+    !matches!(laravel::config().app.env, Environment::Local | Environment::Testing)
+}
 
 /// GUIDE edge settings read from the environment.
 #[derive(Debug, Clone, Section)]
@@ -21,6 +28,14 @@ pub struct Guide {
     /// Comma separated CIDRs allowed to reach the API (empty = any).
     #[env("GUIDE_ALLOWED_CIDRS")]
     pub allowed_cidrs: Option<String>,
+    /// Simultaneous HTTPS connections, 64..=20000 (default 512). One eighth is the most that
+    /// clients without a certificate may hold; an open WebSocket does not count.
+    #[env("GUIDE_MAX_CONNECTIONS")]
+    pub max_connections: Option<u64>,
+    /// Connections one address may hold without a client certificate (default 32). Devices with
+    /// a certificate are never limited by address, so an institution behind NAT is not cut off.
+    #[env("GUIDE_MAX_ANONYMOUS_PER_IP")]
+    pub max_anonymous_per_ip: Option<u64>,
     /// Node identifier written into audit events.
     #[env("GUIDE_NODE_ID")]
     pub node_id: Option<String>,
@@ -28,14 +43,14 @@ pub struct Guide {
     #[env("GUIDE_MIN_FREE_PERCENT")]
     pub min_free_percent: Option<u64>,
     /// Audit signing key file, kept outside the data directory under a separate owner (F-07).
-    /// Unset: `<data_dir>/keys/audit.key` (development only; `serve` refuses in production).
+    /// Unset: `<data_dir>/keys/audit.key` (`local` and `testing` only; `serve` refuses elsewhere).
     #[env("GUIDE_AUDIT_KEY")]
     pub audit_key: Option<String>,
     /// JWT issuer/audience.
     #[env("GUIDE_ISSUER")]
     pub issuer: Option<String>,
     /// ADR 0005: issuing CA chain (issuing CA, then root) and its key (0600, outside the data
-    /// directory). Unset: `<data_dir>/keys/issuing-ca.{crt,key}` outside production only.
+    /// directory). Unset: `<data_dir>/keys/issuing-ca.{crt,key}` in `local` and `testing` only.
     #[env("GUIDE_ISSUING_CA_CERT")]
     pub issuing_ca_cert: Option<String>,
     #[env("GUIDE_ISSUING_CA_KEY")]
@@ -72,7 +87,7 @@ impl Guide {
     pub fn data_dir(&self) -> PathBuf {
         match &self.data_dir {
             Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ if laravel::config().app.env.is_production() => PathBuf::from("/var/lib/guide"),
+            _ if is_strict() => PathBuf::from("/var/lib/guide"),
             _ => PathBuf::from("storage/guide"),
         }
     }
@@ -114,13 +129,17 @@ impl Guide {
             .collect()
     }
 
+    pub fn max_connections(&self) -> usize {
+        self.max_connections.unwrap_or(512).clamp(64, 20_000) as usize
+    }
+
+    pub fn max_anonymous_per_ip(&self) -> usize {
+        self.max_anonymous_per_ip.unwrap_or(32).clamp(1, 20_000) as usize
+    }
+
     pub fn min_free_percent(&self) -> u64 {
         let value = self.min_free_percent.unwrap_or(10).min(90);
-        if laravel::config().app.env.is_production() {
-            value.max(10)
-        } else {
-            value
-        }
+        if is_strict() { value.max(10) } else { value }
     }
 
     pub fn node_id(&self) -> String {
@@ -135,7 +154,7 @@ impl Guide {
         let set = |v: &Option<String>| v.clone().filter(|s| !s.is_empty()).map(PathBuf::from);
         match (set(&self.issuing_ca_cert), set(&self.issuing_ca_key)) {
             (Some(cert), Some(key)) => Some((cert, key)),
-            (None, None) if !laravel::config().app.env.is_production() => {
+            (None, None) if !is_strict() => {
                 let keys = self.data_dir().join("keys");
                 Some((keys.join("issuing-ca.crt"), keys.join("issuing-ca.key")))
             }
