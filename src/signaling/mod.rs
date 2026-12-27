@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use guide_contracts::{EventEnvelope, MAX_FRAME_BYTES, TransferState as S, events};
@@ -38,6 +38,8 @@ fn ping_every() -> Duration {
 enum Outgoing {
     Event(String),
     Close(&'static str),
+    /// The node is going down: only a Close frame, the session stays valid (ag-1).
+    GoingAway,
     Recheck,
 }
 
@@ -188,8 +190,12 @@ impl Hub {
         self.close_where(reason, |c| c.device_id.as_deref() == Some(device));
     }
 
-    pub fn close_all(&self, reason: &'static str) {
-        self.close_where(reason, |_| true);
+    /// Planned shutdown: every socket gets Close 1001 and no `session.revoked`. Clients take that
+    /// event as the end of the session and would ask for the password after each restart.
+    pub fn going_away(&self) {
+        for conn in self.conns.lock().unwrap().values() {
+            let _ = conn.tx.try_send(Outgoing::GoingAway);
+        }
     }
 
     /// Ask every socket to re-validate its session and network now (policy change).
@@ -253,6 +259,10 @@ async fn relay(
                 Some(Outgoing::Event(text)) => if sink.send(Message::Text(text.into())).await.is_err() { break },
                 Some(Outgoing::Close(reason)) => {
                     let _ = sink.send(Message::Close(Some(CloseFrame { code: 4001, reason: reason.into() }))).await;
+                    break;
+                }
+                Some(Outgoing::GoingAway) => {
+                    let _ = sink.send(Message::Close(Some(CloseFrame { code: close_code::AWAY, reason: "restart".into() }))).await;
                     break;
                 }
                 Some(Outgoing::Recheck) => {
@@ -345,19 +355,19 @@ async fn handle(id: u64, principal: &Principal, text: &str) -> Result<(), &'stat
         .await
         .map_err(|_| "unavailable")?
         .ok_or("not_found")?;
-    if t.is_due(crate::services::support::now_ms()) || !matches!(t.state(), S::Negotiating | S::Direct) {
-        return Err("stale_negotiation");
-    }
-    if envelope.version.is_some_and(|v| v != t.version as u64) {
-        return Err("stale_negotiation");
-    }
     let peer = if device == t.sender_device_id && principal.user_id == t.sender_user_id {
-        &t.recipient_device_id
+        t.recipient_device_id.clone()
     } else if device == t.recipient_device_id && principal.user_id == t.recipient_user_id {
-        &t.sender_device_id
+        t.sender_device_id.clone()
     } else {
         return Err("not_found");
     };
+    // The 1 s tick may be late: apply the setup and stall limits now, so nothing is relayed for a
+    // negotiation the edge must already have moved to TCP.
+    let t = crate::transfers::fresh(&t.id).await.map_err(|_| "unavailable")?;
+    if !matches!(t.state(), S::Negotiating | S::Direct) || envelope.version.is_some_and(|v| v != t.version as u64) {
+        return Err("stale_negotiation");
+    }
     let forwarded = event(
         &envelope.kind,
         Some(transfer),
@@ -368,6 +378,6 @@ async fn handle(id: u64, principal: &Principal, text: &str) -> Result<(), &'stat
             "data": envelope.payload.get("data").cloned().unwrap_or(Value::Null),
         }),
     );
-    hub().send_device(peer, &forwarded);
+    hub().send_device(&peer, &forwarded);
     Ok(())
 }

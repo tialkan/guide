@@ -95,7 +95,7 @@ impl Serve {
         console.success(format!("GUIDE edge https://{address} (TLS 1.3, mTLS isteğe bağlı)"));
         let shutdown = async {
             shutdown_signal().await;
-            crate::signaling::hub().close_all("SHUTDOWN");
+            crate::signaling::hub().going_away();
         };
         crate::edge::serve(app.clone().into_router(), listener, config, shutdown).await?;
         cleanup::set_enabled(false);
