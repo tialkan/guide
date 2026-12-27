@@ -564,11 +564,11 @@ fn verify_with_key(key_id: &str, signature: &str, bytes: &[u8]) -> bool {
 
 const MIN_PERIOD_MS: i64 = 86_400_000;
 
-/// F-06: close the audit period of every event older than `cutoff_ms`. Order: a closing event
-/// and a checkpoint are appended, the rows are written to a fsynced archive file under
-/// `<data_dir>/audit-archive/`, and one transaction then stores the signed period and deletes the
-/// rows (the delete trigger admits only rows a period covers). The newest row is never archived, so
-/// new events keep linking to the chain.
+/// F-06: close the audit period of every event older than `cutoff_ms`. Order: the rows are read and
+/// must be complete, a closing event and a checkpoint are appended, the rows are written to a
+/// fsynced archive file under `<data_dir>/audit-archive/`, and one transaction then stores the signed
+/// period and deletes the rows (the delete trigger admits only rows a period covers). The newest row
+/// is never archived, so new events keep linking to the chain.
 pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>> {
     let closed = last_closed().await?;
     // Earlier versions deleted in a second step; rows left behind by an interruption are archived.
@@ -602,6 +602,19 @@ pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>>
     else {
         return Ok(None);
     };
+    let rows = db::query!(
+        "SELECT seq, event, prev_hash, hash FROM audit_events WHERE seq BETWEEN {first} AND {last} ORDER BY seq"
+    )
+    .select_as::<Row>()
+    .await?;
+    if rows.len() as i64 != last - first + 1 {
+        // Another process closed this period and took the rows away: its archive file has the same
+        // name and is their only copy. Otherwise rows are missing, and an archive would hide it.
+        if last_closed().await? == closed {
+            tracing::error!(target: "guide::audit", first, last, found = rows.len(), "audit period not closed: the log has a gap");
+        }
+        return Ok(None);
+    }
     let reason = format!("seq {first}..{last}");
     super::support::tx(async |_| {
         append(Event::new("audit.period.close").actor("system").reason(reason.as_str())).await?;
@@ -610,11 +623,6 @@ pub async fn close_period(cutoff_ms: i64) -> laravel::Result<Option<(i64, i64)>>
     .await
     .map_err(laravel::Error::from)?;
     checkpoint().await?;
-    let rows = db::query!(
-        "SELECT seq, event, prev_hash, hash FROM audit_events WHERE seq BETWEEN {first} AND {last} ORDER BY seq"
-    )
-    .select_as::<Row>()
-    .await?;
     let mut archive = String::new();
     for row in &rows {
         archive.push_str(

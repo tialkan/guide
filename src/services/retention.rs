@@ -34,16 +34,16 @@ pub async fn enforce(now: i64) -> ApiResult<RetentionReport> {
 }
 
 async fn purge(kind: &'static str, cutoff: i64) -> ApiResult<u64> {
-    // Rows are added in time order, so the first one is due first. Usually it is not, and the pass
-    // must then neither write nor read the whole table.
+    // Usually nothing is due, and the pass must then neither write nor read the whole table. By time,
+    // not by row order: one row written while the clock was ahead must not hold up those after it.
     let oldest = match kind {
         "disposal" => {
-            db::query!("SELECT created_at FROM disposal_records ORDER BY id LIMIT 1")
+            db::query!("SELECT created_at FROM disposal_records ORDER BY created_at LIMIT 1")
                 .scalar::<i64>()
                 .await?
         }
         _ => {
-            db::query!("SELECT received_at FROM receipts ORDER BY rowid LIMIT 1")
+            db::query!("SELECT received_at FROM receipts ORDER BY received_at LIMIT 1")
                 .scalar::<i64>()
                 .await?
         }
@@ -57,20 +57,14 @@ async fn purge(kind: &'static str, cutoff: i64) -> ApiResult<u64> {
             .await?;
         let removed = match kind {
             "disposal" => {
-                db::query!(
-                    "DELETE FROM disposal_records WHERE id < COALESCE(
-                        (SELECT id FROM disposal_records WHERE created_at >= {cutoff} ORDER BY id LIMIT 1), 9223372036854775807)"
-                )
-                .delete()
-                .await?
+                db::query!("DELETE FROM disposal_records WHERE created_at < {cutoff}")
+                    .delete()
+                    .await?
             }
             _ => {
-                db::query!(
-                    "DELETE FROM receipts WHERE rowid < COALESCE(
-                        (SELECT rowid FROM receipts WHERE received_at >= {cutoff} ORDER BY rowid LIMIT 1), 9223372036854775807)"
-                )
-                .delete()
-                .await?
+                db::query!("DELETE FROM receipts WHERE received_at < {cutoff}")
+                    .delete()
+                    .await?
             }
         };
         db::query!("DELETE FROM retention_permits WHERE kind = {kind}")

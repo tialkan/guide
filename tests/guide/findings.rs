@@ -658,6 +658,8 @@ async fn the_disposal_period_of_an_older_node_becomes_1096_days(app: Application
         "DROP INDEX messages_expiry",
         "DROP INDEX messages_sender_pending",
         "DROP INDEX refresh_tokens_session",
+        "DROP INDEX disposal_records_created",
+        "DROP INDEX receipts_received",
         "DROP TABLE purge_counts",
         "UPDATE settings SET disposal_retention_days = 1095",
         "DELETE FROM migrations WHERE migration = '2026_12_28_001000_cleanup_indexes'",
@@ -745,4 +747,170 @@ async fn concurrent_checkpoints_keep_their_order(app: Application) {
     let before = stored().await;
     app::services::audit::checkpoint().await.unwrap();
     assert_eq!(stored().await, before, "an unchanged head keeps its checkpoint");
+}
+
+/// The clock was ahead when one record was written: the due records after it still go, as the
+/// retention period promises.
+#[laravel::test(app = node)]
+async fn a_record_from_the_future_does_not_stop_the_purge(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let now = app::services::support::now_ms();
+    let (ahead, due) = (now + 3650 * DAY_MS, now - 2000 * DAY_MS);
+    for (at, id) in [(ahead, "ileri"), (due, "eski"), (now, "yeni")] {
+        laravel::db::query!(
+            "INSERT INTO disposal_records (subject_kind, message_id, method, objects, bytes, verified, result, created_at)
+             VALUES ('message', {id}, 'm', 1, 1, 1, 'DONE', {at})"
+        )
+        .insert()
+        .await
+        .unwrap();
+        let transfer = crate::transfers::create(&alice, &bob, 10).await.transfer_id.to_string();
+        laravel::db::query!(
+            "INSERT INTO receipts (transfer_id, envelope_hash, recipient_device_id, key_version, receipt, received_at)
+             VALUES ({transfer}, {id}, 'd', 1, '{{}}', {at})"
+        )
+        .insert()
+        .await
+        .unwrap();
+    }
+    let report = app::services::retention::enforce(now).await.unwrap();
+    assert_eq!((report.disposal_records_removed, report.receipts_removed), (1, 1));
+    let left = laravel::db::query!("SELECT message_id FROM disposal_records ORDER BY id")
+        .select_as::<String>()
+        .await
+        .unwrap();
+    assert_eq!(left, ["ileri", "yeni"]);
+    let left = laravel::db::query!("SELECT envelope_hash FROM receipts ORDER BY rowid")
+        .select_as::<String>()
+        .await
+        .unwrap();
+    assert_eq!(left, ["ileri", "yeni"]);
+}
+
+async fn append_events(count: usize) {
+    app::services::support::tx(async |_| {
+        for _ in 0..count {
+            app::services::audit::append(app::services::audit::Event::new("test.event")).await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Rows missing inside the log: signing a period over them would hide the gap for good.
+#[laravel::test(app = node)]
+async fn a_period_is_not_closed_over_a_gap(app: Application) {
+    let _world = World::new(&app).await;
+    append_events(10).await;
+    laravel::db::query!("DROP TRIGGER audit_events_no_delete")
+        .statement()
+        .await
+        .unwrap();
+    laravel::db::query!("DELETE FROM audit_events WHERE seq = 5")
+        .delete()
+        .await
+        .unwrap();
+    let now = app::services::support::now_ms();
+    let closed = app::services::audit::close_period(now + 2 * DAY_MS).await.unwrap();
+    assert_eq!(closed, None);
+    let report = app::services::audit::verify(None).await.unwrap();
+    assert!(
+        report.problems.iter().any(|p| p.starts_with("sequence gap")),
+        "{:?}",
+        report.problems
+    );
+}
+
+/// `guide:cleanup` beside `serve`: both close the same period, one a little later. The archive is the
+/// only copy of the deleted rows, so the later one must never write over it.
+#[laravel::test(app = node)]
+async fn two_processes_closing_one_period_keep_its_archive(app: Application) {
+    let _world = World::new(&app).await;
+    let dir = app::services::support::data_dir();
+    let other = app::testing::node_in(&dir);
+    for round in 0..40u64 {
+        append_events(100).await;
+        // The period ends a day before the present, as in production: both see the same last row.
+        let days = 3 * (round as i64 + 1);
+        app.travel(days.days());
+        other.travel(days.days());
+        let cutoff = app::services::support::now_ms() - DAY_MS;
+        let later = other.scope(async || {
+            tokio::time::sleep(std::time::Duration::from_micros(round * 500)).await;
+            app::services::audit::close_period(cutoff).await
+        });
+        let (a, b) = tokio::join!(app::services::audit::close_period(cutoff), later);
+        a.unwrap();
+        b.unwrap();
+        let periods = laravel::db::query!("SELECT first_seq, last_seq, archive_sha256 FROM audit_periods")
+            .select()
+            .await
+            .unwrap();
+        for row in periods {
+            let (first, last): (i64, i64) = (row.try_get("first_seq").unwrap(), row.try_get("last_seq").unwrap());
+            let file = dir
+                .join("audit-archive")
+                .join(format!("period-{first:012}-{last:012}.jsonl"));
+            let archive = std::fs::read(file).unwrap();
+            assert_eq!(
+                app::services::support::sha256_b64(&archive),
+                row.try_get::<String>("archive_sha256").unwrap(),
+                "round {round}: archive {first}..{last} holds {} bytes",
+                archive.len()
+            );
+        }
+    }
+    app.travel_back();
+    let periods = laravel::db::query!("SELECT COUNT(*) FROM audit_periods")
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(periods, Some(40), "one period a round");
+    let report = app::services::audit::verify(None).await.unwrap();
+    assert!(report.ok(), "{:?}", report.problems);
+}
+
+/// A node of v0.1.1 with people, content and a closed account: the new migrations run on it, keep
+/// its rows, and the first cleanup pass works.
+#[laravel::test(app = node)]
+async fn a_v0_1_1_database_migrates_with_its_data(app: Application) {
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    crate::transfers::create(&alice, &bob, 10).await;
+    laravel::db::query!(
+        "DROP INDEX leases_transfer; DROP INDEX leases_active_expiry; DROP INDEX idempotency_transfer;
+        DROP INDEX outbox_transfer; DROP INDEX reservations_open; DROP INDEX messages_expiry;
+        DROP INDEX messages_sender_pending; DROP INDEX refresh_tokens_session;
+        DROP INDEX disposal_records_created; DROP INDEX receipts_received; DROP TABLE purge_counts;
+        ALTER TABLE users DROP COLUMN disabled_by; ALTER TABLE users DROP COLUMN admin_cert_not_after;
+        ALTER TABLE device_certificates DROP COLUMN issuer_fingerprint; ALTER TABLE login_failures DROP COLUMN refused;
+        DELETE FROM migrations WHERE migration LIKE '2026_12_28_%';
+        UPDATE settings SET disposal_retention_days = 1095;
+        INSERT INTO login_failures (username, source_hash, failures, locked_until, updated_at) VALUES ('alice', 'eski', 5, 1, 1);
+        UPDATE users SET status = 'DISABLED' WHERE username = 'bob';"
+    )
+    .unprepared()
+    .await
+    .unwrap();
+    // An object left over would stop the migration that creates it.
+    app.command("migrate --force").await.assert_successful();
+    app::transfers::cleanup::run_once().await.unwrap();
+    let row = laravel::db::query!(
+        "SELECT (SELECT disposal_retention_days FROM settings) AS days,
+                (SELECT COUNT(*) FROM users WHERE status = 'DISABLED' AND disabled_by IS NULL) AS closed,
+                (SELECT COUNT(*) FROM transfers) AS transfers,
+                (SELECT COUNT(*) FROM login_failures) AS failures"
+    )
+    .select_one()
+    .await
+    .unwrap()
+    .unwrap();
+    let get = |name: &str| row.try_get::<i64>(name).unwrap();
+    assert_eq!(
+        (get("days"), get("closed"), get("transfers"), get("failures")),
+        (1096, 1, 1, 0)
+    );
+    alice.client.get("/api/v1/transfers").await.expect(200);
 }

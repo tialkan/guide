@@ -14,6 +14,8 @@ pub async fn migrate(_tx: &mut Transaction<'_>) -> laravel::Result<()> {
         CREATE INDEX messages_expiry ON messages (expires_at);
         CREATE INDEX messages_sender_pending ON messages (sender_user_id, size_bytes) WHERE body IS NOT NULL;
         CREATE INDEX refresh_tokens_session ON refresh_tokens (session_id);
+        CREATE INDEX disposal_records_created ON disposal_records (created_at);
+        CREATE INDEX receipts_received ON receipts (received_at);
         CREATE TABLE purge_counts (
             class TEXT PRIMARY KEY,
             day INTEGER NOT NULL,
