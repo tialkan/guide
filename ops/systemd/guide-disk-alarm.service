@@ -1,6 +1,5 @@
 [Unit]
-Description=GUIDE veri diski doluluk alarmı
-ConditionPathIsMountPoint=/var/lib/guide
+Description=GUIDE veri diski alarmı (bağlama ve doluluk)
 
 [Service]
 Type=oneshot

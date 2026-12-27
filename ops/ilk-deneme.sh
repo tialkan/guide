@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # GUIDE ilk deneme kurulumu: root gerektirmez, her şey tek klasörde durur.
-# Kullanım: ADRES=<sunucunun IP'si> AG=<deneme ağı CIDR> bash ilk-deneme.sh
-# x86_64 sunucuda: PAKET=guide-edge_0.1.1_amd64 ekleyin. Kaldırmak: pkill -u "$USER" -x guide-edge; rm -rf ~/guide-deneme
+# Özeti doğrulanıp açılmış paketten çalıştırılır:
+#   ADRES=<sunucunun IP'si> AG=<deneme ağı CIDR> bash guide-edge_<sürüm>_<arch>/ops/ilk-deneme.sh
+# Kaldırmak: pkill -u "$USER" -x guide-edge; rm -rf ~/guide-deneme
 # Üretim kurulumu için bu betiği değil docs/ops/install.md yolunu kullanın (ayrı CA makinesi, systemd).
 set -euo pipefail
 : "${ADRES:?ADRES gerekli}" "${AG:?AG gerekli}"
 PORT="${PORT:-9443}"
 AD="${AD:-$ADRES}"   # DNS kaydı yoksa IP adresi yeterli
-PAKET="${PAKET:-guide-edge_0.1.1_arm64}"
+P="$(cd "$(dirname "$0")/.." && pwd)"
 K="${K:-$HOME/guide-deneme}"
 
 if [ -e "$K/ayar/guide.env" ]; then
@@ -17,7 +18,16 @@ fi
 
 mkdir -p "$K"/{veri,ca,ca-cikti,ayar}
 chmod 700 "$K"
-tar xzf "$PAKET.tar.gz" -C "$K"
+if [ -x "$P/bin/guide-edge" ] && [ -f "$P/VERSION.json" ]; then
+  alan() { awk -F'"' -v a="$1" '$2 == a {print $4; exit}' "$P/VERSION.json"; }
+  PAKET="guide-edge_$(alan version)_$(alan arch)"
+  cp -R "$P" "$K/$PAKET"
+else
+  # 0.1.1 rehberi betiği tek başına indirtip arşivin yanında çalıştırıyordu; o yol da çalışmayı sürdürür.
+  case "$(uname -m)" in x86_64|amd64) MIMARI=amd64 ;; *) MIMARI=arm64 ;; esac
+  PAKET="${PAKET:-guide-edge_0.1.1_$MIMARI}"
+  tar xzf "$PAKET.tar.gz" -C "$K"
+fi
 B="$K/$PAKET/bin/guide-edge"
 (cd "$K/$PAKET" && sha256sum -c --quiet SHA256SUMS)
 
