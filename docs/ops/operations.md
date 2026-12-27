@@ -29,7 +29,7 @@ günlüğe `system clock jumped` yazılır. İki durumda devreye girer:
 - Sunucu, son gördüğü saatten bir saatten fazla geride başlarsa. Son görülen saat `/var/lib/guide/clock-last-seen` dosyasındadır.
 
 Aynı dosya sayesinde makine yeniden başlatılmadıkça sıçramayı yeni süreçler de görür: `guide-edge` servisini yeniden başlatmak bekçiyi kaldırmaz,
-elle çalıştırılan `guide:cleanup` da hiçbir şey silmez, dosyanın adını yazar ve 1 ile çıkar.
+elle çalıştırılan `guide:cleanup` da süreye göre hiçbir şey silmez, dosyanın adını yazar ve 1 ile çıkar.
 
 **Önce saati düzeltin.** Makine yeniden başladıktan sonra ileride olan bir saat, uzun süre kapalı kalmış bir düğümden ayırt edilemez ve doğru kabul
 edilir; süresi dolmamış içerik silinebilir. Bu durumda günlüğe `the clock is ahead of the last time this node saw` uyarısı yazılır.
