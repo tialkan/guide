@@ -466,12 +466,21 @@ pub async fn convert_ldap(#[arg(long)] username: String, console: &mut Console) 
     }
 }
 
-/// Run one cleanup pass now.
+/// Run one cleanup pass now. While the system clock is in doubt it expires and deletes nothing by age,
+/// like the worker of `serve`, and fails.
 #[command("guide:cleanup")]
-pub async fn run_cleanup(console: &mut Console) -> laravel::Result<()> {
+pub async fn run_cleanup(console: &mut Console) -> laravel::Result<u8> {
+    use crate::transfers::clock;
     let report = cleanup::sweep().await.map_err(laravel::Error::from)?;
     console.line(serde_json::to_string(&report)?);
-    Ok(())
+    if clock::paused() {
+        console.error(format!(
+            "Sistem saati şüpheli: süresi dolan hiçbir şey silinmedi. Önce saati ve NTP'yi düzeltin. Saatin doğru olduğundan eminseniz {} dosyasını silip komutu yeniden çalıştırın.",
+            crate::services::support::data_dir().join(clock::LAST_SEEN_FILE).display()
+        ));
+        return Ok(1);
+    }
+    Ok(0)
 }
 
 /// Guide 9: encrypted, consistent online backup of the node database (`VACUUM INTO`). The

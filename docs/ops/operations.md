@@ -28,13 +28,13 @@ günlüğe `system clock jumped` yazılır. İki durumda devreye girer:
 - Sunucu çalışırken sistem saati bir saatten fazla ileri ya da geri atlarsa. Başlangıçtan sonraki ilk 10 dakikadaki düzeltme olağan sayılır.
 - Sunucu, son gördüğü saatten bir saatten fazla geride başlarsa. Son görülen saat `/var/lib/guide/clock-last-seen` dosyasındadır.
 
-Sıra önemlidir: **önce saati düzeltin, sonra gerekiyorsa sunucuyu yeniden başlatın.** Yeniden başlatma o anki saati doğru kabul eder. Saat ilerideyken
-yeniden başlatırsanız süresi dolmamış içerik silinebilir.
+Aynı dosya sayesinde makine yeniden başlatılmadıkça sıçramayı yeni süreçler de görür: `guide-edge` servisini yeniden başlatmak bekçiyi kaldırmaz,
+elle çalıştırılan `guide:cleanup` da hiçbir şey silmez, dosyanın adını yazar ve 1 ile çıkar.
 
 1. `timedatectl` ile saati ve NTP'yi düzeltin.
 2. Hazır ucuna yeniden bakın. Saat düzelince bekçi kendiliğinden kalkar.
-3. Hâlâ 503 ise ve saatin doğru olduğundan eminseniz `sudo systemctl restart guide-edge`.
-4. Yeniden başlatma da yetmiyorsa kayıtlı saat yanlıştır (saat bir süre ileride kalmıştır). Servisi durdurun, `/var/lib/guide/clock-last-seen` dosyasını silin, başlatın.
+3. Hâlâ 503 ise ve **saatin doğru olduğundan eminseniz** kayıtlı saat yanlıştır (ör. saat uzun süre yanlış kalmış, şimdi düzeltilmiştir):
+   `sudo rm /var/lib/guide/clock-last-seen`. Sunucu o anki saati doğru kabul eder; yeniden başlatma gerekmez.
 
 ### Başka bir makineden yoklama
 
@@ -73,7 +73,7 @@ kurumun e-posta ya da izleme komutu konabilir. Bildirimin kime gideceğine kurum
   `systemctl is-failed guide-disk-alarm.service` `failed` döner. 0.1.1 ve öncesinde alarm bu durumda susar.
 - Edge serbest alan `GUIDE_MIN_FREE_PERCENT` (varsayılan %10) altına inince yeni yüklemeleri 507 ile
   reddeder ve `/health/ready` 503 döner (T12: alan yetersizliği yerelde doğrulandı).
-- Yer açmak için önce süresi dolmuş kayıtlar temizlenir: `ge guide:cleanup`. Sonra yedekler
+- Yer açmak için önce süresi dolmuş kayıtlar temizlenir: `ge guide:cleanup` (saat şüpheliyken silmez, 1 ile çıkar: [saat bekçisi](#saat-bekçisi)). Sonra yedekler
   düğüm dışına taşınıp silinir: `/var/lib/guide/backups`.
 
 ## Bağlantı sınırları
