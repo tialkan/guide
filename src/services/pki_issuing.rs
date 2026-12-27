@@ -1,4 +1,5 @@
-//! ADR 0005: the edge's constrained issuing CA. Signs approved device CSRs (90 days), keeps the
+//! ADR 0005: the edge's constrained issuing CA. Signs approved device CSRs (90 days, never past its
+//! own end), keeps the
 //! issued serials for the CRL, publishes the CRL and pushes it into the TLS client verifier.
 
 use std::collections::HashMap;
@@ -51,16 +52,47 @@ pub fn require() -> ApiResult<IssuingCa> {
     }
 }
 
+/// As [`require`], for signing: a certificate from an expired CA could never be used.
+pub fn require_signing() -> ApiResult<IssuingCa> {
+    let ca = require()?;
+    match ca.not_after() {
+        Ok(end) if end * 1000 > now_ms() => Ok(ca),
+        Ok(_) => Err(ApiErr::unavailable("issuing_ca_expired")),
+        Err(_) => Err(ApiErr::unavailable("issuing_ca_unreadable")),
+    }
+}
+
+/// What a renewal has to add when the issuing CA ends before a full device certificate would.
+const MIN_GAIN_SECS: i64 = 86_400;
+
+/// Refuse to replace a certificate by one that ends no later: near the end of the issuing CA every
+/// renewal gets the same end, and clients that renew by remaining time would do so without end.
+pub async fn worth_renewing(ca: &IssuingCa, current: &str) -> ApiResult<()> {
+    let ca_end = ca.not_after().map_err(|_| ApiErr::internal())?;
+    if ca_end >= now_ms() / 1000 + guide_pki::ISSUED_DEVICE_DAYS * 86_400 {
+        return Ok(());
+    }
+    let current_end = db::query!("SELECT not_after FROM device_certificates WHERE fingerprint = {current}")
+        .scalar::<i64>()
+        .await?;
+    if current_end.is_some_and(|end| ca_end - end < MIN_GAIN_SECS) {
+        tracing::warn!("Cihaz sertifikası yenilenmedi: ara CA'nın süresi doluyor. Yeni ara CA kurun.");
+        return Err(ApiErr::conflict("renewal_not_longer"));
+    }
+    Ok(())
+}
+
 /// Sign `csr_pem` for `device_id` and record the certificate (call inside the transaction that
 /// binds it to the device).
 pub async fn issue(ca: &IssuingCa, device_id: &str, csr_pem: &str) -> laravel::Result<IssuedCert> {
     let issued = ca
         .sign_device_csr(csr_pem, device_id)
         .map_err(|_| laravel::Error::from(ApiErr::bad_request("invalid_csr")))?;
+    let issuer = ca.fingerprint().map_err(|_| laravel::Error::from(ApiErr::internal()))?;
     let now = now_ms();
     db::query!(
-        "INSERT INTO device_certificates (fingerprint, device_id, serial_hex, not_after, issued_at)
-         VALUES ({issued.fingerprint}, {device_id}, {issued.serial_hex}, {issued.not_after}, {now})"
+        "INSERT INTO device_certificates (fingerprint, device_id, serial_hex, not_after, issued_at, issuer_fingerprint)
+         VALUES ({issued.fingerprint}, {device_id}, {issued.serial_hex}, {issued.not_after}, {now}, {issuer})"
     )
     .insert()
     .await?;
@@ -105,9 +137,13 @@ struct RevokedRow {
     revoked_at: i64,
 }
 
+/// Only this CA's certificates: a CRL speaks for its issuer. Devices of an earlier CA are refused by
+/// the application-layer check. Certificates without a recorded issuer predate the record and stay.
 async fn build_crl(ca: &IssuingCa) -> ApiResult<String> {
+    let issuer = ca.fingerprint().map_err(|_| ApiErr::internal())?;
     let rows = db::query!(
-        "SELECT serial_hex, revoked_at FROM device_certificates WHERE revoked_at IS NOT NULL ORDER BY revoked_at"
+        "SELECT serial_hex, revoked_at FROM device_certificates
+         WHERE revoked_at IS NOT NULL AND (issuer_fingerprint IS NULL OR issuer_fingerprint = {issuer}) ORDER BY revoked_at"
     )
     .select_as::<RevokedRow>()
     .await?;

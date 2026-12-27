@@ -505,3 +505,340 @@ async fn the_refresh_replay_window_keeps_every_other_check(app: Application) {
     ended.expect(401);
     assert_eq!(ended.code(), "session_ended");
 }
+
+pub async fn enrollment_code(world: &World, user_id: &str) -> String {
+    let code = world
+        .admin
+        .post("/api/v1/admin/enrollments", json!({"userId": user_id}))
+        .await;
+    code.expect(201);
+    code.json()["code"].as_str().unwrap().to_string()
+}
+
+/// One enrollment attempt with valid keys and proof.
+pub async fn try_enroll(
+    world: &World,
+    identity: &crate::support::Identity,
+    code: &str,
+    username: &str,
+    password: &str,
+) -> crate::support::Resp {
+    // RSA keys are slow to generate in a debug build; the server does not compare them here.
+    static KEYS: std::sync::LazyLock<guide_crypto::DeviceKeys> =
+        std::sync::LazyLock::new(guide_crypto::DeviceKeys::generate);
+    let keys = tokio::task::spawn_blocking(|| &*KEYS).await.unwrap();
+    let device = world.node.client(Some(identity));
+    let challenge = device.post("/api/v1/devices/challenge", json!({})).await;
+    challenge.expect(201);
+    let challenge = challenge.json();
+    let text = challenge["challenge"].as_str().unwrap();
+    let proof = keys.sign(&guide_crypto::enroll_challenge_bytes(text, &identity.fingerprint).unwrap());
+    device
+        .post(
+            "/api/v1/devices/enroll",
+            json!({
+                "code": code, "username": username, "password": password, "deviceName": "laptop",
+                "signPublicKey": keys.sign_public_b64(), "wrapPublicKey": keys.wrap_public_b64(),
+                "challengeId": challenge["challengeId"], "challengeSignature": proof,
+            }),
+        )
+        .await
+}
+
+async fn denied_reasons(kind: &str) -> Vec<String> {
+    laravel::db::query!("SELECT event FROM audit_events WHERE type = {kind} ORDER BY seq")
+        .select_as::<String>()
+        .await
+        .unwrap()
+        .iter()
+        .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+        .filter(|event| event["result"] == "denied")
+        .map(|event| event["reasonCode"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+fn peer(ip: &str) -> app::services::auth::Peer {
+    app::services::auth::Peer(app::services::auth::PeerInfo {
+        ip: ip.parse().unwrap(),
+        cert_fingerprint: Some("cert".into()),
+        cert_not_after: None,
+    })
+}
+
+/// A refused enrollment tells nothing about the password, the name or the code; the audit trail
+/// has the reason. No password is checked without a valid code.
+#[laravel::test(app = node)]
+async fn a_refused_enrollment_does_not_say_what_was_wrong(app: Application) {
+    let world = World::new(&app).await;
+    let bob = world.user("bob").await;
+    world.user("eve").await;
+    let identity = world.pki.identity("laptop");
+    let code = enrollment_code(&world, &bob).await;
+    let mut bodies = Vec::new();
+    for (code, name, password) in [
+        ("AAAABBBBCCCC", "bob", PASSWORD),
+        ("AAAABBBBCCCC", "bob", "wrong password"),
+        (&code, "eve", PASSWORD),
+        (&code, "nobody", PASSWORD),
+        (&code, "bob", "wrong password"),
+    ] {
+        let refused = try_enroll(&world, &identity, code, name, password).await;
+        let mut body = refused.json();
+        body.as_object_mut().unwrap().remove("requestId");
+        bodies.push((refused.status, body));
+    }
+    assert_eq!(bodies[0].0, 403);
+    assert_eq!(bodies[0].1["code"], "invalid_code");
+    assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]), "{bodies:?}");
+    assert_eq!(
+        denied_reasons("device.enroll").await,
+        [
+            "invalid_code",
+            "invalid_code",
+            "invalid_username",
+            "invalid_username",
+            "invalid_credentials"
+        ]
+    );
+    assert_eq!(denied_reasons("auth.login").await.len(), 1, "one password was checked");
+    // A wrong password does not use up the code.
+    try_enroll(&world, &identity, &code, "bob", PASSWORD).await.expect(202);
+}
+
+/// The attempt is counted before the password is checked: parallel requests share five tries.
+#[laravel::test(app = node)]
+async fn parallel_wrong_passwords_get_five_checks_together(app: Application) {
+    let world = World::new(&app).await;
+    world.user("ayse").await;
+    let peer = peer("10.0.0.9");
+    let attempts = (0..50).map(|n| {
+        let peer = &peer;
+        async move {
+            let name = if n % 2 == 0 { "ayse" } else { "AYSE" };
+            app::services::auth::authenticate(peer, name, "wrong password", None)
+                .await
+                .err()
+                .unwrap()
+                .code
+        }
+    });
+    let codes = futures_util::future::join_all(attempts).await;
+    let checked = codes.iter().filter(|code| **code == "invalid_credentials").count();
+    assert_eq!(checked, 5, "{codes:?}");
+    assert!(
+        codes
+            .iter()
+            .all(|c| ["invalid_credentials", "rate_limited"].contains(c))
+    );
+}
+
+/// A flood during a lock is one audit event and, once the lock is over, one number.
+#[laravel::test(app = node)]
+async fn attempts_during_a_lock_are_one_event_with_a_count(app: Application) {
+    let world = World::new(&app).await;
+    let ayse = world.user("ayse").await;
+    let source = peer("10.0.0.9");
+    let attempt = async |password: &str| app::services::auth::authenticate(&source, "ayse", password, None).await;
+    for _ in 0..5 {
+        assert_eq!(
+            attempt("wrong password").await.err().unwrap().code,
+            "invalid_credentials"
+        );
+    }
+    for _ in 0..100 {
+        assert_eq!(attempt(PASSWORD).await.err().unwrap().code, "rate_limited");
+    }
+    let locked = async || {
+        let mut reasons = denied_reasons("auth.login").await;
+        reasons.retain(|r| r.starts_with("locked"));
+        reasons
+    };
+    assert_eq!(locked().await, ["locked"]);
+    app.travel(16.minutes());
+    app::transfers::cleanup::run_once().await.unwrap();
+    assert_eq!(locked().await, ["locked", "locked:+99"]);
+    app::transfers::cleanup::run_once().await.unwrap();
+    assert!(attempt(PASSWORD).await.is_ok());
+    assert_eq!(locked().await.len(), 2);
+    app.travel_back();
+
+    // An administrator's edit lifts the lock and does not lose the count.
+    for _ in 0..8 {
+        let _ = attempt("wrong password").await;
+    }
+    app::services::identity::update_user(
+        "console",
+        &ayse,
+        serde_json::from_value(json!({"status": "ACTIVE"})).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(locked().await, ["locked", "locked:+99", "locked", "locked:+2"]);
+    assert!(attempt(PASSWORD).await.is_ok());
+
+    // The stored source is not a digest anyone could compute from an address.
+    let _ = attempt("wrong password").await;
+    let stored = laravel::db::query!("SELECT source_hash FROM login_failures")
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    let plain = app::services::support::sha256_b64(b"10.0.0.9|cert");
+    assert_ne!(stored, plain);
+    world
+        .node
+        .client(None)
+        .post("/api/v1/devices/challenge", json!({}))
+        .await
+        .expect(201);
+    let binding = laravel::db::query!("SELECT cert_fingerprint FROM challenges WHERE cert_fingerprint LIKE 'nocert:%'")
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        binding,
+        format!("nocert:{}", app::services::support::sha256_b64(b"127.0.0.1"))
+    );
+}
+
+/// The key fingerprint is shown in groups; copied with its spaces it still matches, and nothing
+/// but white space is forgiven.
+#[laravel::test(app = node)]
+async fn a_fingerprint_pasted_in_groups_is_accepted(app: Application) {
+    let world = World::new(&app).await;
+    for (name, separator) in [("alice", " "), ("bob", "  ")] {
+        let user = world.user(name).await;
+        let (device, _, _, fingerprint) = world.enroll_with_fingerprint(&user, name).await;
+        let grouped = |text: &str| {
+            let chars: Vec<char> = text.chars().collect();
+            let groups: Vec<String> = chars.chunks(4).map(|c| c.iter().collect()).collect();
+            format!(" {}\n", groups.join(separator))
+        };
+        let path = format!("/api/v1/admin/devices/{device}");
+        let last = if fingerprint.ends_with('A') { "B" } else { "A" };
+        let other = format!("{}{last}", &fingerprint[..fingerprint.len() - 1]);
+        let refused = world
+            .admin
+            .patch(&path, json!({"action": "approve", "keyFingerprint": grouped(&other)}))
+            .await;
+        refused.expect(409);
+        assert_eq!(refused.code(), "fingerprint_mismatch");
+        world.approve_with(&device, &grouped(&fingerprint)).await;
+    }
+}
+
+/// The administration opens only to the administrator's browser certificate.
+#[laravel::test(app = node)]
+async fn an_admin_user_cannot_call_admin_endpoints_from_a_device_session(app: Application) {
+    let world = World::new(&app).await;
+    let admin = world.admin.get("/api/v1/me").await.json()["userId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (device, _, identity, fingerprint) = world.enroll_with_fingerprint(&admin, "admin").await;
+    world.approve_with(&device, &fingerprint).await;
+    let from_device = world.node.client(Some(&identity)).login("admin").await;
+    from_device.get("/api/v1/directory").await.expect(200);
+    for path in [
+        "users",
+        "devices",
+        "settings",
+        "audit",
+        "dashboard",
+        "pki",
+        "ldap",
+        "service-keys",
+    ] {
+        let path = format!("/api/v1/admin/{path}");
+        let refused = from_device.get(&path).await;
+        refused.expect(403);
+        assert_eq!(refused.code(), "admin_certificate_required");
+        world.admin.get(&path).await.expect(200);
+    }
+    let alice = world.member("alice").await;
+    let refused = alice.client.get("/api/v1/admin/users").await;
+    refused.expect(403);
+    assert_eq!(refused.code(), "forbidden");
+}
+
+/// `admin:set-password` is the way back for the only administrator.
+#[laravel::test(app = node)]
+async fn the_console_sets_a_new_administrator_password(app: Application) {
+    use std::io::Write;
+    let world = World::new(&app).await;
+    let run = |username: &str, password: &str| {
+        let dir = app::services::support::data_dir();
+        let mut child = crate::support::edge_command(&dir, &[], &["admin:set-password", "--username", username])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{password}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = [out.stdout, out.stderr]
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .concat();
+        (out.status.success(), text)
+    };
+    let new = "a brand new password";
+    assert!(!run("admin", "short").0);
+    assert!(run("admin", new).0);
+    world.admin.get("/api/v1/me").await.expect(401);
+    let browser = world.node.client(Some(&world.admin_identity));
+    let login = async |password: &str| {
+        browser
+            .post("/api/v1/auth/login", json!({"username": "admin", "password": password}))
+            .await
+    };
+    login(PASSWORD).await.expect(401);
+    login(new).await.expect(200);
+    assert_eq!(
+        laravel::db::query!("SELECT COUNT(*) FROM audit_events WHERE type = 'admin.user.set_password'")
+            .scalar::<i64>()
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    // The directory manages the passwords of its accounts; other users have the panel.
+    assert!(!run("nobody", new).0);
+    laravel::db::query!("UPDATE users SET auth_source = 'ldap' WHERE username = 'admin'")
+        .update()
+        .await
+        .unwrap();
+    let (ok, text) = run("admin", new);
+    assert!(!ok && text.contains("Parola kurum dizininde yönetilir"), "{text}");
+}
+
+/// The audit view shows the last finished verification and its time; opening it reads no chain.
+#[laravel::test(app = node)]
+async fn the_audit_view_does_not_verify_the_chain(app: Application) {
+    let world = World::new(&app).await;
+    let chain = async || {
+        let view = world.admin.get("/api/v1/admin/audit").await;
+        view.expect(200);
+        view.json()["chain"].clone()
+    };
+    let before = chain().await;
+    assert_eq!(before["ok"], json!(null));
+    assert_eq!(before["verifiedAt"], json!(null));
+    assert!(app::services::audit::last_verified().is_none(), "nothing was started");
+    app::services::audit::verify_cached().await.unwrap();
+    let after = chain().await;
+    assert_eq!(after["ok"], true);
+    assert!(after["verifiedAt"].is_string());
+}
+
+/// A clock in doubt stops the deletions, so the node says it is not ready.
+#[laravel::test(app = node)]
+async fn a_clock_in_doubt_is_not_ready(app: Application) {
+    use app::transfers::clock;
+    migrate(&app).await;
+    let clock_check = async || app::services::health::ready().await.1["checks"]["clock"].clone();
+    assert_eq!(clock_check().await, true);
+    let day = 86_400_000;
+    clock::simulate(day, 40 * day);
+    assert_eq!(clock_check().await, false);
+    clock::simulate(0, 0);
+}

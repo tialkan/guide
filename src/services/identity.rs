@@ -75,7 +75,8 @@ pub async fn create_first_admin(
 
 /// Local console only (`admin:set-cert`): replace an administrator's browser certificate
 /// fingerprint. Ends the administrator's sessions so the old certificate stops working at once.
-pub async fn set_admin_cert(username: &str, fingerprint: &str) -> ApiResult<String> {
+/// `not_after` (Unix ms) is the end of the certificate, if the caller has it.
+pub async fn set_admin_cert(username: &str, fingerprint: &str, not_after: Option<i64>) -> ApiResult<String> {
     if fingerprint.len() != 43
         || !fingerprint
             .bytes()
@@ -99,12 +100,61 @@ pub async fn set_admin_cert(username: &str, fingerprint: &str) -> ApiResult<Stri
         if taken > 0 {
             return fail(ApiErr::conflict("certificate_in_use"));
         }
-        db::query!("UPDATE users SET admin_cert_fingerprint = {fingerprint}, updated_at = {now} WHERE id = {user.id}")
-            .update()
-            .await?;
+        db::query!(
+            "UPDATE users SET admin_cert_fingerprint = {fingerprint}, admin_cert_not_after = {not_after}, updated_at = {now}
+             WHERE id = {user.id}"
+        )
+        .update()
+        .await?;
         end_user_sessions(&user.id, "USER_CHANGED").await?;
         audit::append(
             Event::new("admin.user.set_cert")
+                .actor("console")
+                .reason(Some(user.id.as_str())),
+        )
+        .await?;
+        Ok(user.id.clone())
+    })
+    .await?;
+    crate::signaling::hub().close_user(&id, "USER_CHANGED");
+    Ok(id)
+}
+
+/// Keep the end of an administrator's browser certificate for the expiry warning.
+pub async fn keep_admin_cert_end(user: &str, fingerprint: &str, not_after: Option<i64>) -> laravel::Result<()> {
+    if let Some(end) = not_after {
+        db::query!(
+            "UPDATE users SET admin_cert_not_after = {end}
+             WHERE id = {user} AND admin_cert_fingerprint = {fingerprint} AND admin_cert_not_after IS NOT {end}"
+        )
+        .update()
+        .await?;
+    }
+    Ok(())
+}
+
+/// Local console only (`admin:set-password`): a new password for an administrator who lost it.
+/// Ends their sessions and clears login throttling.
+pub async fn set_admin_password(username: &str, password: String) -> ApiResult<String> {
+    let hash = auth::hash_password(password).await?;
+    let now = now_ms();
+    let id = tx(async |_| {
+        let Some(user) = auth::find_user_by_name(username).await? else {
+            return fail(ApiErr::not_found());
+        };
+        if user.auth_source == "ldap" {
+            return fail(ApiErr::conflict("ldap_managed"));
+        }
+        if !user.roles().contains(&Role::Admin) {
+            return fail(ApiErr::conflict("not_admin"));
+        }
+        db::query!("UPDATE users SET password_hash = {hash}, updated_at = {now} WHERE id = {user.id}")
+            .update()
+            .await?;
+        end_user_sessions(&user.id, "USER_CHANGED").await?;
+        auth::clear_lockout(&user).await?;
+        audit::append(
+            Event::new("admin.user.set_password")
                 .actor("console")
                 .reason(Some(user.id.as_str())),
         )
@@ -238,6 +288,10 @@ pub async fn update_user(actor: &str, id: &str, patch: UserPatch) -> ApiResult<U
         )
         .update()
         .await?;
+        // The administrator's decision replaces the directory's: a sync no longer opens the account.
+        if patch.status.is_some() {
+            db::query!("UPDATE users SET disabled_by = NULL WHERE id = {id}").update().await?;
+        }
         if security_change {
             end_user_sessions(id, "USER_CHANGED").await?;
         }
@@ -249,7 +303,7 @@ pub async fn update_user(actor: &str, id: &str, patch: UserPatch) -> ApiResult<U
             }
         }
         // An administrator edit also clears login throttling for this account.
-        db::query!("DELETE FROM login_failures WHERE username = {user.username}").delete().await?;
+        auth::clear_lockout(&user).await?;
         audit::append(Event::new("admin.user.update").actor(actor).reason(Some(id))).await?;
         Ok(())
     })
@@ -394,7 +448,7 @@ pub async fn create_enrollment(actor: &str, input: NewEnrollment) -> ApiResult<E
 /// Without a client certificate (ADR 0005 CSR enrollment) the challenge is bound to the source
 /// address instead, and the proof later binds the CSR.
 pub async fn challenge(peer: &Peer) -> ApiResult<ChallengeView> {
-    let fingerprint = challenge_binding(peer);
+    let fingerprint = challenge_binding(peer)?;
     let now = now_ms();
     let since = now - 60_000;
     let recent =
@@ -421,11 +475,49 @@ pub async fn challenge(peer: &Peer) -> ApiResult<ChallengeView> {
     })
 }
 
-fn challenge_binding(peer: &Peer) -> String {
-    match &peer.0.cert_fingerprint {
+fn challenge_binding(peer: &Peer) -> laravel::Result<String> {
+    Ok(match &peer.0.cert_fingerprint {
         Some(fp) => fp.clone(),
-        None => format!("nocert:{}", sha256_b64(peer.0.ip.to_string().as_bytes())),
+        None => format!("nocert:{}", auth::source_ref(&peer.0.ip.to_string())?),
+    })
+}
+
+/// Every refused enrollment answers the same: whether the code, the user name or the password was
+/// wrong is written only to the audit trail.
+async fn enrollment_refused(actor: Option<&str>, reason: &str) -> ApiErr {
+    let event = Event::new("device.enroll").result("denied").actor(actor).reason(reason);
+    match tx(async |_| audit::append(event).await).await {
+        Ok(_) => ApiErr::forbidden("invalid_code"),
+        Err(error) => error,
     }
+}
+
+/// The account a code was issued for, if `username` names it. The directory decides about names it
+/// may know in another form; `auth::authenticate` then compares the identity it finds.
+async fn code_owner(code_hash: &str, username: &str) -> ApiResult<Result<UserRow, (Option<String>, &'static str)>> {
+    let now = now_ms();
+    let owner = db::query!(
+        "SELECT user_id FROM enrollments WHERE code_hash = {code_hash} AND used_at IS NULL AND expires_at > {now}"
+    )
+    .scalar::<String>()
+    .await?;
+    let named = auth::find_user_by_name(username).await?;
+    let actor = named.as_ref().map(|u| u.id.clone());
+    let Some(owner) = owner else {
+        return Ok(Err((actor, "invalid_code")));
+    };
+    let Some(owner) = auth::find_user(&owner).await? else {
+        return Ok(Err((actor, "invalid_code")));
+    };
+    let same = match &named {
+        Some(user) => user.id == owner.id,
+        None => owner.auth_source == "ldap",
+    };
+    Ok(if same {
+        Ok(owner)
+    } else {
+        Err((actor, "invalid_username"))
+    })
 }
 
 #[derive(db::FromRow)]
@@ -436,20 +528,21 @@ struct ChallengeRow {
     used_at: Option<i64>,
 }
 
-/// POST /devices/enroll. Proof of possession, password and code are checked; the code and the
-/// challenge are consumed in one transaction; the device waits for administrator approval.
+/// POST /devices/enroll. Order: proof of possession, challenge (spent, whatever follows), code and
+/// user name, password. Without a valid code no password is ever checked, here or in the directory.
+/// The code is consumed with the registration; the device waits for administrator approval.
 ///
 /// With `csr` (ADR 0005) no client certificate is needed: the proof binds the CSR fingerprint,
 /// the device waits in PENDING with a placeholder certificate binding, and the certificate is
 /// issued only when an administrator approves the key fingerprint.
 pub async fn enroll(peer: &Peer, input: EnrollRequest) -> ApiResult<EnrollResult> {
-    let binding = challenge_binding(peer);
+    let binding = challenge_binding(peer)?;
     let csr = match input.csr.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         Some(csr) => {
-            let ca = super::pki_issuing::require()?;
+            super::pki_issuing::require_signing()?;
             guide_pki::parse_device_csr(csr).map_err(|_| ApiErr::bad_request("invalid_csr"))?;
             let csr_fingerprint = guide_pki::csr_fingerprint(csr).map_err(|_| ApiErr::bad_request("invalid_csr"))?;
-            Some((ca, csr.to_string(), csr_fingerprint))
+            Some((csr.to_string(), csr_fingerprint))
         }
         None => {
             peer.fingerprint()?;
@@ -457,7 +550,7 @@ pub async fn enroll(peer: &Peer, input: EnrollRequest) -> ApiResult<EnrollResult
         }
     };
     let fingerprint = match &csr {
-        Some((_, _, csr_fp)) => csr_fp.clone(),
+        Some((_, csr_fp)) => csr_fp.clone(),
         None => binding.clone(),
     };
     let challenge_id = input.challenge_id.to_string();
@@ -478,12 +571,34 @@ pub async fn enroll(peer: &Peer, input: EnrollRequest) -> ApiResult<EnrollResult
     if name.is_empty() || name.len() > 64 {
         return Err(ApiErr::bad_request("invalid_device_name"));
     }
-    let user = auth::authenticate(peer, &input.username, &input.password).await?;
-    if !user.roles().contains(&Role::User) {
-        return Err(ApiErr::forbidden("forbidden"));
+    let now = now_ms();
+    let spent = db::query!(
+        "UPDATE challenges SET used_at = {now} WHERE id = {challenge_id} AND used_at IS NULL AND expires_at > {now}"
+    )
+    .update()
+    .await?;
+    if spent != 1 {
+        return Err(ApiErr::forbidden("invalid_challenge"));
     }
-
     let code_hash = sha256_b64(input.code.trim().to_uppercase().as_bytes());
+    let owner = match code_owner(&code_hash, &input.username).await? {
+        Ok(owner) => owner,
+        Err((actor, reason)) => return Err(enrollment_refused(actor.as_deref(), reason).await),
+    };
+    let user = match auth::authenticate(peer, &input.username, &input.password, Some(&owner)).await {
+        Ok(user) if user.id != owner.id => {
+            return Err(enrollment_refused(Some(&owner.id), "invalid_username").await);
+        }
+        Ok(user) if !user.roles().contains(&Role::User) => {
+            return Err(enrollment_refused(Some(&owner.id), "forbidden").await);
+        }
+        Ok(user) => user,
+        // Throttled or busy says nothing about the password.
+        Err(error) if error.retryable => return Err(error),
+        Err(error) if error.status.is_server_error() => return Err(error),
+        Err(error) => return Err(enrollment_refused(Some(&owner.id), error.code).await),
+    };
+
     let device_id = new_id();
     let now = now_ms();
     // CSR flow: the device has no certificate yet; the placeholder can never equal a real
@@ -496,14 +611,6 @@ pub async fn enroll(peer: &Peer, input: EnrollRequest) -> ApiResult<EnrollResult
         .as_ref()
         .map(|_| (new_id(), format!("gps_{}", b64(&random_bytes::<32>()))));
     tx(async |_| {
-        let consumed = db::query!(
-            "UPDATE challenges SET used_at = {now} WHERE id = {challenge_id} AND used_at IS NULL AND expires_at > {now}"
-        )
-        .update()
-        .await?;
-        if consumed != 1 {
-            return fail(ApiErr::forbidden("invalid_challenge"));
-        }
         let code = db::query!(
             "UPDATE enrollments SET used_at = {now}, device_id = {device_id}
              WHERE code_hash = {code_hash} AND user_id = {user.id} AND used_at IS NULL AND expires_at > {now}"
@@ -524,7 +631,7 @@ pub async fn enroll(peer: &Peer, input: EnrollRequest) -> ApiResult<EnrollResult
         )
         .insert()
         .await?;
-        if let (Some((_, csr_pem, csr_fp)), Some((enrollment_id, secret))) = (&csr, &poll) {
+        if let (Some((csr_pem, csr_fp)), Some((enrollment_id, secret))) = (&csr, &poll) {
             let secret_hash = sha256_b64(secret.as_bytes());
             db::query!(
                 "INSERT INTO csr_enrollments (id, device_id, csr_pem, csr_fingerprint, poll_secret_hash, state, created_at, updated_at)
@@ -653,7 +760,7 @@ pub async fn pending_enrollments() -> ApiResult<Vec<PendingEnrollmentView>> {
 pub async fn renew_certificate(principal: &Principal, input: CertificateRenewRequest) -> ApiResult<EnrollmentStatus> {
     let device = principal.sender_device()?.to_string();
     let old = principal.cert_fingerprint.clone();
-    let ca = super::pki_issuing::require()?;
+    let ca = super::pki_issuing::require_signing()?;
     guide_pki::parse_device_csr(&input.csr).map_err(|_| ApiErr::bad_request("invalid_csr"))?;
     let csr_fp = guide_pki::csr_fingerprint(&input.csr).map_err(|_| ApiErr::bad_request("invalid_csr"))?;
     let now = now_ms();
@@ -664,6 +771,7 @@ pub async fn renew_certificate(principal: &Principal, input: CertificateRenewReq
             chain_pem: Some(ca.chain_pem.clone()),
         });
     }
+    super::pki_issuing::worth_renewing(&ca, &old).await?;
     let issued = tx(async |_| {
         let current = db::query!("SELECT cert_fingerprint FROM devices WHERE id = {device} AND status = 'ACTIVE'")
             .scalar::<String>()
@@ -838,6 +946,7 @@ struct DeviceRow {
     created_at: i64,
     approved_at: Option<i64>,
     revoked_at: Option<i64>,
+    cert_not_after: Option<i64>,
 }
 
 impl DeviceRow {
@@ -854,7 +963,7 @@ impl DeviceRow {
             created_at: self.created_at,
             approved_at: self.approved_at,
             revoked_at: self.revoked_at,
-            cert_not_after: None,
+            cert_not_after: self.cert_not_after.map(|end| end * 1000),
         }
     }
 }
@@ -873,7 +982,8 @@ pub async fn list_devices_page(page: &PageQuery) -> ApiResult<(Vec<DeviceView>, 
     };
     let mut rows = db::query!(
         "SELECT d.id, d.user_id, u.username, d.name, d.status, d.cert_fingerprint, k.version AS key_version,
-                k.fingerprint AS key_fingerprint, d.created_at, d.approved_at, d.revoked_at
+                k.fingerprint AS key_fingerprint, d.created_at, d.approved_at, d.revoked_at,
+                (SELECT c.not_after FROM device_certificates c WHERE c.fingerprint = d.cert_fingerprint) AS cert_not_after
          FROM devices d JOIN users u ON u.id = d.user_id
          JOIN device_keys k ON k.device_id = d.id AND k.version = d.current_key_version
          WHERE ({after_at} IS NULL OR d.created_at > {after_at} OR (d.created_at = {after_at} AND d.id > {after_id}))
@@ -900,7 +1010,7 @@ pub async fn update_device(actor: &str, id: &str, patch: DevicePatch) -> ApiResu
                 .scalar::<String>()
                 .await?;
             let ca = match &csr {
-                Some(_) => Some(super::pki_issuing::require()?),
+                Some(_) => Some(super::pki_issuing::require_signing()?),
                 None => None,
             };
             tx(async |_| {
@@ -909,9 +1019,11 @@ pub async fn update_device(actor: &str, id: &str, patch: DevicePatch) -> ApiResu
                     .await?;
                 let Some(key) = key else { return fail(ApiErr::not_found()) };
                 // Section 4.1.3: approval is the out-of-band fingerprint comparison, so it is mandatory.
-                let Some(given) = patch.key_fingerprint.as_deref().map(str::trim).filter(|f| !f.is_empty()) else {
+                // Screens show it in groups, so white space from a copy does not count.
+                let given: String = patch.key_fingerprint.as_deref().unwrap_or_default().split_whitespace().collect();
+                if given.is_empty() {
                     return fail(ApiErr::bad_request("fingerprint_required").field("keyFingerprint", "required"));
-                };
+                }
                 if given != key {
                     audit::append(Event::new("admin.device.approve").result("denied").actor(actor).device(id).reason("fingerprint_mismatch")).await?;
                     return Ok(Err(ApiErr::conflict("fingerprint_mismatch")));
@@ -973,7 +1085,8 @@ pub async fn update_device(actor: &str, id: &str, patch: DevicePatch) -> ApiResu
     }
     let device = db::query!(
         "SELECT d.id, d.user_id, u.username, d.name, d.status, d.cert_fingerprint, k.version AS key_version,
-                k.fingerprint AS key_fingerprint, d.created_at, d.approved_at, d.revoked_at
+                k.fingerprint AS key_fingerprint, d.created_at, d.approved_at, d.revoked_at,
+                (SELECT c.not_after FROM device_certificates c WHERE c.fingerprint = d.cert_fingerprint) AS cert_not_after
          FROM devices d JOIN users u ON u.id = d.user_id
          JOIN device_keys k ON k.device_id = d.id AND k.version = d.current_key_version
          WHERE d.id = {id}"

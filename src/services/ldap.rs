@@ -1,13 +1,16 @@
 //! ADR 0005 Karar 2: LDAP / Active Directory sign-in.
 //!
-//! Order: bind with the service account → find the user (RFC 4515-escaped filter) → bind as the
-//! found DN with the user's password → read group membership → roles. The user's password is
+//! Order: bind with the service account → find the user (RFC 4515-escaped filter) → count the
+//! attempt against that directory account → bind as the found DN with the user's password → read
+//! group membership → roles. The user's password is
 //! never stored or logged. Only `ldaps://` or StartTLS connections are made. A background sync
 //! (at most every 15 minutes, inside `serve`) disables accounts that left the GUIDE group or
-//! were disabled in the directory and closes their sessions and sockets.
+//! were disabled in the directory and closes their sessions and sockets; an account it closed
+//! opens again when the person returns.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use guide_contracts::Role;
@@ -18,7 +21,7 @@ use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 use serde::{Deserialize, Serialize};
 
 use super::audit::{self, Event};
-use super::auth::{self, UserRow};
+use super::auth::{self, AccountLimit, Refusal, UserRow};
 use super::support::{ApiErr, ApiResult, fail, iso, new_id, now_ms, tx};
 use crate::config::guide::Guide;
 
@@ -81,8 +84,7 @@ fn env_settings() -> Option<LdapSettings> {
 }
 
 /// Settings stored by an administrator (or tests); used when `GUIDE_LDAP_URL` is unset.
-static STORED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, LdapSettings>>> =
-    std::sync::LazyLock::new(Default::default);
+static STORED: LazyLock<Mutex<std::collections::HashMap<PathBuf, LdapSettings>>> = LazyLock::new(Default::default);
 
 fn stored_settings() -> Option<LdapSettings> {
     STORED.lock().unwrap().get(&super::support::data_dir()).cloned()
@@ -180,6 +182,10 @@ fn user_filter(config: &LdapConfig, username: &str) -> String {
         .clone()
         .unwrap_or_else(|| DEFAULT_USER_FILTER.into());
     template.replace("{username}", &escape_filter_value(username))
+}
+
+fn member_filter(config: &LdapConfig) -> String {
+    format!("(memberOf={})", escape_filter_value(&config.settings.user_group_dn))
 }
 
 fn normalize_dn(dn: &str) -> String {
@@ -315,83 +321,114 @@ fn dir_user(config: &LdapConfig, entry: SearchEntry) -> Option<DirUser> {
     })
 }
 
-/// Outcome of a directory credential check. Every failure looks the same to the caller's client.
-pub enum Check {
-    Valid(DirUser),
-    /// Wrong password, unknown user, not in the GUIDE group, or disabled: audit reason code.
-    Denied(&'static str),
-    Unavailable(&'static str),
+/// Refused by the directory, or judged by nobody because it could not be asked.
+fn denied(reason: &'static str) -> Refusal {
+    Refusal { reason, counted: true }
 }
 
-/// Verify `username`/`password` against the directory.
-pub async fn check_credentials(config: &LdapConfig, username: &str, password: &str) -> Check {
-    // An empty password would be an unauthenticated bind (RFC 4513 5.1.2) that "succeeds".
-    if password.is_empty() || username.is_empty() || username.len() > 256 {
-        return Check::Denied("invalid_credentials");
-    }
-    let mut ldap = match service_bind(config).await {
-        Ok(ldap) => ldap,
-        Err(code) => return Check::Unavailable(code),
-    };
-    let filter = user_filter(config, username);
-    let found = match ldap
-        .with_timeout(timeout())
-        .search(&config.settings.user_base, Scope::Subtree, &filter, ATTRS.to_vec())
-        .await
-        .and_then(|r| r.success())
-    {
-        Ok((entries, _)) => entries,
-        Err(_) => {
-            let _ = ldap.unbind().await;
-            return Check::Unavailable("ldap_search_failed");
+fn unavailable(reason: &'static str) -> Refusal {
+    Refusal { reason, counted: false }
+}
+
+/// The directory account a typed name leads to, with the connection that found it.
+async fn find_account(config: &LdapConfig, username: &str) -> Result<(Ldap, DirUser), Refusal> {
+    let mut ldap = service_bind(config).await.map_err(unavailable)?;
+    let found = search_users(&mut ldap, config, &user_filter(config, username)).await;
+    let user = match found {
+        Ok(entries) if entries.len() == 1 => {
+            dir_user(config, entries.into_iter().next().unwrap()).ok_or(denied("ldap_entry_incomplete"))
         }
+        Ok(_) => Err(denied("invalid_credentials")),
+        Err(_) => Err(unavailable("ldap_search_failed")),
     };
-    if found.len() != 1 {
-        let _ = ldap.unbind().await;
-        return Check::Denied("invalid_credentials");
+    match user {
+        Ok(user) => Ok((ldap, user)),
+        Err(refusal) => {
+            let _ = ldap.unbind().await;
+            Err(refusal)
+        }
     }
-    let Some(user) = dir_user(config, SearchEntry::construct(found.into_iter().next().unwrap())) else {
-        let _ = ldap.unbind().await;
-        return Check::Denied("ldap_entry_incomplete");
-    };
+}
+
+async fn search_users(ldap: &mut Ldap, config: &LdapConfig, filter: &str) -> ldap3::result::Result<Vec<SearchEntry>> {
+    let (entries, _) = ldap
+        .with_timeout(timeout())
+        .search(&config.settings.user_base, Scope::Subtree, filter, ATTRS.to_vec())
+        .await?
+        .success()?;
+    Ok(entries.into_iter().map(SearchEntry::construct).collect())
+}
+
+/// Bind as the account found with the password given, then check that it may use GUIDE.
+async fn check_password(mut ldap: Ldap, user: &DirUser, password: &str) -> Result<(), Refusal> {
     let bound = ldap.with_timeout(timeout()).simple_bind(&user.dn, password).await;
     let _ = ldap.unbind().await;
     match bound {
         Ok(result) if result.rc == 0 => {}
-        Ok(_) => return Check::Denied("invalid_credentials"),
-        Err(_) => return Check::Unavailable("ldap_unreachable"),
+        Ok(_) => return Err(denied("invalid_credentials")),
+        Err(_) => return Err(unavailable("ldap_unreachable")),
     }
     if user.disabled {
-        return Check::Denied("ldap_account_disabled");
+        return Err(denied("ldap_account_disabled"));
     }
     if !user.member {
-        return Check::Denied("ldap_not_in_group");
+        return Err(denied("ldap_not_in_group"));
     }
-    Check::Valid(user)
+    Ok(())
+}
+
+/// Filter for a stored directory identity: `objectGUID` is binary and stored as 32 hex digits,
+/// `entryUUID` is text. `None`: another form, which only a search by name can find.
+fn guid_filter(guid: &str) -> Option<String> {
+    if guid.len() == 32 && guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes: String = guid
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| format!("\\{}{}", pair[0] as char, pair[1] as char))
+            .collect();
+        return Some(format!("(objectGUID={bytes})"));
+    }
+    (guid.len() == 36 && guid.parse::<uuid::Uuid>().is_ok()).then(|| format!("(entryUUID={guid})"))
 }
 
 /// Refresh-time check (ADR 0005: a removed or disabled account is refused at the next refresh).
-/// `None` when the directory cannot be asked: existing sessions keep running until they expire.
+/// Asks for the directory identity, so somebody whose login name changed is still found.
+/// `None` when the directory cannot be asked or its answer is ambiguous: existing sessions keep
+/// running until they expire.
 pub async fn still_allowed(username: &str, guid: Option<&str>) -> Option<bool> {
     let Ok(Some(config)) = config() else { return None };
-    let mut ldap = service_bind(&config).await.ok()?;
-    let filter = user_filter(&config, username);
-    let found = ldap
-        .with_timeout(timeout())
-        .search(&config.settings.user_base, Scope::Subtree, &filter, ATTRS.to_vec())
-        .await
-        .and_then(|r| r.success());
-    let _ = ldap.unbind().await;
-    let (entries, _) = found.ok()?;
-    let users: Vec<DirUser> = entries
+    let filters = guid
+        .and_then(guid_filter)
         .into_iter()
-        .filter_map(|e| dir_user(&config, SearchEntry::construct(e)))
-        .collect();
-    Some(
-        users
-            .iter()
-            .any(|u| Some(u.guid.as_str()) == guid && u.member && !u.disabled),
-    )
+        .chain([user_filter(&config, username)]);
+    let mut ldap = service_bind(&config).await.ok()?;
+    let mut allowed = None;
+    for filter in filters {
+        // A directory that rejects the identity filter still answers the search by name.
+        let Ok(entries) = search_users(&mut ldap, &config, &filter).await else {
+            allowed = None;
+            continue;
+        };
+        allowed = Some(false);
+        let users: Vec<DirUser> = entries
+            .into_iter()
+            .filter_map(|e| dir_user(&config, e))
+            .filter(|u| Some(u.guid.as_str()) == guid)
+            .collect();
+        match users.as_slice() {
+            [] => {}
+            [user] => {
+                allowed = Some(user.member && !user.disabled);
+                break;
+            }
+            _ => {
+                allowed = None;
+                break;
+            }
+        }
+    }
+    let _ = ldap.unbind().await;
+    allowed
 }
 
 fn roles_for(user: &DirUser) -> Vec<Role> {
@@ -406,26 +443,73 @@ fn valid_username(name: &str) -> bool {
     (3..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-/// Create or update the local record of a directory account (inside a transaction). A local
-/// account with the same username is never taken over. Returns the user id.
+#[derive(db::FromRow)]
+struct KnownRow {
+    id: String,
+    username: String,
+    roles: String,
+    status: String,
+    disabled_by: Option<String>,
+}
+
+/// The local name after the directory renamed the account; the old one if the new one cannot be used.
+async fn renamed(known: &KnownRow, user: &DirUser) -> laravel::Result<String> {
+    if known.username == user.username {
+        return Ok(known.username.clone());
+    }
+    let taken = db::query!("SELECT COUNT(*) FROM users WHERE username = {user.username} AND id != {known.id}")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    let problem = match (valid_username(&user.username), taken) {
+        (true, 0) => None,
+        (true, _) => Some("ldap_username_conflict"),
+        (false, _) => Some("ldap_username_invalid"),
+    };
+    let event = Event::new("ldap.user.rename").actor(known.id.as_str());
+    match problem {
+        None => {
+            audit::append(event).await?;
+            Ok(user.username.clone())
+        }
+        Some(reason) => {
+            // Every sync meets the same conflict again: one event for each new name.
+            static REPORTED: LazyLock<Mutex<HashSet<(PathBuf, String, String)>>> = LazyLock::new(Default::default);
+            let key = (super::support::data_dir(), known.id.clone(), user.username.clone());
+            if REPORTED.lock().unwrap().insert(key) {
+                audit::append(event.result("denied").reason(reason)).await?;
+            }
+            Ok(known.username.clone())
+        }
+    }
+}
+
+/// Create or update the local record of a directory account that may use GUIDE (inside a
+/// transaction). An account the directory had closed opens again; one closed by an administrator
+/// stays closed. A local account with the same username is never taken over. Returns the user id.
 pub async fn upsert(user: &DirUser) -> laravel::Result<Option<String>> {
     let roles = serde_json::to_string(&roles_for(user)).unwrap();
     let now = now_ms();
-    let existing = db::query!("SELECT id FROM users WHERE ldap_guid = {user.guid}")
-        .scalar::<String>()
-        .await?;
-    if let Some(id) = existing {
-        let old_roles = db::query!("SELECT roles FROM users WHERE id = {id}")
-            .scalar::<String>()
-            .await?
-            .unwrap_or_default();
+    let existing =
+        db::query!("SELECT id, username, roles, status, disabled_by FROM users WHERE ldap_guid = {user.guid}")
+            .select_one_as::<KnownRow>()
+            .await?;
+    if let Some(known) = existing {
+        let id = known.id.clone();
+        let username = renamed(&known, user).await?;
         db::query!(
-            "UPDATE users SET ldap_dn = {user.dn}, display_name = {user.display_name}, roles = {roles}, updated_at = {now}
-             WHERE id = {id} AND (ldap_dn IS NOT {user.dn} OR display_name IS NOT {user.display_name} OR roles IS NOT {roles})"
+            "UPDATE users SET username = {username}, ldap_dn = {user.dn}, display_name = {user.display_name}, roles = {roles}, updated_at = {now}
+             WHERE id = {id} AND (username IS NOT {username} OR ldap_dn IS NOT {user.dn} OR display_name IS NOT {user.display_name} OR roles IS NOT {roles})"
         )
         .update()
         .await?;
-        if old_roles != roles {
+        if known.status == "DISABLED" && known.disabled_by.as_deref() == Some("ldap") {
+            db::query!("UPDATE users SET status = 'ACTIVE', disabled_by = NULL, updated_at = {now} WHERE id = {id}")
+                .update()
+                .await?;
+            audit::append(Event::new("ldap.user.reopen").actor(id.as_str())).await?;
+        }
+        if known.roles != roles {
             db::query!("UPDATE auth_sessions SET revoked_at = {now}, revoke_reason = 'USER_CHANGED' WHERE user_id = {id} AND revoked_at IS NULL")
                 .update()
                 .await?;
@@ -505,46 +589,71 @@ pub async fn local_admins() -> laravel::Result<i64> {
     .unwrap_or(0))
 }
 
-/// First sign-in of a directory account: the username is not a local account and LDAP is on.
-/// Called by `auth::authenticate`; `existing` is the local row for the username, if any.
-pub async fn sign_in(
+/// Sign-in of a directory account: the username is not a local account and LDAP is on.
+/// Called by `auth::authenticate`; `existing` is the local row for the username, if any, and
+/// `owner` the only account this password may be tried on (enrollment).
+pub(super) async fn sign_in(
     existing: Option<&UserRow>,
+    owner: Option<&UserRow>,
     username: &str,
     password: &str,
-) -> Result<UserRow, (&'static str, bool)> {
-    let config = match config() {
-        Ok(Some(config)) => config,
-        _ => return Err(("invalid_credentials", true)),
+    limit: &AccountLimit<'_>,
+) -> Result<UserRow, Refusal> {
+    let Ok(Some(config)) = config() else {
+        return Err(denied("invalid_credentials"));
     };
-    match check_credentials(&config, username, password).await {
-        Check::Valid(user) => {
-            if let Some(row) = existing
-                && row.ldap_guid.as_deref().is_some_and(|g| g != user.guid)
-            {
-                return Err(("ldap_identity_changed", true));
-            }
-            let id = tx(async |_| {
-                let id = upsert(&user).await?;
-                if let Some(id) = &id {
-                    audit::append(Event::new("auth.ldap.login").actor(id.as_str())).await?;
-                }
-                Ok(id)
-            })
-            .await
-            .map_err(|_| ("ldap_unavailable", false))?;
-            let Some(id) = id else {
-                return Err(("ldap_username_conflict", true));
-            };
-            auth::find_user(&id)
-                .await
-                .ok()
-                .flatten()
-                .ok_or(("ldap_unavailable", false))
-        }
-        Check::Denied(reason) => Err((reason, true)),
-        // An unreachable directory is not the user's fault: not counted towards lockout.
-        Check::Unavailable(reason) => Err((reason, false)),
+    // An empty password would be an unauthenticated bind (RFC 4513 5.1.2) that "succeeds".
+    if password.is_empty() || username.is_empty() || username.len() > 256 {
+        return Err(denied("invalid_credentials"));
     }
+    let (mut ldap, user) = find_account(&config, username).await?;
+    let is_owner = owner.is_none_or(|o| match &o.ldap_guid {
+        Some(guid) => *guid == user.guid,
+        // Converted by an administrator, not linked yet.
+        None => o.username == user.username,
+    });
+    let allowed = if is_owner {
+        limit.reserve(&user.guid).await
+    } else {
+        let _ = ldap.unbind().await;
+        return Err(denied("ldap_identity_mismatch"));
+    };
+    if !matches!(allowed, Ok(true)) {
+        let _ = ldap.unbind().await;
+        return Err(match allowed {
+            Ok(_) => denied(auth::LOCKED),
+            Err(_) => unavailable("ldap_unavailable"),
+        });
+    }
+    if let Err(refusal) = check_password(ldap, &user, password).await {
+        if !refusal.counted {
+            let _ = limit.release(&user.guid).await;
+        }
+        return Err(refusal);
+    }
+    let _ = limit.forget(&user.guid).await;
+    if let Some(row) = existing
+        && row.ldap_guid.as_deref().is_some_and(|g| g != user.guid)
+    {
+        return Err(denied("ldap_identity_changed"));
+    }
+    let id = tx(async |_| {
+        let id = upsert(&user).await?;
+        if let Some(id) = &id {
+            audit::append(Event::new("auth.ldap.login").actor(id.as_str())).await?;
+        }
+        Ok(id)
+    })
+    .await
+    .map_err(|_| unavailable("ldap_unavailable"))?;
+    let Some(id) = id else {
+        return Err(denied("ldap_username_conflict"));
+    };
+    auth::find_user(&id)
+        .await
+        .ok()
+        .flatten()
+        .ok_or(unavailable("ldap_unavailable"))
 }
 
 // ---------------------------------------------------------------- sync
@@ -596,10 +705,42 @@ async fn search_all(ldap: &mut Ldap, config: &LdapConfig, filter: &str) -> ldap3
     Ok(entries)
 }
 
+/// Nodes (by data directory) with a sync running.
+static RUNNING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+struct Running(PathBuf);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Run one synchronisation pass and wait for its report. The pass is a task of its own, so a
+/// caller that goes away (closed page, request time limit) does not cut it short, and only one
+/// runs at a time: 409 while another is under way.
+pub async fn sync() -> ApiResult<LdapSyncReport> {
+    let node = super::support::data_dir();
+    if !RUNNING.lock().unwrap().insert(node.clone()) {
+        return Err(ApiErr::conflict("ldap_sync_running"));
+    }
+    let running = Running(node);
+    laravel::task::spawn(async move {
+        let _running = running;
+        sync_pass().await
+    })
+    .await
+    .map_err(|_| ApiErr::internal())?
+}
+
+/// Closing at least this many accounts, and a fifth of the active ones, looks like a mistake in
+/// the directory rather than people leaving.
+const MASS_DISABLE: usize = 5;
+
 /// One synchronisation pass: provision GUIDE-group members, disable local records of accounts
 /// that left the group, were disabled or vanished, and close their sessions and sockets. An
 /// unreachable directory, an incomplete or an empty member list changes nothing.
-pub async fn sync() -> ApiResult<LdapSyncReport> {
+async fn sync_pass() -> ApiResult<LdapSyncReport> {
     let config = match config() {
         Ok(Some(config)) => config,
         Ok(None) => return Err(ApiErr::bad_request("ldap_disabled")),
@@ -612,8 +753,7 @@ pub async fn sync() -> ApiResult<LdapSyncReport> {
             return Err(ApiErr::unavailable("ldap_unavailable"));
         }
     };
-    let filter = format!("(memberOf={})", escape_filter_value(&config.settings.user_group_dn));
-    let result = search_all(&mut ldap, &config, &filter).await;
+    let result = search_all(&mut ldap, &config, &member_filter(&config)).await;
     let _ = ldap.unbind().await;
     let entries = match result {
         Ok(entries) => entries,
@@ -665,7 +805,8 @@ pub async fn sync() -> ApiResult<LdapSyncReport> {
     let rows = db::query!("SELECT id, ldap_guid, status, roles FROM users WHERE auth_source = 'ldap'")
         .select_as::<LdapUserRow>()
         .await?;
-    for row in rows.iter().filter(|r| r.status == "ACTIVE") {
+    let active: Vec<_> = rows.iter().filter(|r| r.status == "ACTIVE").collect();
+    for row in &active {
         let still = members
             .iter()
             .any(|m| !m.disabled && Some(m.guid.as_str()) == row.ldap_guid.as_deref());
@@ -674,7 +815,7 @@ pub async fn sync() -> ApiResult<LdapSyncReport> {
         }
         let now = now_ms();
         tx(async |_| {
-            db::query!("UPDATE users SET status = 'DISABLED', updated_at = {now} WHERE id = {row.id} AND status = 'ACTIVE'").update().await?;
+            db::query!("UPDATE users SET status = 'DISABLED', disabled_by = 'ldap', updated_at = {now} WHERE id = {row.id} AND status = 'ACTIVE'").update().await?;
             db::query!("UPDATE auth_sessions SET revoked_at = {now}, revoke_reason = 'LDAP_DISABLED' WHERE user_id = {row.id} AND revoked_at IS NULL")
                 .update()
                 .await?;
@@ -694,6 +835,24 @@ pub async fn sync() -> ApiResult<LdapSyncReport> {
     }
     crate::transfers::flush_notifications().await;
     record_state(None).await;
+    let disabled = report.disabled as usize;
+    if disabled >= MASS_DISABLE && disabled * 5 >= active.len() {
+        tracing::error!(
+            disabled,
+            active = active.len(),
+            "Dizin eşitlemesi çok sayıda hesabı kapattı. Dizindeki GUIDE grubunu denetleyin. Kişiler gruba dönünce hesapları yeniden açılır."
+        );
+        // Shown on the panel's LDAP card until the next pass.
+        db::query!("UPDATE ldap_state SET last_error_code = 'ldap_mass_disable' WHERE id = 1")
+            .update()
+            .await?;
+        let reason = format!("disabled:{disabled}/{}", active.len());
+        tx(async |_| {
+            audit::append(Event::new("ldap.sync.mass_disable").reason(reason.as_str())).await?;
+            Ok(())
+        })
+        .await?;
+    }
     Ok(report)
 }
 
@@ -703,6 +862,7 @@ pub async fn sync_worker() {
         tokio::time::sleep(SYNC_INTERVAL).await;
         if matches!(config(), Ok(Some(_)))
             && let Err(error) = sync().await
+            && error.code != "ldap_sync_running"
         {
             tracing::warn!(code = error.code, "LDAP sync failed");
         }
@@ -750,7 +910,8 @@ pub async fn status() -> LdapStatus {
     }
 }
 
-/// "Bağlantıyı sına": a service-account bind.
+/// "Bağlantıyı sına": a service-account bind, then what a sync would see of the GUIDE group.
+/// `ok` with the code `ldap_group_empty`: the connection works but nobody could sign in.
 pub async fn test_connection() -> ApiResult<LdapTestResult> {
     let config = match config() {
         Ok(Some(config)) => config,
@@ -758,27 +919,56 @@ pub async fn test_connection() -> ApiResult<LdapTestResult> {
         Err(code) => return Err(ApiErr::bad_request(code)),
     };
     let started = Instant::now();
-    let outcome = service_bind(&config).await;
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok(match outcome {
+    let mut result = LdapTestResult {
+        ok: true,
+        error_code: None,
+        elapsed_ms: 0,
+        group_found: None,
+        member_count: None,
+    };
+    match service_bind(&config).await {
         Ok(mut ldap) => {
-            let _ = ldap.unbind().await;
-            LdapTestResult {
-                ok: true,
-                error_code: None,
-                elapsed_ms,
-                group_found: None,
-                member_count: None,
+            match search_group(&mut ldap, &config).await {
+                Ok((found, members)) => {
+                    result.group_found = Some(found);
+                    result.member_count = Some(members);
+                    result.error_code = (members == 0).then(|| "ldap_group_empty".into());
+                }
+                Err(_) => {
+                    result.ok = false;
+                    result.error_code = Some("ldap_search_failed".into());
+                }
             }
+            let _ = ldap.unbind().await;
         }
-        Err(code) => LdapTestResult {
-            ok: false,
-            error_code: Some(code.into()),
-            elapsed_ms,
-            group_found: None,
-            member_count: None,
-        },
-    })
+        Err(code) => {
+            result.ok = false;
+            result.error_code = Some(code.into());
+        }
+    }
+    result.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(result)
+}
+
+/// Whether the GUIDE group exists and how many people it has under the user base. A group entry
+/// the service account may not read still shows through its members.
+async fn search_group(ldap: &mut Ldap, config: &LdapConfig) -> ldap3::result::Result<(bool, u32)> {
+    let members = search_all(ldap, config, &member_filter(config)).await?;
+    let count = members
+        .into_iter()
+        .filter_map(|e| dir_user(config, e))
+        .filter(|u| u.member && !u.disabled)
+        .count() as u32;
+    let group = ldap
+        .with_timeout(timeout())
+        .search(
+            &config.settings.user_group_dn,
+            Scope::Base,
+            "(objectClass=*)",
+            vec!["cn"],
+        )
+        .await?;
+    Ok((count > 0 || (group.1.rc == 0 && !group.0.is_empty()), count))
 }
 
 #[cfg(test)]
@@ -795,5 +985,22 @@ mod tests {
             Some("sAMAccountName")
         );
         assert_eq!(username_attribute("(uid={username})").as_deref(), Some("uid"));
+    }
+
+    #[test]
+    fn a_stored_identity_is_searched_in_its_own_form() {
+        assert_eq!(
+            guid_filter("0a1b2c3d4e5f60718293a4b5c6d7e8f9").as_deref(),
+            Some("(objectGUID=\\0a\\1b\\2c\\3d\\4e\\5f\\60\\71\\82\\93\\a4\\b5\\c6\\d7\\e8\\f9)")
+        );
+        assert_eq!(
+            guid_filter("85191ad6-8ca7-4616-ba27-e0130cd7a959").as_deref(),
+            Some("(entryUUID=85191ad6-8ca7-4616-ba27-e0130cd7a959)")
+        );
+        for other in ["", "alice", "*)(uid=*", "0123456789abcdef"] {
+            assert_eq!(guid_filter(other), None, "{other}");
+        }
+        // The library turns the escaped form back into the 16 bytes.
+        assert!(ldap3::parse_filter(guid_filter("0a1b2c3d4e5f60718293a4b5c6d7e8f9").unwrap()).is_ok());
     }
 }

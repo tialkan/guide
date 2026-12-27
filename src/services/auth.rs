@@ -2,6 +2,8 @@
 //! certificate, rotating refresh tokens, per-request user/session/device/CIDR checks.
 
 use std::net::IpAddr;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -11,6 +13,7 @@ use guide_contracts::{ACCESS_TOKEN_SECS, REFRESH_TOKEN_SECS, Role, TokenPair};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use laravel::db;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use super::audit::{self, Event};
 use super::settings;
@@ -22,6 +25,8 @@ use crate::config::guide::Guide;
 pub struct PeerInfo {
     pub ip: IpAddr,
     pub cert_fingerprint: Option<String>,
+    /// End of that certificate, Unix ms.
+    pub cert_not_after: Option<i64>,
 }
 
 /// Request headers the listener strips from client input (and sets itself, informationally).
@@ -97,28 +102,52 @@ pub async fn check_cidr(ip: IpAddr) -> ApiResult<()> {
 
 // ---------------------------------------------------------------- passwords
 
+/// One permit per core: an Argon2id run takes about 19 MiB, and requests waiting for a permit cost
+/// next to nothing, so a flood of sign-ins cannot use up the memory of a small node.
+static ARGON2: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(argon2_permits())));
+/// Below the 30 s limit of a request, so the client gets the retryable answer.
+const ARGON2_WAIT: Duration = Duration::from_secs(20);
+
+fn argon2_permits() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Every Argon2id run of the node goes through here. The permit belongs to the running work: a
+/// request that gives up does not make room for another while its run still holds the memory.
+async fn argon2<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    let permit = tokio::time::timeout(ARGON2_WAIT, ARGON2.clone().acquire_owned())
+        .await
+        .map_err(|_| ApiErr::unavailable("busy"))?
+        .map_err(|_| ApiErr::internal())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| ApiErr::internal())
+}
+
 pub async fn hash_password(password: String) -> ApiResult<String> {
     if password.chars().count() < 10 {
         return Err(ApiErr::bad_request("weak_password").field("password", "en az 10 karakter"));
     }
-    laravel::task::spawn_blocking(move || {
+    argon2(move || {
         let salt = SaltString::encode_b64(&random_bytes::<16>()).map_err(|_| ApiErr::internal())?;
         Argon2::default()
             .hash_password(password.as_bytes(), &salt)
             .map(|hash| hash.to_string())
             .map_err(|_| ApiErr::internal())
     })
-    .await
-    .map_err(|_| ApiErr::internal())?
+    .await?
 }
 
-pub async fn verify_password(hash: String, password: String) -> bool {
-    laravel::task::spawn_blocking(move || {
+/// An error means the password was not checked (the node is busy), not that it is wrong.
+pub async fn verify_password(hash: String, password: String) -> ApiResult<bool> {
+    argon2(move || {
         PasswordHash::new(&hash)
             .is_ok_and(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
     })
     .await
-    .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------- tokens
@@ -196,12 +225,22 @@ fn new_refresh_token() -> String {
 /// How long the response to a refresh can be fetched again with the token it consumed.
 const REFRESH_REPLAY_MS: i64 = 10_000;
 
-/// The token that replaces `token`: HMAC-SHA256 under a node key. Only hashes are stored, so this
+/// HMAC-SHA256 (base64url) under the node key `name`.
+fn node_mac(name: &str, text: &str) -> laravel::Result<String> {
+    let key = EncodingKey::from_secret(&secret_key(name)?);
+    Ok(jsonwebtoken::crypto::sign(text.as_bytes(), &key, Algorithm::HS256)?)
+}
+
+/// The token that replaces `token`: a MAC under a node key. Only hashes are stored, so this
 /// is what lets a lost response be repeated with the very same successor instead of a second one.
 fn successor_token(token: &str) -> laravel::Result<String> {
-    let key = EncodingKey::from_secret(&secret_key("refresh")?);
-    let mac = jsonwebtoken::crypto::sign(token.as_bytes(), &key, Algorithm::HS256)?;
-    Ok(format!("grt_{mac}"))
+    Ok(format!("grt_{}", node_mac("refresh", token)?))
+}
+
+/// Stored in place of a network source. Keyed: a plain digest of an IPv4 address is undone by
+/// trying all addresses.
+pub(super) fn source_ref(source: &str) -> laravel::Result<String> {
+    node_mac("source", source)
 }
 
 /// Store `refresh` as the session's current token and issue the pair, inside the current transaction.
@@ -286,37 +325,189 @@ pub async fn find_user(id: &str) -> laravel::Result<Option<UserRow>> {
 const MAX_FAILED_LOGINS: i64 = 5;
 const LOCKOUT_MS: i64 = 15 * 60 * 1000;
 
-/// Failed logins are counted per (username, source), where the source is the TLS certificate
+/// Attempts are counted per (username, source), where the source is the TLS certificate
 /// and peer address hashed together: a holder of one certificate can only lock themselves out,
 /// not the account (F-04). Unknown and known usernames behave identically.
-fn login_source(peer: &Peer) -> String {
-    sha256_b64(format!("{}|{}", peer.0.ip, peer.0.cert_fingerprint.as_deref().unwrap_or("-")).as_bytes())
+fn login_source(peer: &Peer) -> laravel::Result<String> {
+    source_ref(&format!(
+        "{}|{}",
+        peer.0.ip,
+        peer.0.cert_fingerprint.as_deref().unwrap_or("-")
+    ))
 }
 
-/// Check username + password with lockout. Used by login and enrollment.
-pub async fn authenticate(peer: &Peer, username: &str, password: &str) -> ApiResult<UserRow> {
-    let source = login_source(peer);
+/// Counter key of a typed name. Directories ignore case, so every spelling shares one counter.
+fn name_key(username: &str) -> String {
+    username.trim().to_lowercase().chars().take(64).collect()
+}
+
+/// Second counter key of a directory account, for spellings only the directory equates.
+fn guid_key(guid: &str) -> String {
+    format!("guid:{guid}")
+}
+
+/// Whether this attempt may go on to the password. It is counted before the password is checked,
+/// so parallel attempts cannot pass the limit together: `forget` clears the counter after a success,
+/// `release` takes back an attempt that never reached a decision.
+async fn reserve(key: &str, source: &str, actor: Option<&str>) -> ApiResult<bool> {
+    #[derive(db::FromRow)]
+    struct Row {
+        locked_until: Option<i64>,
+        refused: i64,
+    }
     let now = now_ms();
-    let name: String = username.chars().take(64).collect();
-    let locked =
-        db::query!("SELECT locked_until FROM login_failures WHERE username = {name} AND source_hash = {source}")
-            .scalar::<Option<i64>>()
-            .await?
-            .flatten();
+    let lock_at = now + LOCKOUT_MS;
+    tx(async |_| {
+        let row = db::query!("SELECT locked_until, refused FROM login_failures WHERE username = {key} AND source_hash = {source}")
+            .select_one_as::<Row>()
+            .await?;
+        if let Some(Row { locked_until: Some(until), refused }) = row {
+            if until > now {
+                // One event per lock; the repeats follow as a number (`report_refused`).
+                if refused == 0 {
+                    audit::append(Event::new("auth.login").result("denied").actor(actor).reason(LOCKED)).await?;
+                }
+                db::query!("UPDATE login_failures SET refused = refused + 1 WHERE username = {key} AND source_hash = {source}")
+                    .update()
+                    .await?;
+                return Ok(false);
+            }
+            report_refused(refused, actor).await?;
+        }
+        db::query!(
+            "INSERT INTO login_failures (username, source_hash, failures, locked_until, updated_at) VALUES ({key}, {source}, 1, NULL, {now})
+             ON CONFLICT(username, source_hash) DO UPDATE SET
+                failures = CASE WHEN locked_until IS NULL THEN failures + 1 ELSE 1 END,
+                locked_until = NULL, refused = 0, updated_at = {now}"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            "UPDATE login_failures SET locked_until = {lock_at}
+             WHERE username = {key} AND source_hash = {source} AND failures >= {MAX_FAILED_LOGINS}"
+        )
+        .update()
+        .await?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Take back one reserved attempt: the directory or the node could not check the password.
+async fn release(key: &str, source: &str) -> laravel::Result<()> {
+    db::query!(
+        "UPDATE login_failures SET failures = MAX(failures - 1, 0),
+            locked_until = CASE WHEN failures - 1 >= {MAX_FAILED_LOGINS} THEN locked_until END
+         WHERE username = {key} AND source_hash = {source}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
+async fn forget(key: &str, source: &str) -> laravel::Result<()> {
+    db::query!("DELETE FROM login_failures WHERE username = {key} AND source_hash = {source}")
+        .delete()
+        .await?;
+    Ok(())
+}
+
+/// How often attempts were refused during a lock, beyond the one its event already stands for.
+async fn report_refused(refused: i64, actor: Option<&str>) -> laravel::Result<()> {
+    if refused > 1 {
+        let reason = format!("locked:+{}", refused - 1);
+        audit::append(
+            Event::new("auth.login")
+                .result("denied")
+                .actor(actor)
+                .reason(reason.as_str()),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Clear every counter of an account (inside a transaction): an administrator changed it.
+pub(super) async fn clear_lockout(user: &UserRow) -> laravel::Result<()> {
+    let name = name_key(&user.username);
+    let guid = user.ldap_guid.as_deref().map(guid_key);
+    let refused = db::query!("SELECT refused FROM login_failures WHERE username = {name} OR username = {guid}")
+        .select_as::<i64>()
+        .await?;
+    for refused in refused {
+        report_refused(refused, Some(&user.id)).await?;
+    }
+    db::query!("DELETE FROM login_failures WHERE username = {name} OR username = {guid}")
+        .delete()
+        .await?;
+    Ok(())
+}
+
+/// Write the repeat counts of locks that ended without another attempt. Called by the cleanup pass.
+pub async fn report_ended_locks() -> ApiResult<()> {
+    #[derive(db::FromRow)]
+    struct Row {
+        refused: i64,
+        user_id: Option<String>,
+    }
+    let now = now_ms();
+    tx(async |_| {
+        let rows = db::query!(
+            "SELECT f.refused, (SELECT u.id FROM users u WHERE lower(u.username) = f.username OR 'guid:' || u.ldap_guid = f.username LIMIT 1) AS user_id
+             FROM login_failures f WHERE f.refused > 0 AND f.locked_until <= {now}"
+        )
+        .select_as::<Row>()
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for row in rows {
+            report_refused(row.refused, row.user_id.as_deref()).await?;
+        }
+        db::query!("UPDATE login_failures SET refused = 0 WHERE refused > 0 AND locked_until <= {now}")
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Reason of a refusal during a lock; `reserve` has written its event.
+pub(super) const LOCKED: &str = "locked";
+
+/// A refused sign-in.
+pub(super) struct Refusal {
+    /// Audit reason code.
+    pub reason: &'static str,
+    /// The password was judged; false when the directory could not be asked.
+    pub counted: bool,
+}
+
+/// Limits the tries at one directory account from one source, whatever spelling finds it.
+pub(super) struct AccountLimit<'a> {
+    source: &'a str,
+}
+
+impl AccountLimit<'_> {
+    pub async fn reserve(&self, guid: &str) -> ApiResult<bool> {
+        reserve(&guid_key(guid), self.source, None).await
+    }
+    pub async fn release(&self, guid: &str) -> laravel::Result<()> {
+        release(&guid_key(guid), self.source).await
+    }
+    pub async fn forget(&self, guid: &str) -> laravel::Result<()> {
+        forget(&guid_key(guid), self.source).await
+    }
+}
+
+/// Check username + password with lockout. Used by login and enrollment; enrollment names the
+/// `owner` of its code, and a password is never tried on anybody else.
+pub async fn authenticate(peer: &Peer, username: &str, password: &str, owner: Option<&UserRow>) -> ApiResult<UserRow> {
+    let source = login_source(peer)?;
+    let key = name_key(username);
     let user = find_user_by_name(username).await?;
     let actor = user.as_ref().map(|u| u.id.clone());
-    if locked.is_some_and(|until| until > now) {
-        tx(async |_| {
-            audit::append(
-                Event::new("auth.login")
-                    .result("denied")
-                    .actor(actor.as_deref())
-                    .reason("locked"),
-            )
-            .await?;
-            Ok(())
-        })
-        .await?;
+    if !reserve(&key, &source, actor.as_deref()).await? {
         return Err(ApiErr::rate_limited());
     }
     // ADR 0005: a local account always uses its Argon2id hash; any other name goes to the
@@ -324,59 +515,57 @@ pub async fn authenticate(peer: &Peer, username: &str, password: &str) -> ApiRes
     let local = user.as_ref().is_some_and(|u| u.auth_source == "local");
     let ldap_on = matches!(super::ldap::config(), Ok(Some(_)));
     let (user, failure) = if local || !ldap_on {
-        let valid = match &user {
-            Some(user) if user.auth_source == "local" => {
-                verify_password(user.password_hash.clone(), password.into()).await
+        let (hash, usable) = match &user {
+            Some(user) if local => (user.password_hash.clone(), true),
+            _ => (DUMMY_HASH.into(), false),
+        };
+        let valid = match verify_password(hash, password.into()).await {
+            Ok(valid) => valid && usable,
+            Err(error) => {
+                release(&key, &source).await?;
+                return Err(error);
             }
-            _ => {
-                let _ = verify_password(DUMMY_HASH.into(), password.into()).await;
-                false
-            }
+        };
+        let wrong = Refusal {
+            reason: "invalid_credentials",
+            counted: true,
         };
         if valid {
             (user, None)
         } else {
-            (None, Some(("invalid_credentials", true, "auth.login")))
+            (None, Some((wrong, "auth.login")))
         }
     } else {
-        match super::ldap::sign_in(user.as_ref(), username, password).await {
+        let limit = AccountLimit { source: &source };
+        match super::ldap::sign_in(user.as_ref(), owner, username, password, &limit).await {
             Ok(row) => (Some(row), None),
-            Err((reason, counted)) => (None, Some((reason, counted, "auth.ldap.denied"))),
+            Err(refusal) => (None, Some((refusal, "auth.ldap.denied"))),
         }
     };
-    if let Some((reason, counted, kind)) = failure {
-        let lock_at = now + LOCKOUT_MS;
+    if let Some((refusal, kind)) = failure {
         tx(async |_| {
-            if counted {
-                db::query!(
-                    "INSERT INTO login_failures (username, source_hash, failures, locked_until, updated_at) VALUES ({name}, {source}, 1, NULL, {now})
-                     ON CONFLICT(username, source_hash) DO UPDATE SET
-                        failures = CASE WHEN locked_until IS NOT NULL AND locked_until <= {now} THEN 1 ELSE failures + 1 END,
-                        locked_until = CASE WHEN locked_until IS NOT NULL AND locked_until <= {now} THEN NULL ELSE locked_until END,
-                        updated_at = {now}"
+            if !refusal.counted {
+                release(&key, &source).await?;
+            }
+            if refusal.reason != LOCKED {
+                audit::append(
+                    Event::new(kind)
+                        .result("denied")
+                        .actor(actor.as_deref())
+                        .reason(refusal.reason),
                 )
-                .insert()
-                .await?;
-                db::query!(
-                    "UPDATE login_failures SET locked_until = {lock_at}, failures = 0
-                     WHERE username = {name} AND source_hash = {source} AND failures >= {MAX_FAILED_LOGINS}"
-                )
-                .update()
                 .await?;
             }
-            audit::append(Event::new(kind).result("denied").actor(actor.as_deref()).reason(reason)).await?;
             Ok(())
         })
         .await?;
         return Err(ApiErr::unauthorized("invalid_credentials"));
     }
     let user = user.expect("valid credentials imply a user");
+    forget(&key, &source).await?;
     if user.status != "ACTIVE" {
         return Err(ApiErr::forbidden("user_inactive"));
     }
-    db::query!("DELETE FROM login_failures WHERE username = {name} AND source_hash = {source}")
-        .delete()
-        .await?;
     Ok(user)
 }
 
@@ -393,7 +582,7 @@ struct DeviceAuth {
 /// POST /auth/login: password + approved certificate (device, or the admin browser certificate).
 pub async fn login(peer: &Peer, username: &str, password: &str) -> ApiResult<TokenPair> {
     let fingerprint = peer.fingerprint()?.to_string();
-    let user = authenticate(peer, username, password).await?;
+    let user = authenticate(peer, username, password, None).await?;
     let device = db::query!("SELECT id, user_id, status FROM devices WHERE cert_fingerprint = {fingerprint}")
         .select_one_as::<DeviceAuth>()
         .await?;
@@ -403,7 +592,11 @@ pub async fn login(peer: &Peer, username: &str, password: &str) -> ApiResult<Tok
             return Err(ApiErr::forbidden("device_pending"));
         }
         Some(_) => return Err(ApiErr::forbidden("device_not_allowed")),
-        None if user.admin_cert_fingerprint.as_deref() == Some(fingerprint.as_str()) => None,
+        None if user.admin_cert_fingerprint.as_deref() == Some(fingerprint.as_str()) => {
+            // Registered by fingerprint only, or before the end date was kept.
+            super::identity::keep_admin_cert_end(&user.id, &fingerprint, peer.0.cert_not_after).await?;
+            None
+        }
         None => return Err(ApiErr::forbidden("device_not_allowed")),
     };
     let session = new_id();
@@ -546,7 +739,7 @@ async fn ldap_refresh_check(token_hash: &str, fingerprint: &str) -> ApiResult<()
     }
     let now = now_ms();
     tx(async |_| {
-        db::query!("UPDATE users SET status = 'DISABLED', updated_at = {now} WHERE id = {row.user_id} AND status = 'ACTIVE'").update().await?;
+        db::query!("UPDATE users SET status = 'DISABLED', disabled_by = 'ldap', updated_at = {now} WHERE id = {row.user_id} AND status = 'ACTIVE'").update().await?;
         db::query!("UPDATE auth_sessions SET revoked_at = {now}, revoke_reason = 'LDAP_DISABLED' WHERE user_id = {row.user_id} AND revoked_at IS NULL")
             .update()
             .await?;
@@ -734,4 +927,39 @@ async fn active_identity(
         None => {}
     }
     Ok(Ok(user.roles()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn password_hashing_concurrency_is_bounded() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        let work = || {
+            PEAK.fetch_max(RUNNING.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        };
+        let runs = (0..argon2_permits() * 4).map(|n| async move {
+            if n % 4 == 0 {
+                // A request that gives up while its run goes on.
+                let _ = tokio::time::timeout(Duration::from_millis(5), argon2(work)).await;
+            } else {
+                argon2(work).await.unwrap();
+            }
+        });
+        futures_util::future::join_all(runs).await;
+        let peak = PEAK.load(Ordering::SeqCst);
+        assert!((1..=argon2_permits()).contains(&peak), "{peak} at once");
+    }
+
+    #[test]
+    fn every_spelling_of_a_name_shares_one_counter() {
+        assert_eq!(name_key(" AYSE "), name_key("ayse"));
+        assert_eq!(name_key(&"x".repeat(300)).len(), 64);
+    }
 }
