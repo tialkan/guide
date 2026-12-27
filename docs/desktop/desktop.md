@@ -73,7 +73,7 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
 - **Hatalar**: ana metin öneridir (`UiError::text`); ham kod gösterilmez. Yöneticiye iletilecek istek kimliği varsa ikinci satırdadır.
 - **Profil başka yerde açık**: aynı profil ikinci pencerede ya da `guide` komutunda açıksa sihirbaz yerine bu bilgi
   gösterilir; öteki süreç kapanınca uygulama kendiliğinden sürer.
-- **Kapanış**: tamamlanmamış gönderim/indirme/teslim onayı varsa kapanış iptal edilir ve uyarı penceresi açılır. macOS'ta Cmd+Q bu uyarıyı atlar; yarım iş sonraki açılışta sürer.
+- **Kapanış**: tamamlanmamış gönderim/indirme/teslim onayı varsa kapanış iptal edilir ve uyarı penceresi açılır. macOS'ta Cmd+Q bu uyarıyı atlayabilir (koddan görüldü, denenmedi); yarım iş sonraki açılışta sürer.
 
 ## Paketleme (`crates/guide-desktop/packaging/`)
 

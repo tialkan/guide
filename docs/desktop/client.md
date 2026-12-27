@@ -14,7 +14,11 @@ Kod: `crates/guide-client` (kütüphane `guide_client`, ikili `guide`). Masaüst
 | `device.csr.pem`, `device.crt.pem` | TLS CSR ve cihaz sertifikası: yaprak + ara (issuing) CA; kök sunulmaz (açık veri) |
 | `trust.json` | TOFU parmak izi deposu (alıcılar, mesaj ve dosya gönderenler) |
 | `profile.lock` | profil başına tek süreç kilidi (içeriksiz; işletim sistemi kilidi) |
-| `journal.json` | alma günlüğü: transferId, hedef dizin, aşama, imzalı makbuz |
+| `peers.json` | sohbetlerin bu cihazda sabitlenen kişileri; edge listesi bunu değiştiremez |
+| `cursors.json` | sohbet başına son okunan yer |
+| `cert-renewal` | son sertifika yenileme denemesi (24 saatte en çok bir deneme) |
+| `local.enc` | şifreli yerel mesaj geçmişi ve aktarım adları. **Mesaj geçmişi yalnız cihazda durur**; cihaz kaybolursa sunucudan geri gelmez |
+| `journal.json` | alma günlüğü: transferId, hedef dizin, aşama, imzalı makbuz. Dosya adı, yolu ve özeti yalnız alım sürerken açık durur; teslim bitince şifreli depoya geçer |
 | `tmp/send-<id>/` | göndericinin şifreli parça kopyası (`NNNNNN.chunk`, `envelope.json`, `state.json`) |
 
 **Özel anahtarlar** (cihaz anahtar paketi `DeviceKeys::to_pkcs8_bundle`, TLS anahtarı, yenileme belirteci)
@@ -40,7 +44,7 @@ guide --profile alice enroll --code ABCD-... --user alice [--device-name alice-m
 guide --profile alice enroll --wait [--timeout 900]   # 3 sn'de bir yoklar (edge: adres başına 30/dk);
 #   APPROVED → yaprak + ara CA profile yazılır, TLS istemcisi yenilenir; REJECTED → çıkış 3, zaman aşımı → 4
 #   (--code ile --wait birlikte de verilebilir)
-guide --profile alice renew-cert                      # mevcut mTLS oturumuyla sertifika yenileme (yanıt kaybında aynı CSR ile kurtarır)
+guide --profile alice renew-cert                      # elle yenileme; parolalı giriş, ömrün üçte ikisi geçince kendisi yeniler. Mevcut mTLS oturumuyla sertifika yenileme (yanıt kaybında aynı CSR ile kurtarır)
 guide --profile alice enroll --reenroll --code K --user alice   # sertifika geçersiz/iptal → yeni anahtarlarla yeniden kayıt
 # Eski elle akış (sertifika profilde varsa `enroll` bunu kullanır):
 #   guide --profile alice csr ; kurum imzalar (pki:issue-device --csr) ; guide --profile alice import-cert ./alice.crt.pem
@@ -78,8 +82,9 @@ makbuz baytlarını yeniden gönderir. Makbuz dosyanın o anda doğrulanıp kayd
 silinmiş olsa da gönderilir. Inode eşleşmesiyle ikinci kopya oluşmaz. Doğrulama hatasında
 geçici dosya silinir, yayın ve makbuz yok.
 
-**Gönderenin anahtarı:** mesajlardaki güven modeliyle aynıdır. Onaylı iz: alım sürer. İlk kez görülen cihaz: alım sürer,
-iz kendiliğinden onaylanmaz (`ReceiveOutcome::sender_trust = New`). Onaylanandan farklı iz: hiçbir şey indirilmeden
+**Gönderenin anahtarı:** mesajlardaki güven modeliyle aynıdır. Onaylı iz: alım sürer. İlk kez görülen cihaz: arayüzler ve
+`guide receive` indirmeden önce sorar (`incoming_trust`). Kütüphane alımı durdurmaz ve izi kendiliğinden onaylamaz (`ReceiveOutcome::sender_trust = New`);
+`guide watch --auto-accept` sormadan alır ve onaylanmadığını yazar. Onaylanandan farklı iz: hiçbir şey indirilmeden
 `ClientError::SenderKeyChanged(PendingTrust)` döner, aktarım kuyrukta kalır. Kullanıcı eski ve yeni izi görür; onaylarsa
 `receive_approved(id, dir, &[(cihaz, iz)])` yalnız o iz için sürer ve izi `trust.json`'a yazar.
 
@@ -93,7 +98,8 @@ Paylaşım sürerken aktarımları `tmp/share-<id>.json` tutar; uygulama mesajı
 `transfer.available/changed` yalnız ipucu: durum her zaman `GET /transfers/{id}` ile okunur. Her bağlanışta
 önce mesajlar çekilir, yarım kalan alımlar ve (otomatik kabulde) gelen kutusu sıraya alınır; aynı anda tek alım çalışır,
 WS pompası onu beklemez. Bağlantı koparsa edge üzerinden süren indirme bitirilir, sonra yeniden bağlanılır. Kopmada 1,2,4,8,16, en çok 30 sn, rastgele sapmalı bekleme.
-`session.revoked` → oturum kapanır.
+`session.revoked` → oturum kapanır. Sunucu planlı kapanırken bu iletiyi göndermez: Close 1001 (`restart`) gelir, oturum sürer ve istemci yeniden bağlanır.
+0.1.1 sunucusunun `SHUTDOWN` nedenli iletisi de oturumu bitirmez. Parça yükleme ve indirme isteği 130 sn'de zaman aşımına uğrar.
 
 ## Edge API varsayımları (sözleşmede olmayanlar)
 
@@ -126,6 +132,9 @@ Kayıt isteği bir kez gönderilir, yinelenmez: edge isteği kabul edince kod ha
 `ENROLLMENT_UNCONFIRMED` döner ve kullanıcıya yöneticiden yeni kod istemesi söylenir.
 Oturum: `Guide::open(profile, store).await`, `.with_progress(sink)`, `enroll` (elle akış), `login`, `logout`, `whoami`, `device_fingerprint`, `tls_config`.
 
+**Girişte yenileme.** `login`, sertifikanın üçte ikisi geçtiyse yeniler ve aynı parolayla yeniden girer. Yenilenemezse giriş yine sürer.
+Yenileme cihazın imza ve sarma anahtarlarını değiştirmez (F-22).
+
 **Sertifika yenileme ve yanıt kaybı (ADR 0008).** Edge yeni sertifikayı keserken aynı işlemde cihaz bağını
 yeniye çevirir ve eskisini iptal eder (CRL + oturum sonu). İstemci yeni anahtarı **ve CSR'ı** istekten önce aday
 olarak saklar (`tls-key-next`, `tls-csr-next`). Yanıt kaybolursa `renew_certificate` (veya `recover_renewal`)
@@ -141,7 +150,7 @@ istemci `pending_renewal_candidate_is_kept_for_recovery`. REJECTED yoklamasında
 Gönder: `directory`, `resolve_recipient`, `trust_status` (onay ekranı için New/Known/Changed), `send_file(entry, TrustDecision, path)`, `drive_upload(id)`, `cancel`, `outbox`.
 Al: `inbox`, `receive(id, dir)`, `receive_approved(id, dir, onaylar)`, `reject`, `status`, `journal()` (`JournalEntry::status_text`), `resume` (yarım kalan bütün alımlar ve gönderimler).
 Canlı: `watch(Option<dir>)` (uzun süreli görev; iptal için tokio görevini durdurun).
-P2P: `with_p2p(P2pConfig)` yerleşik WebRTC motoru (CLI ve masaüstü varsayılan açık; `GUIDE_P2P=off` kapatır). Ayrıntı: `docs/desktop/p2p.md`.
+P2P: `with_p2p(P2pConfig)` yerleşik WebRTC motoru (CLI ve masaüstü varsayılan açık; `GUIDE_P2P=off` kapatır; Windows'ta arayüz adı okunamadığı için kullanılmaz). Alıcı tarafında yalnız `guide watch --auto-accept` doğrudan yolu kabul eder. Ayrıntı: `docs/desktop/p2p.md`.
 
 Kurum P2P politikası (ADR 0009, F-27): istemci her doğrudan denemeden önce `GET /me` yanıtındaki `p2pPolicy {allowedCidrs, allowMdns, version}` alanını okur ve `P2pConfig::apply_policy` ile uygular. Aday süzgeci ve seçili çift özel adres, tünel olmayan arayüz **ve** politika listesi koşullarının hepsini arar; iki uçtan biri listede değilse `CONNECT_FAILED` → TCP. Politika yoksa (eski edge, hata) P2P denenmez. mDNS yalnız politikadaki `allowMdns` ile belirlenir. Sayfalı liste: `Api::list_transfers_page(dir, state, cursor, limit)` (F-15).
 İlerleme: `Progress::{Sealing, Uploading, Downloading, State, RouteFallback, Published, ReceiptSent, ReceiptPending, Event, Reconnecting, DirectPath}`
@@ -160,10 +169,12 @@ Gerçek edge'e karşı istemci testi: `tests/system/tests/client.rs`.
 - `messaging.rs`: `send_sealed` (GET devices → TOFU → seal → POST), `ingest`/`sync_conversation` (doğrula → yerel depo → ack). Ağ katmanı `MessageApi` arkasında; birim testleri sahte edge ile.
 - **Yeniden mühürleme kuralı:** `409 conversation_version`/`recipients_mismatch` → cihazlar yeniden okunur, TOFU yeniden çalışır, **yeni messageId** ile mühürlenir (sözleşme: aynı id + farklı gövde → 409). Başka 409 → bir kez yeni id. En çok iki yeniden mühürleme. Ağ yeniden denemesi aynı baytları gönderir (aynı id + aynı gövde → 200).
 - **Grup TOFU:** tüm yeni/değişen cihazlar `ClientError::TrustRequired(Vec<PendingTrust>)` ile birlikte döner; onay (cihaz, parmak izi) çiftine bağlıdır. Kendi cihazın dizin kaydı yerel anahtarla karşılaştırılır. Onaylanmayan cihaz atlanmaz (edge tam küme ister), mesaj gönderilmez.
-- **Gelen:** gönderen anahtarı `/devices/{id}/keys/{v}`; parmak izi güven deposuyla karşılaştırılır (Known/New/Changed olarak saklanır, otomatik onaylanmaz). Doğrulanamayan mesaj yerelde `Failed` olarak işaretlenir, ack edilmez, yeniden denenmez. Okunmamış sayısı yereldir.
+- **Gelen:** gönderen anahtarı `/devices/{id}/keys/{v}`; parmak izi güven deposuyla karşılaştırılır (Known/New/Changed olarak saklanır, otomatik onaylanmaz). Doğrulanamayan mesaj yerelde `Failed` olarak işaretlenir, ack edilmez, yeniden denenmez. Daha yeni protokol sürümündeki mesaj bozuk sayılmaz: `UNSUPPORTED_VERSION` ile atlanır, onaylanmaz ve sunucuda bekler. Edge başka kişinin cihazını listelerse gönderim `FOREIGN_DEVICE` ile durur. Okunmamış sayısı yereldir.
 - **Yerel şifreli depo** `profil/local.enc`: satır başına AES-256-GCM (anahtar KeyStore'da `local-store-key`), mesaj içeriği, konuşma görünümü ve aktarım üst verisi (dosya adı, karşı taraf). Edge'e dosya adı gönderilmez. Dosyaya yalnız ekleme yapılır; açılışta, yerini yenisi almış satırlar en az 64 ve toplamın dörtte biri kadarsa dosya yeniden yazılır: güncel durum yeni rastgele nonce'larla mühürlenir, geri açılıp karşılaştırılır, geçici dosya + fsync + yeniden adlandırma ile yerine konur. Mesaj silinmez. Ekleme ve yeniden yazma `local.enc.lock` ile sıralanır.
   - **Bozulma.** Yarım kalmış son ekleme atılır. Tam ama çözülemeyen son satır, bir sonraki eklemeden önce kesilir; dosyanın o hali `local.enc.bozuk-<tarih>` adıyla kenarda saklanır. Başka yerdeki bozulmada ya da anahtar kaybında depo durur (`LOCAL_STORE`) ve dosyaya dokunulmaz: sessiz onarım, kurcalamayı da gizlerdi. `guide chat recover` (`Guide::recover_local_store`) yalnız istenince çalışır. Eski dosyayı saklar, okunabilen kayıtları bırakır, atlanan kayıt sayısını söyler. Yerel geçmiş silinirken bu kopyalar da silinir.
   - **Bellek kopyası.** Çözülmüş kayıtlar uygulama açıkken bellekte açık metin olarak durur; böylece yeni bir mesaj bütün geçmişi yeniden çözmez. Belleği okuyabilen biri zaten anahtarı da okuyabilir, yine de bu bilinçli bir tercihtir. Dosyanın kimliği, boyutu ya da değişme zamanı farklıysa dosya baştan okunur.
+- **Makbuz:** gönderen istemci alıcının imzalı makbuzunu kendisi de doğrular ve sonucu aktarımla saklar. Eski sürümle ya da doğrudan yoldan giden dosyada sonuç "denetlenmedi"dir.
+- **Yerel silme:** `Guide::wipe_local_messages` geçmişi, bozuk kopyaları ve yarım indirmelerin açık parçasını siler.
 - **İki aşamalı gönderim:** `begin_send` (kimlik hemen, `Progress::SendStarted`) + `finish_send`.
 - **Devam eden indirme:** doğrulanmış parçalar şifreli olarak `tmp/recv-<id>/sealed.bin`'e eklenir; yeniden denemede yeni bir `Opener`'dan geçirilerek `.part` yeniden kurulur, yalnız kalan parçalar indirilir. Geçici disk ~2× dosya boyutu (guide-crypto'ya "doğrulanmış düz metin önekinden devam" API'si eklenirse kalkar).
 - **Bütünlük bildirimi:** edge kaynaklı doğrulama hatasında `POST /transfers/{id}/reject {expectedVersion, reason:"INTEGRITY_FAILED"}` (en iyi çaba).
