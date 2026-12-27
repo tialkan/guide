@@ -602,10 +602,13 @@ impl App {
                 self.banner = Some((Tone::Ok, "Bu cihazdaki mesajlar silindi.".into(), String::new()));
             }
             Evt::Directory(d) => {
-                let key = |p: &PendingTrust| (p.entry.fingerprint.clone(), p.status);
+                let key = |p: &PendingTrust| {
+                    let e = &p.entry;
+                    (e.fingerprint.clone(), p.status, e.user_id, e.display_name.clone())
+                };
                 let before = self.chosen().map(key);
                 self.directory = d;
-                // The tick was given for this very key.
+                // The tick was given for this very key of this very person.
                 if self.chosen().map(key) != before {
                     self.trust_ok = false;
                     self.copied = false;
@@ -719,6 +722,8 @@ impl App {
                     self.meta.insert(m.transfer_id, m);
                 }
             }
+            // Asked for while a login was under way: the signed-in view is not made read-only.
+            Evt::Offline { .. } if self.me.is_some() => {}
             Evt::Offline { chats, reason } => {
                 self.chat.list = chats;
                 self.chat.offline = Some(reason);
@@ -3629,10 +3634,16 @@ mod tests {
         moved.reverse();
         a.handle(Evt::Directory(moved));
         assert_eq!((a.selected, a.trust_ok), (Some(id), true));
-        let mut other = list;
+        let mut other = list.clone();
         other[7].entry.fingerprint = "baska".into();
         a.handle(Evt::Directory(other));
         assert_eq!((a.selected, a.trust_ok), (Some(id), false));
+        a.handle(Evt::Directory(list.clone()));
+        a.trust_ok = true;
+        let mut other = list;
+        other[7].entry.display_name = "Başkası".into();
+        a.handle(Evt::Directory(other));
+        assert!(!a.trust_ok, "the tick was for the person shown");
         a.handle(Evt::Directory(vec![]));
         assert_eq!(a.selected, None);
     }
@@ -3827,6 +3838,40 @@ mod tests {
         })));
         w.state_mut().handle(Evt::LoggedOut);
         assert!(w.state().wiz.locked_out);
+    }
+
+    #[test]
+    fn the_stored_chats_do_not_replace_a_session() {
+        let conv = Uuid::new_v4();
+        let (mut a, _cmds) = signed_in(vec![chat(conv, "Bütçe", 0)]);
+        // The answer to a click made while the login was still under way.
+        a.handle(Evt::Offline {
+            chats: vec![],
+            reason: "bağlı değil".into(),
+        });
+        assert!(a.chat.offline.is_none() && a.chat.list.len() == 1);
+    }
+
+    #[test]
+    fn a_stopped_upload_is_not_sent_a_second_time() {
+        let (mut a, _cmds) = signed_in(vec![]);
+        a.tab = Tab::Outbox;
+        let id = Uuid::new_v4();
+        a.handle(Evt::Lists {
+            inbox: vec![],
+            senders: HashMap::new(),
+            outbox: vec![transfer(id, "UPLOADING")],
+            journal: vec![],
+        });
+        let r = a.out_row(id);
+        r.path = Some("rapor.pdf".into());
+        r.state = Some(TransferState::Uploading);
+        // The client finishes this one itself on the next connection.
+        r.local_err = Some(UiError::msg("Bu ağdan erişime izin yok."));
+        let mut w = window(a);
+        w.run();
+        assert!(w.query_by_label("Yeni gönderim").is_none());
+        assert!(w.query_by_label("İptal et").is_some());
     }
 
     #[test]

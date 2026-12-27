@@ -388,7 +388,8 @@ pub fn trust_text(p: &PendingTrust, own: bool) -> String {
 /// What the Outgoing list offers for a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutAction {
-    /// Active: can be cancelled.
+    /// Active: can be cancelled. After a local error too: the client goes on with it by itself once
+    /// it can, so a second send of the file now could reach the recipient twice.
     Cancel,
     /// Local transient error while still resumable: continue upload from spool.
     Resume,
@@ -406,8 +407,7 @@ pub fn out_action(state: TransferState, local_error_retryable: Option<bool>) -> 
     }
     match local_error_retryable {
         Some(true) => OutAction::Resume,
-        Some(false) => OutAction::Resend,
-        None => OutAction::Cancel,
+        Some(false) | None => OutAction::Cancel,
     }
 }
 
@@ -736,7 +736,7 @@ mod tests {
         use TransferState::*;
         assert_eq!(out_action(Uploading, None), OutAction::Cancel);
         assert_eq!(out_action(Uploading, Some(true)), OutAction::Resume);
-        assert_eq!(out_action(Preparing, Some(false)), OutAction::Resend);
+        assert_eq!(out_action(Preparing, Some(false)), OutAction::Cancel);
         assert_eq!(out_action(Failed, None), OutAction::Resend);
         assert_eq!(out_action(Expired, None), OutAction::Resend);
         assert_eq!(out_action(Delivered, None), OutAction::None);
