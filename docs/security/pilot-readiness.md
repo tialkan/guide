@@ -4,7 +4,7 @@
 >
 > İzin gelene kadar tek seçenek sentetik verilerle yürütülecek bir laboratuvar senaryosudur (AYBÜ TBMYO laboratuvarı ya da eşdeğer izole ortam). Bu senaryo bir pilot gösterimi olarak **henüz yürütülmemiştir**; adımların teknik karşılıkları kabul testlerinde ve Pi 5 sahasında ayrı ayrı sınandı (aşağıdaki tablo).
 >
-> Durum sütunları 22.12.2026'da güncellendi.
+> Durum sütunları 22.12.2026'da güncellendi; mevzuat, sertifika ve cihaz değişimi satırları 27.12.2026'da eklendi.
 >
 > Kaynak ağaç özeti (`treeDigest`) 23.12.2026'dan beri panel dosyalarını (`resources/`, `public/`) da kapsar; daha eski kanıtlardaki özetler önceki yöntemle üretilmiştir ve yenileriyle karşılaştırılamaz.
 
@@ -12,7 +12,7 @@
 
 **Pilot BLOKE.** Gerekçeler:
 
-1. ~~Açık Yüksek bulgu var (F-01).~~ 17.12.2026: F-01 düzeltildi (`findings.md`); açık Yüksek bulgu yok. Orta: F-07, F-27 17.12.2026 son turda kodda kapatıldı; F-06 kısmi (denetim/imha kaydı/makbuz süreleri uygulandı, değerler kurum kararı; oturum, belirteç, aktarım üst verisi ve hesap temizliği yok); F-10 kısmi (gerçek Windows/Linux koşusu yok). Düşük bulgu açık kalmadı.
+1. ~~Açık Yüksek bulgu var (F-01).~~ 17.12.2026: F-01 düzeltildi (`findings.md`); açık Yüksek bulgu yok. Orta: F-07, F-27 17.12.2026 son turda kodda kapatıldı; F-06 kısmi (denetim/imha kaydı/makbuz süreleri uygulandı, değerler kurum kararı; oturum, belirteç, aktarım üst verisi ve hesap temizliği yok); F-10 kısmi (gerçek Windows/Linux koşusu yok). Düşük bulgu açık kalmadı. 27.12.2026: oturum ve belirteç temizliği eklendi; F-22 kısmi (istemci cihaz anahtarını yenilemiyor).
 2. **Kurum onayı ve veri sorumlusu incelemesi yok.**
 3. **Bağımsız değerlendirme ve hedef platform kanıtı yok.** Yönetim paneli (G03), masaüstü uygulaması (G04) ve uçtan uca testler artık var. Ancak masaüstü penceresi üzerinden uçtan uca akış ayrıca koşulmadı, gerçek Windows ve Linux makinelerinde kurulum denenmedi (T14).
 
@@ -23,6 +23,10 @@
 | Kurum onayı (pilot izni, kapsam, süre, katılımcılar) | **YOK — KURUM KARARI BEKLİYOR** | — | Kurum yönetimi |
 | Veri sorumlusu incelemesi (işleme şartı, aydınlatma, saklama süreleri) | **YOK — KURUM KARARI BEKLİYOR** | `privacy-register.md`, `retention.md` taslak | Veri sorumlusu, KVKK irtibat kişisi |
 | Etik kurul veya araştırma izni (H1–H4 ölçümleri gerçek kullanıcıyla yapılacaksa) | **YOK — KURUM KARARI BEKLİYOR** | — | Proje yürütücüsü |
+| Kriptolu haberleşme izni (5809 sayılı Kanun m.39 ve bağlı yönetmelik; milli kripto kuralı ve lokal alan istisnası) | **YOK, HUKUKİ GÖRÜŞ BEKLİYOR** | `mevzuat-eslemesi.md`; sorular yazıldı, görüş alınmadı | Kurum hukuk birimi |
+| Siber güvenlik ürünü tedarik şartı (7545 sayılı Kanun m.7) | **YOK, HUKUKİ GÖRÜŞ BEKLİYOR** | `mevzuat-eslemesi.md`; GUIDE'ın yetki belgesi yok | Kurum hukuk birimi |
+| Cihaz sertifikaları (90 gün) | **Kodda hazır, dağıtım bekliyor** | v0.1.1 cihazları sertifikaları bitmeden 0.1.2'ye geçmeli (`../release/v0.1.2.md`) | Kurum BT birimi |
+| Cihaz değişimi yönergesi: mesaj geçmişi yalnız cihazda durur, kaybolan ya da değişen cihazdan geri gelmez | **Belge var, kullanıcıya duyurulmadı** | `../desktop/client.md`; taşıma ya da dışa aktarma işlevi yok | Kurum BT birimi |
 | Açık kritik bulgu yok | Sağlandı (iç incelemede kritik bulgu bulunmadı) | `findings.md` | A9 |
 | Açık yüksek bulgu yok | Sağlandı (17.12.2026; F-01 düzeltildi) | `findings.md` | A2, A5 |
 | Bağımsız güvenlik değerlendirmesi | **YAPILMADI** | `owasp-matrix.md` §3 | Kurum / dış hizmet |
