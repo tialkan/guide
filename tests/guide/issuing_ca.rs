@@ -727,6 +727,8 @@ async fn an_expired_certificate_ends_connections_that_outlive_it(app: Applicatio
     })
     .await
     .expect("the socket is closed");
+    // The tests of this process share the hub: a policy changed in another one is announced here too.
+    let rest: Vec<_> = rest.iter().filter(|t| !t.contains("\"policy.changed\"")).collect();
     assert!(rest.is_empty(), "{rest:?}");
     app.travel_back();
 }

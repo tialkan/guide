@@ -588,17 +588,22 @@ type Window = (Instant, u32);
 /// Messages posted per (data directory, device) in the running minute.
 static POSTED: LazyLock<Mutex<HashMap<(PathBuf, String), Window>>> = LazyLock::new(Default::default);
 
+const MINUTE: Duration = Duration::from_secs(60);
+
 fn within_rate(device: &str) -> bool {
-    const MINUTE: Duration = Duration::from_secs(60);
     let mut posted = POSTED.lock().unwrap();
     if posted.len() > 4096 {
         posted.retain(|_, (since, _)| since.elapsed() < MINUTE);
     }
-    let (since, count) = posted
-        .entry((data_dir(), device.to_string()))
-        .or_insert((Instant::now(), 0));
-    if since.elapsed() >= MINUTE {
-        (*since, *count) = (Instant::now(), 0);
+    let now = Instant::now();
+    let window = posted.entry((data_dir(), device.to_string())).or_insert((now, 0));
+    counted(window, now)
+}
+
+/// Count one more message at `now`; `false` above the limit of the running minute.
+fn counted((since, count): &mut Window, now: Instant) -> bool {
+    if now.duration_since(*since) >= MINUTE {
+        (*since, *count) = (now, 0);
     }
     *count += 1;
     *count <= MESSAGES_PER_MINUTE
@@ -1057,4 +1062,21 @@ pub async fn purge_due() -> ApiResult<usize> {
         .await?;
     }
     Ok(purged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_gets_its_messages_back_after_a_minute() {
+        let start = Instant::now();
+        let mut window = (start, 0);
+        for _ in 0..MESSAGES_PER_MINUTE {
+            assert!(counted(&mut window, start + MINUTE / 2));
+        }
+        assert!(!counted(&mut window, start + MINUTE - Duration::from_millis(1)));
+        assert!(counted(&mut window, start + MINUTE));
+        assert_eq!(window, (start + MINUTE, 1));
+    }
 }

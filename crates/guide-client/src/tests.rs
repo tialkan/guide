@@ -742,6 +742,7 @@ mod p2p_engine {
             stall: Duration::from_millis(400),
             ..cfg()
         };
+        let (given_up, waiting) = tokio::sync::oneshot::channel::<()>();
         let silent = tokio::spawn({
             let c = c.clone();
             async move {
@@ -750,7 +751,7 @@ mod p2p_engine {
                     .await
                     .unwrap();
                 // Read but never acknowledge.
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                let _ = waiting.await;
                 link.close().await;
             }
         });
@@ -770,7 +771,8 @@ mod p2p_engine {
         )
         .await;
         assert_eq!(r, Err(guide_contracts::RouteReason::ProgressTimeout));
-        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(t0.elapsed() < cfg().stall, "the injected limit counts");
+        drop(given_up);
         link.close().await;
         silent.await.unwrap();
         std::fs::remove_dir_all(&f.root).unwrap();

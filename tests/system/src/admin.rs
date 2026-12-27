@@ -12,7 +12,8 @@ use crate::{Ctx, R};
 pub struct Admin {
     http: reqwest::Client,
     base: String,
-    token: String,
+    password: String,
+    token: tokio::sync::Mutex<String>,
 }
 
 pub struct Resp {
@@ -51,9 +52,20 @@ impl Admin {
     pub async fn login(edge: &Edge) -> R<Self> {
         let http = http_client(edge, true)?;
         let base = format!("{}/api/v1", edge.url());
+        let password = edge.admin_password.clone();
+        let token = Self::token(&http, &base, &password).await?.into();
+        Ok(Self {
+            http,
+            base,
+            password,
+            token,
+        })
+    }
+
+    async fn token(http: &reqwest::Client, base: &str, password: &str) -> R<String> {
         let r = http
             .post(format!("{base}/auth/login"))
-            .json(&json!({"username": "admin", "password": edge.admin_password}))
+            .json(&json!({"username": "admin", "password": password}))
             .send()
             .await
             .ctx("admin login")?;
@@ -62,17 +74,27 @@ impl Admin {
         if st != 200 {
             return Err(format!("admin login {st}: {v}"));
         }
-        let token = v["accessToken"].as_str().ok_or("accessToken yok")?.to_owned();
-        Ok(Self { http, base, token })
+        Ok(v["accessToken"].as_str().ok_or("accessToken yok")?.to_owned())
     }
 
+    /// The token lives ten minutes and a run on a busy machine takes longer: log in again then.
     pub async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> R<Resp> {
+        let mut token = self.token.lock().await;
+        let r = self.send(&method, path, &body, &token).await?;
+        if r.status != 401 || r.body["code"] != "token_expired" {
+            return Ok(r);
+        }
+        *token = Self::token(&self.http, &self.base, &self.password).await?;
+        self.send(&method, path, &body, &token).await
+    }
+
+    async fn send(&self, method: &reqwest::Method, path: &str, body: &Option<Value>, token: &str) -> R<Resp> {
         let mut rb = self
             .http
-            .request(method, format!("{}{path}", self.base))
-            .bearer_auth(&self.token);
+            .request(method.clone(), format!("{}{path}", self.base))
+            .bearer_auth(token);
         if let Some(b) = body {
-            rb = rb.json(&b);
+            rb = rb.json(b);
         }
         let r = rb.send().await.ctx(path)?;
         let status = r.status().as_u16();

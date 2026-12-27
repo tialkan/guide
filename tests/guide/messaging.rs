@@ -725,6 +725,7 @@ async fn posting_is_limited_per_device_and_minute(app: Application) {
     let (_, direct) = conversation(&alice, "DIRECT", &[&bob], None).await;
     let set = devices(&alice, direct.conversation_id).await;
     let first = seal(&alice, direct.conversation_id, set.version, &set, "ilk");
+    let started = std::time::Instant::now();
     post(&alice, &first).await.expect(201);
     let stale = seal(&alice, direct.conversation_id, set.version + 1, &set, "eski sürüm");
     for _ in 1..app::services::messaging::MESSAGES_PER_MINUTE {
@@ -735,6 +736,11 @@ async fn posting_is_limited_per_device_and_minute(app: Application) {
         &seal(&alice, direct.conversation_id, set.version, &set, "fazla"),
     )
     .await;
+    // A machine too busy for this many requests in a minute proves nothing here; the counting itself
+    // is tested without a clock in `services::messaging`.
+    if started.elapsed() >= std::time::Duration::from_secs(60) {
+        return;
+    }
     refused.expect(429);
     assert_eq!(refused.code(), "rate_limited");
     post(&alice, &first).await.expect(200);
