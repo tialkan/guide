@@ -87,8 +87,8 @@ pub enum ClientError {
     /// A direct chat lists a device of someone other than its two people.
     #[error("birebir sohbete {name} adına bir cihaz eklenmiş")]
     ForeignDevice { name: String },
-    /// Nobody could read it: the other person of a direct chat has no approved device.
-    #[error("alıcının onaylı cihazı yok")]
+    /// Nobody could read it: no other member of the chat has an approved device.
+    #[error("karşı tarafta onaylı cihaz yok")]
     NoRecipientDevice,
     /// Made by a newer client: neither damaged nor readable here.
     #[error("içerik daha yeni bir GUIDE sürümüyle hazırlanmış")]
@@ -131,6 +131,8 @@ impl ClientError {
             Ok(e) if status == 403 && e.code.to_ascii_lowercase().contains("pending") => Self::DevicePending {
                 request_id: e.request_id,
             },
+            // An open connection outlived the certificate; TLS refuses the next one.
+            Ok(e) if status == 401 && e.code == "certificate_expired" => Self::CertExpired,
             Ok(e) if status == 409 && e.code == "recipient_without_device" => Self::NoRecipientDevice,
             Ok(e) => Self::Api {
                 status,
@@ -254,7 +256,7 @@ impl ClientError {
                 "Hiçbir şey gönderilmedi. Bu sohbette yalnız ikinizin cihazları olabilir. Yöneticinize haber verin."
             }
             Self::NoRecipientDevice => {
-                "Hiçbir şey gönderilmedi. Alıcı bir cihaz kaydettiğinde ve yönetici onu onayladığında yeniden gönderin."
+                "Hiçbir şey gönderilmedi. Karşı tarafın bir cihazı kaydedilip yönetici tarafından onaylandığında yeniden gönderin."
             }
             Self::UnsupportedVersion => "GUIDE'ı güncelleyin ve yeniden deneyin. İçerik sunucuda bekliyor.",
             Self::LocalKeyVersion { .. } => {

@@ -6,6 +6,7 @@
 //! - `conversation_version` / `recipients_mismatch`: nothing was stored. Re-read the
 //!   devices, re-run TOFU, seal again with a **new** `messageId` (the contract answers
 //!   "same messageId + different body → 409", so a new body never reuses an id), once.
+//! - `409 recipient_without_device`: nobody else could read it. Final.
 //! - any other `409` (id collision): one more try with a new id and fresh devices.
 //! - transport retries inside `ApiClient` resend the byte-identical sealed message (same
 //!   id, same body → `200` with the same view), so a lost response never duplicates.
@@ -261,7 +262,7 @@ pub async fn devices_of<A: MessageApi>(api: &A, conv: Uuid) -> Result<Conversati
 /// [`check_devices`] for a conversation: also the people behind the devices. In a direct chat every
 /// device must belong to the user or to the person first seen there, or nothing is sent; someone new
 /// in a group is reported once like an unconfirmed device. `save` is for sending: it writes what was
-/// approved, and a direct chat then needs a device of the other person.
+/// approved, and somebody else must then have a device to read it with.
 pub async fn check_conversation<A: MessageApi>(
     api: &A,
     trust_path: &Path,
@@ -323,7 +324,7 @@ pub async fn check_conversation<A: MessageApi>(
         if noted {
             peers.save(&path)?;
         }
-        if known.is_none() && devs.devices.iter().all(|e| e.user_id == me.user_id) {
+        if devs.devices.iter().all(|e| e.user_id == me.user_id) {
             return Err(ClientError::NoRecipientDevice);
         }
     }
@@ -790,7 +791,11 @@ mod tests {
             let mut want: Vec<Uuid> = self.devices.lock().unwrap().iter().map(|d| d.device_id).collect();
             want.sort();
             let got: Vec<Uuid> = m.body.recipients.iter().map(|r| r.device_id).collect();
-            let r = if m.body.header.conversation_version != *self.version.lock().unwrap() {
+            let sender = m.body.header.sender_user_id;
+            let alone = self.devices.lock().unwrap().iter().all(|d| d.user_id == sender);
+            let r = if alone {
+                Err(conflict("recipient_without_device"))
+            } else if m.body.header.conversation_version != *self.version.lock().unwrap() {
                 Err(conflict("conversation_version"))
             } else if got != want {
                 Err(conflict("recipients_mismatch"))
@@ -1007,11 +1012,31 @@ mod tests {
         assert_eq!(sealed.body.recipients.len(), 3, "own device included");
     }
 
+    /// Bob's only device is revoked: before our look at the group, and between it and the message.
+    #[tokio::test]
+    async fn a_message_nobody_could_read_is_not_tried_again() {
+        let w = world();
+        let tp = w.dir.join("trust.json");
+        let a = entry(w.alice.0, w.alice.1, &w.alice.2, "Alice");
+        let b = entry(w.bob.0, w.bob.1, &w.bob.2, "Bob");
+        let me = me(&w.alice);
+        let yes = [(w.bob.1, w.bob.2.fingerprint())];
+        let fe = edge(&w, vec![a.clone(), b]);
+        *fe.race.lock().unwrap() = Some((3, vec![a]));
+        for posts in [1, 0] {
+            let r = send_sealed(&fe, &tp, &me, &yes, fe.conv, &plain("x")).await;
+            assert_eq!(r.unwrap_err().code(), "RECIPIENT_WITHOUT_DEVICE");
+            assert_eq!(std::mem::take(&mut *fe.posts.lock().unwrap()).len(), posts);
+        }
+    }
+
     #[tokio::test]
     async fn persistent_conflict_is_bounded() {
         let w = world();
         let a = entry(w.alice.0, w.alice.1, &w.alice.2, "Alice");
-        let fe = edge(&w, vec![a.clone()]);
+        let b = entry(w.bob.0, w.bob.1, &w.bob.2, "Bob");
+        let fe = edge(&w, vec![a, b]);
+        let yes = [(w.bob.1, w.bob.2.fingerprint())];
         let me = Me {
             user_id: w.alice.0,
             device_id: w.alice.1,
@@ -1045,7 +1070,7 @@ mod tests {
                 self.0.ack(ids)
             }
         }
-        let e = send_sealed(&Always(&fe), &w.dir.join("t.json"), &me, &[], fe.conv, &plain("x"))
+        let e = send_sealed(&Always(&fe), &w.dir.join("t.json"), &me, &yes, fe.conv, &plain("x"))
             .await
             .unwrap_err();
         assert!(e.is_api_code("conversation_version"));

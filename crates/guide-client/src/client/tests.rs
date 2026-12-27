@@ -638,6 +638,28 @@ async fn a_running_download_does_not_hold_up_a_reconnect() {
     drop(download);
 }
 
+/// The certificate ran out on an open connection. A new session would not help, a new enrollment
+/// does.
+#[tokio::test]
+async fn an_expired_certificate_is_not_a_lost_session() {
+    let e = Edge::new().await;
+    let g = &e.guide;
+    g.api.access_token().await.unwrap();
+    e.seen.lock().unwrap().clear();
+    let no = json!({"code": "certificate_expired", "requestId": "r", "retryable": false});
+    for line in ["GET /", "POST /"] {
+        e.on(line, 401, no.clone());
+    }
+    let end = tokio::time::timeout(Duration::from_secs(10), g.watch(None)).await;
+    assert_eq!(end.unwrap().unwrap_err().code(), "CERT_EXPIRED");
+    e.seen.lock().unwrap().clear();
+    assert_eq!(g.directory(None).await.unwrap_err().code(), "CERT_EXPIRED");
+    assert_eq!(*e.seen.lock().unwrap(), ["GET /directory"]);
+    let refused = g.api.refresh_now("a").await.unwrap_err();
+    assert!(refused.code() == "CERT_EXPIRED" && !refused.ends_session());
+    assert!(g.store.get(ITEM_REFRESH).unwrap().is_some());
+}
+
 /// The history is erased while a receipt is being fetched.
 #[tokio::test]
 async fn a_receipt_check_brings_no_erased_record_back() {
