@@ -50,8 +50,8 @@ Bu süreler ve m.7/3'ün güncel metni kurumun yetkili birimince doğrulanmalıd
 | Alınan dosya | Masaüstünde seçilen klasör; mobilde uygulamanın kendi klasörü, açık içerik | Kullanıcı | Süre yok. Edge TTL'si silmez (§6.2.5) | Kurum cihaz politikası | Kullanıcı siler. Android'de uygulama içinden tek dosya silinebilir, çıkışta tümü silinebilir; iOS'ta Dosyalar uygulamasından silinir | Gerekmez | `AppStateTest.deletingAReceivedFileLeavesNothing` |
 | Yerel mesaj geçmişi | `local.enc` ve varsa `local.enc.bozuk-<tarih>` | Kullanıcı | Profil ömrü | Kurum cihaz politikası | Çıkışta kullanıcı seçerse silinir (varsayılan kapalı); yarım indirmelerin açık parçası da silinir | Gerekmez | `crates/guide-client/src/client/tests.rs::wiping_leaves_no_history_and_keeps_confirmed_devices` |
 | Alma günlüğü | `journal.json` | Kullanıcı | Teslim biten kayıttan ad, yol ve dosya özeti çıkarılır, şifreli yerel depoya geçer. Yarım kayıt bunları iş bitene kadar açık tutar | Kodla aynı | **Uygulandı.** Aktarım kimliği ve makbuz profil ömrünce kalır | Gerekmez | `crates/guide-client/src/client/tests.rs::a_delivered_file_is_named_only_in_the_encrypted_store` |
-| Geri alma kopyası | `/var/lib/guide/backups/guide.sqlite.rolledback-*` | OPERATÖR | 30 gün; yedek anahtarıyla şifrelenir. Şifreleme başarısızsa düz kopya kalır (çıkış 24) | Kodla aynı | `guide-checkpoint.service` siler. İmha kaydı bu kopyayı kapsamaz | Gerekmez | Otomatik test yok |
-| Göç öncesi yedek | `/var/lib/guide/backups/` | OPERATÖR | 30 gün; en son kayıtlı olan kalır | Kodla aynı | `ops/backup.sh` siler | Gerekmez | Otomatik test yok |
+| Geri alma kopyası | `/var/lib/guide/backups/guide.sqlite.rolledback-*` | OPERATÖR | 30 gün; yedek anahtarıyla şifrelenir. Şifreleme başarısızsa düz kopya kalır (çıkış 24) | Kodla aynı | `guide-checkpoint.service` siler. İmha kaydı bu kopyayı kapsamaz | Gerekmez | `tests/ops/kurulum.sh` (Ubuntu koşusu bekleniyor) |
+| Göç öncesi yedek | `/var/lib/guide/backups/` | OPERATÖR | 30 gün; en son kayıtlı olan kalır | Kodla aynı | `ops/backup.sh` siler | Gerekmez | `tests/ops/kurulum.sh` (Ubuntu koşusu bekleniyor) |
 
 ## Silinmeyen üst verinin büyüklüğü
 
