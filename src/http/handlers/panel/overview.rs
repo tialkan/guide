@@ -240,7 +240,11 @@ fn certificate_row(label: &str, name: &str, end: Option<&CertificateEnd>) -> Val
             label,
             "mute",
             "Bitişi bilinmiyor",
-            "Yönetici yeniden oturum açınca görünür.",
+            if name == "adminBrowser" {
+                "Yönetici yeniden oturum açınca görünür."
+            } else {
+                "Sertifika dosyasını denetleyin."
+            },
         );
     };
     let warn = if name == "issuingCa" { 120 } else { 90 };

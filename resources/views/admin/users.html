@@ -31,7 +31,7 @@
   <form method="POST" action="/admin/users/{{ u.id }}/password">{{ csrf_field() }}
     <label for="pw-{{ u.id }}">Yeni parola (en az 10 karakter)</label><input id="pw-{{ u.id }}" name="password" type="password" required minlength="10" autocomplete="new-password">
     <button type="submit" class="danger" aria-label="Parolayı değiştir: {{ u.username }}">{{ icon("key") }}Parolayı değiştir</button></form>
-  <p class="hint">Kullanıcının bütün oturumları kapanır.</p></details>{% endif %}
+  <p class="hint">{% if u.me %}Bu oturum da kapanır; yeni parolayla yeniden girersiniz.{% else %}Kullanıcının bütün oturumları kapanır.{% endif %}</p></details>{% endif %}
 </div>{% if u.ldap %}<p class="hint">Parola kurum dizininde yönetilir. Ad ve rol de dizinden gelir; burada değiştirilemez.</p>{% endif %}</td>
 </tr>{% endfor %}</tbody></table></div>
 {% else %}{% if q or status %}{{ empty("Aramayla eşleşen kullanıcı yok.") }}{% else %}{{ empty("Henüz kullanıcı yok.") }}{% endif %}{% endif %}

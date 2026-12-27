@@ -390,7 +390,7 @@ fn ldap_message(code: &str) -> String {
         "ldap_search_failed" => "dizin araması başarısız".into(),
         "ldap_sync_empty" => "grup üye listesi boş geldi; hiçbir hesap değiştirilmedi".into(),
         "ldap_sync_running" => "bir eşitleme zaten sürüyor; bitmesini bekleyin".into(),
-        "ldap_mass_disable" => "çok sayıda hesap kapatıldı. Dizindeki GUIDE grubunu denetleyin; gruba dönen kişilerin hesabı yeniden açılır.".into(),
+        "ldap_mass_disable" => "Çok sayıda hesap kapatıldı. Dizindeki GUIDE grubunu denetleyin; gruba dönen kişilerin hesabı yeniden açılır.".into(),
         other => format!("kod: {other}"),
     }
 }

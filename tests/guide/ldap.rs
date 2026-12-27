@@ -70,7 +70,7 @@ impl Directory {
         });
     }
 
-    fn set(&mut self, username: &str, attr: &str, values: &[&str]) {
+    pub fn set(&mut self, username: &str, attr: &str, values: &[&str]) {
         let entry = self
             .entries
             .iter_mut()

@@ -1125,6 +1125,7 @@ async fn the_overview_warns_of_expiry_and_missing_backups(app: Application) {
     .await
     .unwrap();
     assert!(browser.get("/admin/devices").await.body.contains("Süresi doldu"));
+    app.travel_back();
 }
 
 #[laravel::test(app = node)]
@@ -1210,6 +1211,54 @@ async fn the_sync_button_does_not_wait_for_a_slow_directory(app: Application) {
     let page = browser.get("/admin").await;
     let row = upkeep(&page, "Kurum dizini (LDAP)");
     assert!(row.contains("tag ok") && row.contains("2 dizin kullanıcısı"), "{row}");
+}
+
+/// Neither state is a failed connection, and neither may look like all is well.
+#[laravel::test(app = node)]
+async fn an_empty_group_and_a_mass_disable_are_warnings(app: Application) {
+    let (world, directory) = crate::ldap::setup(&app).await;
+    for name in ["alice", "carol"] {
+        directory.dir.lock().unwrap().set(name, "memberOf", &[]);
+    }
+    let mut browser = logged_in(&world).await;
+    browser
+        .submit("/admin/settings", "/admin/settings/ldap/test", &[])
+        .await;
+    assert!(
+        browser
+            .get("/admin/settings")
+            .await
+            .body
+            .contains("GUIDE grubu bulunamadı")
+    );
+    laravel::db::query!("UPDATE ldap_state SET last_error_code = 'ldap_mass_disable', last_sync_at = 1 WHERE id = 1")
+        .update()
+        .await
+        .unwrap();
+    let row = upkeep(&browser.get("/admin").await, "Kurum dizini (LDAP)");
+    assert!(
+        row.contains("tag warn") && row.contains("Çok sayıda hesap kapatıldı") && !row.contains("Başarısız"),
+        "{row}"
+    );
+}
+
+/// The route time limit of 30 s ends in the same Turkish page.
+#[laravel::test(app = node_without_debug)]
+async fn a_request_over_the_time_limit_gets_a_turkish_page(app: Application) {
+    let (world, directory) = crate::ldap::setup(&app).await;
+    app::testing::set_limits(app::testing::Limits {
+        ldap: Some(std::time::Duration::from_secs(50)),
+        ..Default::default()
+    });
+    let mut browser = logged_in(&world).await;
+    directory.dir.lock().unwrap().search_delay = Some(std::time::Duration::from_secs(35));
+    let page = browser
+        .submit("/admin/settings", "/admin/settings/ldap/test", &[])
+        .await;
+    assert_eq!(page.status, 503);
+    page.assert_hardened();
+    assert!(page.body.contains("Sunucu zamanında yanıt veremedi"), "{}", page.body);
+    assert!(!page.body.contains("Service Unavailable") && !page.body.contains("<style"));
 }
 
 fn node_without_debug() -> Application {
