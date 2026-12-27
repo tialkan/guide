@@ -11,11 +11,17 @@ use guide_mobile_core::*;
 use guide_system::admin::Admin;
 use guide_system::edge::Edge;
 
+/// The second field names an item whose value can no longer be read.
 #[derive(Default)]
-struct FakeStore(Mutex<HashMap<String, Vec<u8>>>);
+struct FakeStore(Mutex<HashMap<String, Vec<u8>>>, Mutex<Option<&'static str>>);
 
 impl SecretStore for FakeStore {
     fn get(&self, item: String) -> Result<Option<Vec<u8>>, SecretStoreError> {
+        if *self.1.lock().unwrap() == Some(item.as_str()) {
+            return Err(SecretStoreError::Failed {
+                message: "anahtar kayıp".into(),
+            });
+        }
         Ok(self.0.lock().unwrap().get(&item).cloned())
     }
     fn set(&self, item: String, value: Vec<u8>) -> Result<(), SecretStoreError> {
@@ -23,6 +29,10 @@ impl SecretStore for FakeStore {
         Ok(())
     }
     fn delete(&self, item: String) -> Result<(), SecretStoreError> {
+        let mut lost = self.1.lock().unwrap();
+        if *lost == Some(item.as_str()) {
+            *lost = None;
+        }
         self.0.lock().unwrap().remove(&item);
         Ok(())
     }
@@ -42,7 +52,29 @@ struct Phone {
     store: Arc<FakeStore>,
     events: Arc<Events>,
     me: Me,
+    user_id: String,
     password: String,
+}
+
+/// The administrator approves the shown fingerprint and the phone picks up its certificate.
+async fn approve(admin: &Admin, core: &GuideCore, info: &EnrollInfo) {
+    let listed = admin.device_fingerprint(&info.device_id).await.unwrap();
+    assert_eq!(info.device_fingerprint.replace(' ', ""), listed);
+    admin.approve(&info.device_id).await.unwrap();
+    until("kayıt onayı", async || match core.poll_enrollment().await.unwrap() {
+        EnrollmentPoll::Approved => Some(()),
+        EnrollmentPoll::Pending => None,
+        other => panic!("yoklama {other:?}"),
+    })
+    .await;
+    assert_eq!(core.status().await.unwrap().step, SetupStep::Login);
+}
+
+fn code_of<T: std::fmt::Debug>(r: Result<T, CoreError>) -> String {
+    match r {
+        Err(CoreError::Failed { code, .. }) => code,
+        other => panic!("hata kodu beklenirdi: {other:?}"),
+    }
 }
 
 async fn phone(edge: &Edge, admin: &Admin, root: &Path, name: &str) -> Phone {
@@ -81,18 +113,9 @@ async fn phone(edge: &Edge, admin: &Admin, root: &Path, name: &str) -> Phone {
         core.login(name.into(), password.clone()).await.is_err(),
         "login refused while the enrollment is pending"
     );
-    let listed = admin.device_fingerprint(&info.device_id).await.unwrap();
-    assert_eq!(info.device_fingerprint.replace(' ', ""), listed);
-    admin.approve(&info.device_id).await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        match core.poll_enrollment().await.unwrap() {
-            EnrollmentPoll::Approved => break,
-            EnrollmentPoll::Pending if Instant::now() < deadline => tokio::time::sleep(Duration::from_secs(1)).await,
-            other => panic!("{name}: yoklama {other:?}"),
-        }
-    }
-    assert_eq!(core.status().await.unwrap().step, SetupStep::Login);
+    approve(admin, &core, &info).await;
+    let st = core.status().await.unwrap();
+    assert!(st.cert_expires_at.is_some() && st.cert_state == Some(CertState::Valid));
     let me = core.login(name.into(), password.clone()).await.unwrap();
     assert_eq!(me.device_id.as_deref(), Some(info.device_id.as_str()));
     assert!(core.status().await.unwrap().logged_in);
@@ -101,6 +124,7 @@ async fn phone(edge: &Edge, admin: &Admin, root: &Path, name: &str) -> Phone {
         store,
         events,
         me,
+        user_id,
         password,
     }
 }
@@ -209,6 +233,19 @@ async fn scenario(root: &Path) {
             .then_some(())
     })
     .await;
+    // Alice has never confirmed bob's device, and is told so before the download.
+    let inbox = alice.core.transfers().await.unwrap().inbox;
+    let waiting = inbox.iter().find(|t| t.transfer_id == id).unwrap();
+    assert_eq!((waiting.sender_trust, waiting.receipt), (Some(Trust::New), None));
+    let sender = alice
+        .core
+        .incoming_trust(id.clone())
+        .await
+        .unwrap()
+        .expect("bob is new");
+    assert_eq!(sender.reason, TrustReason::FirstMeeting);
+    assert_eq!((sender.known_devices_of_user, sender.new_member), (0, false));
+    assert_eq!(Some(&sender.contact.device_id), bob.me.device_id.as_ref());
     let dest = root.join("alice-indirilen");
     std::fs::create_dir_all(&dest).unwrap();
     let got = alice
@@ -218,14 +255,16 @@ async fn scenario(root: &Path) {
         .unwrap();
     assert_eq!(std::fs::read(&got.path).unwrap(), body);
     assert!(got.receipt_sent);
-    until("bob teslim", async || {
+    assert_eq!(got.sender_trust, Some(Trust::New));
+    let delivered = until("bob teslim", async || {
         let l = bob.core.transfers().await.unwrap();
         l.outbox
-            .iter()
-            .any(|t| t.transfer_id == id && t.state == "DELIVERED")
-            .then_some(())
+            .into_iter()
+            .find(|t| t.transfer_id == id && t.state == "DELIVERED")
     })
     .await;
+    assert_eq!(delivered.receipt, Some(ReceiptState::Verified));
+    assert!(!delivered.resumable && delivered.sender_trust.is_none());
 
     // A second transfer is rejected by the recipient.
     let src2 = root.join("ikinci.txt");
@@ -244,7 +283,33 @@ async fn scenario(root: &Path) {
             .then_some(())
     })
     .await;
+    // Confirmed from the contact card: a wrong fingerprint changes nothing, the right one holds.
+    let approval = |fingerprint: &str| Approval {
+        device_id: sender.contact.device_id.clone(),
+        fingerprint: fingerprint.into(),
+    };
+    assert!(alice.core.confirm_devices(vec![approval("yanlis-iz")]).await.is_err());
+    assert!(alice.core.incoming_trust(id2.clone()).await.unwrap().is_some());
+    alice
+        .core
+        .confirm_devices(vec![approval(&sender.contact.fingerprint)])
+        .await
+        .unwrap();
+    assert!(alice.core.incoming_trust(id2.clone()).await.unwrap().is_none());
+    let inbox = alice.core.transfers().await.unwrap().inbox;
+    let second = inbox.iter().find(|t| t.transfer_id == id2).unwrap();
+    assert_eq!(second.sender_trust, Some(Trust::Known));
     assert_eq!(alice.core.reject_transfer(id2).await.unwrap().state, "REJECTED");
+
+    // Erasing the store and the confirmations leaves the session alone.
+    alice.core.wipe_local_messages(true).await.unwrap();
+    assert!(alice.core.status().await.unwrap().logged_in);
+    let inbox = alice.core.transfers().await.unwrap().inbox;
+    assert!(
+        inbox
+            .iter()
+            .all(|t| t.sender_trust == Some(Trust::New) && t.file_name.is_none())
+    );
 
     // ---- messages: bob ↔ alice
     let chat = bob.core.create_direct_chat(alice.me.user_id.clone()).await.unwrap();
@@ -258,15 +323,29 @@ async fn scenario(root: &Path) {
     let conv = chat.conversation_id.clone();
     let chats = until("alice sohbeti", async || {
         let c = alice.core.chats().await.unwrap();
-        c.iter().any(|c| c.conversation_id == conv && c.unread > 0).then_some(c)
+        c.chats
+            .iter()
+            .any(|c| c.conversation_id == conv && c.unread > 0)
+            .then_some(c)
     })
     .await;
-    assert!(chats.iter().any(|c| c.last_text.as_deref() == Some("merhaba alice")));
-    let msgs = alice.core.open_chat(conv.clone()).await.unwrap();
+    assert!(!chats.stale && chats.problem.is_none() && chats.failed_messages == 0);
+    assert!(
+        chats
+            .chats
+            .iter()
+            .any(|c| c.last_text.as_deref() == Some("merhaba alice"))
+    );
+    let opened = alice.core.open_chat(conv.clone()).await.unwrap();
+    assert!(!opened.stale && opened.problem.is_none());
+    let msgs = opened.messages;
+    let last = msgs.last().unwrap();
+    assert_eq!((&last.display_time, &last.clock_note), (&last.received_at, &None));
     assert_eq!(msgs.last().map(|m| m.text.as_str()), Some("merhaba alice"));
     assert!(!msgs.last().unwrap().outgoing);
 
-    // Alice has never confirmed bob's device: the reply asks first.
+    // Without the confirmation of bob's device the reply asks first.
+    assert_eq!(alice.core.chat_trust(conv.clone()).await.unwrap().len(), 1);
     let pending = match alice
         .core
         .send_message(conv.clone(), "selam bob".into(), Some(m.message_id.clone()), vec![])
@@ -287,8 +366,9 @@ async fn scenario(root: &Path) {
         .send_message(conv.clone(), "selam bob".into(), Some(m.message_id.clone()), approvals)
         .await
         .unwrap();
+    assert!(alice.core.chat_trust(conv.clone()).await.unwrap().is_empty());
     let back = until("bob yanıt", async || {
-        let v = bob.core.open_chat(conv.clone()).await.unwrap();
+        let v = bob.core.open_chat(conv.clone()).await.unwrap().messages;
         v.iter().find(|m| m.text == "selam bob").cloned()
     })
     .await;
@@ -311,7 +391,7 @@ async fn scenario(root: &Path) {
         "nothing new: not sent again"
     );
     let read = until("bob okundu", async || {
-        let v = bob.core.open_chat(conv.clone()).await.unwrap();
+        let v = bob.core.open_chat(conv.clone()).await.unwrap().messages;
         v.into_iter()
             .find(|x| x.message_id == m.message_id && x.status == MessageStatus::Read)
     })
@@ -319,14 +399,14 @@ async fn scenario(root: &Path) {
     assert!(read.read_by_all && read.read_count == 1 && read.recipient_users == 1);
     assert!(bob.core.mark_chat_read(conv.clone()).await.unwrap());
     until("alice okundu", async || {
-        let v = alice.core.open_chat(conv.clone()).await.unwrap();
+        let v = alice.core.open_chat(conv.clone()).await.unwrap().messages;
         v.into_iter().find(|x| x.text == "selam bob" && x.read_by_all)
     })
     .await;
     // Alice turns it off: she no longer sees bob's read state either.
     let off = alice.core.set_read_receipts(false).await.unwrap();
     assert!(!off.enabled && off.organization_enabled);
-    let hidden = alice.core.open_chat(conv.clone()).await.unwrap();
+    let hidden = alice.core.open_chat(conv.clone()).await.unwrap().messages;
     let mine = hidden.iter().find(|x| x.text == "selam bob").unwrap();
     assert_eq!((mine.read_count, mine.status), (0, MessageStatus::Delivered));
     alice.core.set_read_receipts(true).await.unwrap();
@@ -356,20 +436,18 @@ async fn scenario(root: &Path) {
     let gid = group.conversation_id.clone();
     let seen = until("grup mesajı", async || {
         let _ = alice.core.chats().await.unwrap();
-        let v = alice.core.open_chat(gid.clone()).await.unwrap();
+        let v = alice.core.open_chat(gid.clone()).await.unwrap().messages;
         v.into_iter().find(|m| m.text == "ek")
     })
     .await;
     assert_eq!(seen.transfer_ids, shared.transfer_ids);
     alice.core.leave_chat(gid.clone()).await.unwrap();
+    let listed = |l: ChatList| l.chats.iter().any(|c| c.conversation_id == gid);
+    assert!(listed(alice.core.local_chats().await.unwrap()));
+    assert!(!listed(alice.core.chats().await.unwrap()));
     assert!(
-        !alice
-            .core
-            .chats()
-            .await
-            .unwrap()
-            .iter()
-            .any(|c| c.conversation_id == gid)
+        !listed(alice.core.local_chats().await.unwrap()),
+        "a chat that was left does not come back without a network"
     );
 
     // An upload the sender cancels before the recipient accepts.
@@ -447,20 +525,316 @@ async fn scenario(root: &Path) {
             .lock()
             .unwrap()
             .iter()
-            .any(|e| matches!(e, CoreEvent::SessionEnded { error: None }))
+            .any(|e| matches!(e, CoreEvent::SessionEnded { error: None, .. }))
     );
     edge.stop().unwrap();
 }
 
-#[test]
-fn mobile_core_against_a_real_edge() {
-    // Own small APFS image (like the A8 cases): the edge's free-space readiness check must not
-    // depend on how full the developer's disk is.
-    let disk = guide_system::disk::DiskImage::create(&format!("mobile-e2e-{}", std::process::id())).unwrap();
+const WAIT: Duration = Duration::from_secs(10);
+
+/// `probe_server` tells a wrong address from a wrong certificate and changes nothing.
+async fn the_probe_names_the_cause(edge: &Edge, core: &GuideCore) {
+    let ca = std::fs::read_to_string(edge.ca_cert()).unwrap();
+    core.probe_server(edge.url(), ca.clone()).await.unwrap();
+    let closed = format!("https://127.0.0.1:{}", guide_system::util::free_port().unwrap());
+    assert_eq!(code_of(core.probe_server(closed, ca).await), "SERVER_UNREACHABLE");
+    let other = rcgen::generate_simple_self_signed(vec!["baska.kurum".into()]).unwrap();
+    assert_eq!(
+        code_of(core.probe_server(edge.url(), other.cert.pem()).await),
+        "SERVER_CA_MISMATCH"
+    );
+    assert_eq!(core.status().await.unwrap().edge_url, Some(edge.url()));
+}
+
+fn started(events: &Events) -> Option<String> {
+    events.0.lock().unwrap().iter().rev().find_map(|e| match e {
+        CoreEvent::SendStarted { transfer_id, .. } => Some(transfer_id.clone()),
+        _ => None,
+    })
+}
+
+/// The edge goes away in the middle of an upload. The same process finishes it.
+async fn an_interrupted_upload_goes_on(edge: &mut Edge, alice: &Phone, bob: &Phone, root: &Path) {
+    let src = root.join("uzun.bin");
+    guide_system::util::write_synthetic(&src, 7, 60_000_000).unwrap();
+    let contacts = alice.core.directory(None).await.unwrap();
+    let to = contacts
+        .iter()
+        .find(|c| Some(&c.device_id) == bob.me.device_id.as_ref())
+        .unwrap();
+    alice.events.0.lock().unwrap().clear();
+    let send = alice.core.send_file(
+        to.device_id.clone(),
+        src.display().to_string(),
+        Some(to.fingerprint.clone()),
+    );
+    let cut = async {
+        until("yükleme başlasın", async || {
+            let seen = alice.events.0.lock().unwrap();
+            seen.iter()
+                .any(|e| matches!(e, CoreEvent::TransferProgress { phase: Phase::Uploading, done, .. } if *done >= 3))
+                .then_some(())
+        })
+        .await;
+        edge.stop().unwrap();
+    };
+    let (sent, ()) = tokio::join!(send, cut);
+    assert_eq!(code_of(sent), "UPLOAD_INTERRUPTED");
+    let id = started(&alice.events).unwrap();
+    edge.start().await.unwrap();
+    let listed = alice.core.transfers().await.unwrap().outbox;
+    let open = listed.iter().find(|t| t.transfer_id == id).unwrap();
+    assert!(open.resumable || open.state == "QUEUED", "{open:?}");
+    let done = alice.core.resume_transfer(id).await.unwrap();
+    assert_eq!((done.state.as_str(), done.direction), ("QUEUED", Direction::Outgoing));
+    assert!(!done.resumable);
+    assert_eq!(done.file_name.as_deref(), Some("uzun.bin"));
+}
+
+fn has(l: &ChatMessages, text: &str) -> bool {
+    l.messages.iter().any(|m| m.text == text)
+}
+
+/// Without the edge the history stays readable, until the user signs out.
+async fn the_history_is_readable_without_the_edge(edge: &mut Edge, alice: &Phone, bob: Phone, root: &Path) {
+    let chat = alice.core.create_direct_chat(bob.me.user_id.clone()).await.unwrap();
+    let conv = chat.conversation_id;
+    alice
+        .core
+        .send_message(conv.clone(), "kesintiden önce".into(), None, vec![])
+        .await
+        .unwrap();
+    until("ileti", async || {
+        let l = bob.core.chats().await.unwrap();
+        l.chats.iter().any(|c| c.conversation_id == conv).then_some(())
+    })
+    .await;
+    assert!(has(&bob.core.open_chat(conv.clone()).await.unwrap(), "kesintiden önce"));
+    edge.stop().unwrap();
+
+    let offline = async |core: &GuideCore, problem: Option<&str>| {
+        let first = Instant::now();
+        let local = core.local_messages(conv.clone()).await.unwrap();
+        assert!(local.stale && has(&local, "kesintiden önce"));
+        assert_eq!(core.local_chats().await.unwrap().chats.len(), 1);
+        assert!(first.elapsed() < WAIT, "yerel okuma ağı beklemez");
+        let l = core.chats().await.unwrap();
+        assert_eq!(l.problem.as_ref().map(|p| p.code.as_str()), problem);
+        assert!(l.stale);
+        assert_eq!(l.chats[0].last_text.as_deref(), Some("kesintiden önce"));
+        assert_eq!(l.chats[0].unread, 0);
+        let m = core.open_chat(conv.clone()).await.unwrap();
+        assert_eq!(m.problem.as_ref().map(|p| p.code.as_str()), problem);
+        assert!(m.stale && has(&m, "kesintiden önce"));
+    };
+    offline(&bob.core, Some("NETWORK")).await;
+
+    // The app is started again without a network.
+    let Phone {
+        core, store, events, ..
+    } = bob;
+    drop(core);
+    let open = || {
+        GuideCore::new(
+            root.join("phones").display().to_string(),
+            "bob".into(),
+            store.clone(),
+            events.clone(),
+        )
+        .unwrap()
+    };
+    let core = open();
+    assert_eq!(code_of(core.restore_session().await.map(|_| ())), "NETWORK");
+    offline(&core, None).await;
+    assert!(core.status().await.unwrap().user_id.is_some());
+
+    // This network is not allowed: that ends nothing.
+    edge.extra_env
+        .push(("GUIDE_ALLOWED_CIDRS".into(), "10.99.0.0/16".into()));
+    edge.serve_args.push("--no-cleanup".into());
+    edge.start().await.unwrap();
+    assert_eq!(code_of(core.restore_session().await.map(|_| ())), "address_not_allowed");
+    edge.stop().unwrap();
+    edge.extra_env.pop();
+    edge.serve_args.pop();
+    edge.start().await.unwrap();
+    assert!(core.restore_session().await.unwrap().is_some());
+    assert!(!core.open_chat(conv.clone()).await.unwrap().stale);
+
+    // Signing out works without the edge and closes the history, also for the next start.
+    edge.stop().unwrap();
+    let begun = Instant::now();
+    core.logout().await.unwrap();
+    assert!(begun.elapsed() < WAIT);
+    let closed = async |core: &GuideCore| {
+        assert!(matches!(core.chats().await, Err(CoreError::NotLoggedIn)));
+        assert!(matches!(
+            core.local_messages(conv.clone()).await,
+            Err(CoreError::NotLoggedIn)
+        ));
+        assert!(matches!(
+            core.open_chat(conv.clone()).await,
+            Err(CoreError::NotLoggedIn)
+        ));
+        assert!(core.restore_session().await.unwrap().is_none());
+    };
+    closed(&core).await;
+    drop(core);
+    closed(&open()).await;
+    assert!(store.0.lock().unwrap().contains_key("local-store-key"));
+    let core = open();
+    core.wipe_local_messages(false).await.unwrap();
+    assert!(!store.0.lock().unwrap().contains_key("local-store-key"));
+    assert!(!root.join("phones/profiles/bob/local.enc").exists());
+}
+
+async fn connection_scenario(root: &Path) {
+    let mut edge = Edge::new(root).unwrap();
+    edge.setup().unwrap();
+    edge.start().await.unwrap();
+    let admin = Admin::login(&edge).await.unwrap();
+    let alice = phone(&edge, &admin, root, "alice").await;
+    let bob = phone(&edge, &admin, root, "bob").await;
+    the_probe_names_the_cause(&edge, &alice.core).await;
+    an_interrupted_upload_goes_on(&mut edge, &alice, &bob, root).await;
+    the_history_is_readable_without_the_edge(&mut edge, &alice, bob, root).await;
+}
+
+/// The issuing CA of the lab lives 30 days, so a device certificate is due after 20.
+async fn a_login_renews_the_certificate(alice: &Phone, cert: &Path) {
+    const DAY: i64 = 24 * 3600;
+    let first = std::fs::read(cert).unwrap();
+    alice.core.set_clock_offset(21 * DAY);
+    assert_eq!(
+        alice.core.status().await.unwrap().cert_state,
+        Some(CertState::ExpiringSoon)
+    );
+    alice.core.login("alice".into(), alice.password.clone()).await.unwrap();
+    assert_ne!(std::fs::read(cert).unwrap(), first, "yeni sertifika");
+    alice.core.set_clock_offset(0);
+    alice
+        .core
+        .directory(None)
+        .await
+        .expect("oturum yeni sertifikayla sürer");
+    assert!(alice.core.restore_session().await.unwrap().is_some());
+}
+
+/// The administrator revokes the phone. It enrolls again and still has its messages.
+async fn a_revoked_phone_enrolls_again(edge: &mut Edge, admin: &Admin, alice: &Phone, bob: &Phone) {
+    let core = &alice.core;
+    let contacts = core.directory(None).await.unwrap();
+    let to = contacts
+        .iter()
+        .find(|c| Some(&c.device_id) == bob.me.device_id.as_ref())
+        .unwrap();
+    core.confirm_devices(vec![Approval {
+        device_id: to.device_id.clone(),
+        fingerprint: to.fingerprint.clone(),
+    }])
+    .await
+    .unwrap();
+    let conv = core
+        .create_direct_chat(bob.me.user_id.clone())
+        .await
+        .unwrap()
+        .conversation_id;
+    core.send_message(conv.clone(), "eski telefon".into(), None, vec![])
+        .await
+        .unwrap();
+    let old = alice.me.device_id.clone().unwrap();
+    admin
+        .expect(
+            reqwest::Method::PATCH,
+            &format!("/admin/devices/{old}"),
+            Some(serde_json::json!({"action": "revoke"})),
+            200,
+        )
+        .await
+        .unwrap();
+    until("oturum sonu", async || {
+        let seen = alice.events.0.lock().unwrap();
+        seen.iter()
+            .any(|e| matches!(e, CoreEvent::SessionEnded { code: Some(_), .. }))
+            .then_some(())
+    })
+    .await;
+    assert_eq!(core.status().await.unwrap().step, SetupStep::Login);
+
+    // Nothing is given up for an edge that is not there, and nobody else gets this history.
+    let again = async |user: &str, code: String| {
+        core.reenroll(code, user.into(), alice.password.clone(), "yeni".into())
+            .await
+    };
+    let keys = alice.store.0.lock().unwrap().get("device-keys").cloned();
+    edge.stop().unwrap();
+    assert_eq!(code_of(again("alice", "kod".into()).await), "SERVER_UNREACHABLE");
+    edge.start().await.unwrap();
+    assert_eq!(code_of(again("mehmet", "kod".into()).await), "OTHER_USER");
+    assert_eq!(alice.store.0.lock().unwrap().get("device-keys").cloned(), keys);
+    assert_eq!(core.status().await.unwrap().step, SetupStep::Login);
+
+    // The key of the platform store is lost as well.
+    *alice.store.1.lock().unwrap() = Some("tls-key");
+    let code = admin.enrollment_code(&alice.user_id).await.unwrap();
+    let given_up = again("alice", code).await.unwrap();
+    assert_ne!(given_up.device_id, old);
+    let st = core.status().await.unwrap();
+    assert_eq!((st.step, st.cert_state), (SetupStep::Awaiting, None));
+    assert!(matches!(core.chats().await, Err(CoreError::NotLoggedIn)));
+
+    // The user gives the waiting request up and starts over.
+    let st = core.cancel_enrollment().await.unwrap();
+    assert_eq!((st.step, st.device_id), (SetupStep::Enroll, None));
+    assert_eq!(core.poll_enrollment().await.unwrap(), EnrollmentPoll::NotPending);
+    assert!(core.cancel_enrollment().await.is_err());
+    let code = admin.enrollment_code(&alice.user_id).await.unwrap();
+    let info = core
+        .enroll(code, "alice".into(), alice.password.clone(), "yeni".into())
+        .await
+        .unwrap();
+    approve(admin, core, &info).await;
+    let me = core.login("alice".into(), alice.password.clone()).await.unwrap();
+    assert_eq!(me.device_id, Some(info.device_id));
+    assert!(has(&core.open_chat(conv).await.unwrap(), "eski telefon"));
+}
+
+async fn enrollment_scenario(root: &Path) {
+    let mut edge = Edge::new(root).unwrap();
+    edge.setup().unwrap();
+    edge.start().await.unwrap();
+    let admin = Admin::login(&edge).await.unwrap();
+    let alice = phone(&edge, &admin, root, "alice").await;
+    let bob = phone(&edge, &admin, root, "bob").await;
+    let cert = root.join("phones/profiles/alice/device.crt.pem");
+    a_login_renews_the_certificate(&alice, &cert).await;
+    a_revoked_phone_enrolls_again(&mut edge, &admin, &alice, &bob).await;
+    edge.stop().unwrap();
+}
+
+/// On an own small APFS image (like the A8 cases): the edge's free-space readiness check must not
+/// depend on how full the developer's disk is.
+fn on_own_disk(name: &str, scenario: impl AsyncFnOnce(&Path)) {
+    let disk = guide_system::disk::DiskImage::create(&format!("{name}-{}", std::process::id())).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(scenario(&disk.path().join("run")));
     drop(disk);
+}
+
+#[test]
+fn mobile_core_against_a_real_edge() {
+    on_own_disk("mobile-e2e", scenario);
+}
+
+#[test]
+fn a_lost_connection_costs_nothing() {
+    on_own_disk("mobile-net", connection_scenario);
+}
+
+#[test]
+fn certificate_renewal_and_a_second_enrollment() {
+    on_own_disk("mobile-enroll", enrollment_scenario);
 }

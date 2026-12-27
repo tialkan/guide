@@ -1,9 +1,11 @@
 //! FFI records, enums, errors and events. Ids cross the boundary as UUID strings.
 
-use guide_client::localstore::{OutgoingStatus, SenderTrust, StoredMessage, TransferMeta};
+use guide_client::localstore::{OutgoingStatus, ReceiptCheck, SenderTrust, StoredMessage, TransferMeta};
 use guide_client::profile::TrustStatus;
 use guide_client::{ChatSummary, ClientError, PendingTrust, Progress, Surface};
-use guide_contracts::{ConversationKind, DirectoryEntry, MeView, MemberRole, TransferView};
+use guide_contracts::{ConversationKind, DirectoryEntry, MeView, MemberRole, TransferState, TransferView};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -73,9 +75,38 @@ pub struct ProfileStatus {
     /// Public device key fingerprint (read aloud to the administrator), grouped by 4.
     pub device_fingerprint: Option<String>,
     pub logged_in: bool,
+    /// Own user id, known after the first login: names the user while no session is open.
+    pub user_id: Option<String>,
+    /// End of the device certificate, or of the issuing certificate above it if that comes first
+    /// (RFC 3339). None before the enrollment is approved.
+    pub cert_expires_at: Option<String>,
+    pub cert_state: Option<CertState>,
     pub keystore: String,
     /// Always false on mobile (ADR 0011): transfers go through the edge.
     pub p2p_enabled: bool,
+}
+
+/// Signing in with the password renews the certificate in time, so a warning means that has not
+/// worked or nobody signed in for weeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CertState {
+    Valid,
+    /// 14 days or less: warn.
+    ExpiringSoon,
+    /// Only `reenroll` helps.
+    Expired,
+}
+
+impl CertState {
+    pub(crate) fn at(life: guide_client::tls::CertLife, now: i64) -> Self {
+        if life.expired(now) {
+            Self::Expired
+        } else if life.not_after - now <= 14 * 24 * 3600 {
+            Self::ExpiringSoon
+        } else {
+            Self::Valid
+        }
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -167,18 +198,51 @@ impl Contact {
     }
 }
 
+/// Why a device waits for a decision: one text each on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TrustReason {
+    /// No device of this person has been confirmed yet.
+    FirstMeeting,
+    /// The person is known by other devices (`known_devices_of_user`), this one is new.
+    AdditionalDevice,
+    /// The person joined the group since the user last approved its members. The device itself may
+    /// be confirmed already (`contact.trust == Known`).
+    NewGroupMember,
+    /// The device has another key than the confirmed one (`stored_fingerprint`).
+    KeyChanged,
+    /// Same key, but the device is now listed under another name or person (`stored_name`).
+    OwnerChanged,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PendingDevice {
     pub contact: Contact,
+    pub reason: TrustReason,
     /// Previously confirmed fingerprint when `contact.trust == Changed`.
     pub stored_fingerprint: Option<String>,
+    /// The name the device was confirmed under, when known and not the one listed now.
+    pub stored_name: Option<String>,
+    /// Other confirmed devices of the same person.
+    pub known_devices_of_user: u64,
+    pub new_member: bool,
 }
 
 impl From<PendingTrust> for PendingDevice {
     fn from(p: PendingTrust) -> Self {
+        let reason = match p.status {
+            TrustStatus::Changed if p.stored.as_ref() == Some(&p.entry.fingerprint) => TrustReason::OwnerChanged,
+            TrustStatus::Changed => TrustReason::KeyChanged,
+            _ if p.new_member => TrustReason::NewGroupMember,
+            _ if p.known_devices_of_user > 0 => TrustReason::AdditionalDevice,
+            _ => TrustReason::FirstMeeting,
+        };
         Self {
             contact: Contact::new(p.entry, p.status.into()),
+            reason,
             stored_fingerprint: p.stored,
+            stored_name: p.stored_name,
+            known_devices_of_user: p.known_devices_of_user as u64,
+            new_member: p.new_member,
         }
     }
 }
@@ -202,6 +266,18 @@ pub enum Direction {
     Outgoing,
 }
 
+/// The recipient's signed delivery receipt of a transfer the edge calls delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReceiptState {
+    /// Checked on this device: the recipient signed it.
+    Verified,
+    /// Not checked on this device: sent by v0.1.1, or the receipt could not be fetched yet. Not an
+    /// error.
+    Unchecked,
+    /// The edge says delivered, but the receipt is not the recipient's.
+    Invalid,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct TransferInfo {
     pub transfer_id: String,
@@ -221,11 +297,27 @@ pub struct TransferInfo {
     /// Local-only metadata (never sent to the edge); None when this device did not record it.
     pub file_name: Option<String>,
     pub peer_name: Option<String>,
+    /// Incoming, only in `transfers()`: how the sending device stands in the local records. The key
+    /// itself is compared by `incoming_trust` and `accept_transfer`.
+    pub sender_trust: Option<Trust>,
+    /// Outgoing and `DELIVERED` only.
+    pub receipt: Option<ReceiptState>,
+    /// This device holds an unfinished part of it, so `resume_transfer` can go on. Also true while
+    /// it is being transferred.
+    pub resumable: bool,
 }
 
 impl TransferInfo {
-    pub(crate) fn new(v: TransferView, direction: Direction, meta: Option<&TransferMeta>) -> Self {
+    pub(crate) fn new(v: TransferView, direction: Direction, meta: Option<&TransferMeta>, unfinished: bool) -> Self {
+        let delivered = direction == Direction::Outgoing && v.state == TransferState::Delivered;
         Self {
+            sender_trust: None,
+            receipt: delivered.then(|| match meta.and_then(|m| m.receipt) {
+                Some(ReceiptCheck::Verified) => ReceiptState::Verified,
+                Some(ReceiptCheck::Invalid) => ReceiptState::Invalid,
+                None => ReceiptState::Unchecked,
+            }),
+            resumable: unfinished && !v.state.is_terminal(),
             transfer_id: v.transfer_id.to_string(),
             direction,
             state: v.state.as_str().into(),
@@ -256,6 +348,10 @@ pub struct ReceivedFile {
     pub path: String,
     pub receipt_sent: bool,
     pub status: String,
+    /// The sender's key as compared before the download. None: saved by an earlier run.
+    pub sender_trust: Option<Trust>,
+    /// Text for the user although the file is saved.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -313,14 +409,66 @@ impl From<ChatSummary> for Chat {
     }
 }
 
+/// Why the shown data could not be refreshed.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SyncProblem {
+    /// As in `CoreError::Failed`: `NETWORK`, `CERT_EXPIRED`, `LOCAL_STORE`...
+    pub code: String,
+    pub suggestion: String,
+}
+
+impl From<ClientError> for SyncProblem {
+    fn from(e: ClientError) -> Self {
+        Self {
+            code: e.code(),
+            suggestion: e.suggestion_for(Surface::Gui).into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChatList {
+    pub chats: Vec<Chat>,
+    /// From this device's store; the edge was not asked or did not answer.
+    pub stale: bool,
+    /// None with `stale`: the edge was not asked.
+    pub problem: Option<SyncProblem>,
+    /// Messages that arrived but could not be verified here. They are in no chat.
+    pub failed_messages: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChatMessages {
+    /// Oldest first.
+    pub messages: Vec<Message>,
+    /// As in [`ChatList`].
+    pub stale: bool,
+    pub problem: Option<SyncProblem>,
+}
+
+/// Result of `recover_local_store`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RecoveredStore {
+    pub kept: u64,
+    /// Records that could not be read.
+    pub skipped: u64,
+    /// Where the damaged file was put. None: nothing was damaged.
+    pub saved_as: Option<String>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Message {
     pub message_id: String,
     pub conversation_id: String,
     pub sender_user_id: String,
     pub sender_device_id: String,
+    /// The sender's own claim. Show `display_time`.
     pub sent_at: String,
     pub received_at: String,
+    /// The time to show and to group days by: when the edge received the message.
+    pub display_time: String,
+    /// Incoming only: text for the bubble when the sender's clock is more than 5 minutes off.
+    pub clock_note: Option<String>,
     pub text: String,
     pub reply_to: Option<String>,
     pub transfer_ids: Vec<String>,
@@ -360,6 +508,24 @@ impl From<guide_contracts::ReadReceiptsSetting> for ReadReceipts {
     }
 }
 
+/// "Gönderenin saati 7 gün geride." when the signed time is more than 5 minutes away from the time
+/// of receipt. A span needs no time zone, which the core does not know.
+fn clock_note(sent_at: &str, received_at: &str) -> Option<String> {
+    let at = |s| OffsetDateTime::parse(s, &Rfc3339).ok();
+    let ahead = (at(sent_at)? - at(received_at)?).whole_seconds();
+    let secs = ahead.unsigned_abs();
+    if secs <= 5 * 60 {
+        return None;
+    }
+    let span = match secs {
+        86_400.. => format!("{} gün", secs / 86_400),
+        3_600.. => format!("{} saat", secs / 3_600),
+        _ => format!("{} dakika", secs / 60),
+    };
+    let side = if ahead > 0 { "ileride" } else { "geride" };
+    Some(format!("Gönderenin saati {span} {side}."))
+}
+
 impl From<StoredMessage> for Message {
     fn from(m: StoredMessage) -> Self {
         let status = match m.status() {
@@ -377,6 +543,12 @@ impl From<StoredMessage> for Message {
             conversation_id: m.conversation_id.to_string(),
             sender_user_id: m.sender_user_id.to_string(),
             sender_device_id: m.sender_device_id.to_string(),
+            display_time: m.received_at.clone(),
+            clock_note: if m.outgoing {
+                None
+            } else {
+                clock_note(&m.sent_at, &m.received_at)
+            },
             sent_at: m.sent_at,
             received_at: m.received_at,
             text: m.text,
@@ -460,9 +632,11 @@ pub enum CoreEvent {
     ReceiptsChanged {
         conversation_id: String,
     },
-    /// The realtime connection ended (`error` None: after logout).
+    /// The realtime connection ended (`error` and `code` None: after logout). `code` as in
+    /// `CoreError::Failed`.
     SessionEnded {
         error: Option<String>,
+        code: Option<String>,
     },
     /// A background step failed (resume of an earlier transfer, ...). `message` is a Turkish next
     /// step worded for a GUI, like `CoreError::Failed::suggestion`.
@@ -588,9 +762,14 @@ pub trait EventListener: Send + Sync {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_changed_sender_key_opens_the_fingerprint_prompt() {
-        let pending = PendingTrust {
+    fn pending(
+        status: TrustStatus,
+        stored: Option<&str>,
+        name: Option<&str>,
+        known: usize,
+        joined: bool,
+    ) -> PendingTrust {
+        PendingTrust {
             entry: DirectoryEntry {
                 user_id: Uuid::nil(),
                 display_name: "Ayşe".into(),
@@ -601,18 +780,135 @@ mod tests {
                 wrap_public_key: String::new(),
                 fingerprint: "yeni".into(),
             },
-            status: TrustStatus::Changed,
-            stored: Some("eski".into()),
-            stored_name: None,
-            known_devices_of_user: 0,
-            new_member: false,
-        };
-        let e = CoreError::from(ClientError::SenderKeyChanged(Box::new(pending)));
+            status,
+            stored: stored.map(str::to_owned),
+            stored_name: name.map(str::to_owned),
+            known_devices_of_user: known,
+            new_member: joined,
+        }
+    }
+
+    #[test]
+    fn a_changed_sender_key_opens_the_fingerprint_prompt() {
+        let changed = pending(TrustStatus::Changed, Some("eski"), None, 0, false);
+        let e = CoreError::from(ClientError::SenderKeyChanged(Box::new(changed)));
         let CoreError::TrustRequired { pending } = e else {
             panic!("{e:?}")
         };
         assert_eq!(pending[0].contact.trust, Trust::Changed);
         assert_eq!(pending[0].contact.fingerprint, "yeni");
         assert_eq!(pending[0].stored_fingerprint.as_deref(), Some("eski"));
+        assert_eq!(pending[0].reason, TrustReason::KeyChanged);
+    }
+
+    #[test]
+    fn every_question_about_a_device_has_its_own_reason() {
+        use TrustStatus::{Changed, Known, New};
+        let shown =
+            |status, stored, name, known, joined| PendingDevice::from(pending(status, stored, name, known, joined));
+        let first = shown(New, None, None, 0, false);
+        assert_eq!(first.reason, TrustReason::FirstMeeting);
+        let more = shown(New, None, None, 2, false);
+        assert_eq!(
+            (more.reason, more.known_devices_of_user),
+            (TrustReason::AdditionalDevice, 2)
+        );
+        let joined = shown(Known, Some("yeni"), None, 0, true);
+        assert_eq!(
+            (joined.reason, joined.contact.trust),
+            (TrustReason::NewGroupMember, Trust::Known)
+        );
+        assert!(joined.new_member);
+        let renamed = shown(Changed, Some("yeni"), Some("Mehmet"), 0, false);
+        assert_eq!(renamed.reason, TrustReason::OwnerChanged);
+        assert_eq!(renamed.stored_name.as_deref(), Some("Mehmet"));
+        let both = shown(Changed, Some("eski"), None, 1, true);
+        assert_eq!(both.reason, TrustReason::KeyChanged);
+    }
+
+    #[test]
+    fn a_wrong_sender_clock_does_not_change_the_shown_time() {
+        let message = |sent: &str, outgoing| {
+            Message::from(StoredMessage {
+                message_id: Uuid::nil(),
+                conversation_id: Uuid::nil(),
+                sender_user_id: Uuid::nil(),
+                sender_device_id: Uuid::nil(),
+                sent_at: sent.into(),
+                received_at: "2026-12-16T10:00:00Z".into(),
+                text: "merhaba".into(),
+                reply_to: None,
+                transfer_ids: vec![],
+                outgoing,
+                sender_trust: SenderTrust::Known,
+                sender_fingerprint: None,
+                delivered_devices: 0,
+                recipient_devices: 0,
+                read_users: 0,
+                recipient_users: 0,
+            })
+        };
+        let old = message("2026-12-09T10:00:00Z", false);
+        assert_eq!(old.display_time, "2026-12-16T10:00:00Z");
+        assert_eq!(old.clock_note.as_deref(), Some("Gönderenin saati 7 gün geride."));
+        let note = |sent| message(sent, false).clock_note;
+        // The same instant, written in another time zone.
+        assert_eq!(note("2026-12-16T13:00:00+03:00"), None);
+        assert_eq!(note("2026-12-16T09:55:00Z"), None);
+        assert_eq!(
+            note("2026-12-16T09:54:59Z").as_deref(),
+            Some("Gönderenin saati 5 dakika geride.")
+        );
+        assert_eq!(
+            note("2026-12-16T12:30:00Z").as_deref(),
+            Some("Gönderenin saati 2 saat ileride.")
+        );
+        assert_eq!(note("bozuk"), None);
+        assert_eq!(message("2026-12-09T10:00:00Z", true).clock_note, None);
+    }
+
+    #[test]
+    fn the_certificate_warning_starts_two_weeks_before_the_end() {
+        const DAY: i64 = 24 * 3600;
+        let life = guide_client::tls::CertLife {
+            not_before: 0,
+            not_after: 90 * DAY,
+        };
+        assert_eq!(CertState::at(life, 75 * DAY), CertState::Valid);
+        assert_eq!(CertState::at(life, 76 * DAY), CertState::ExpiringSoon);
+        assert_eq!(CertState::at(life, 90 * DAY + 1), CertState::Expired);
+    }
+
+    #[test]
+    fn only_a_delivered_file_has_a_receipt_state() {
+        use guide_client::localstore::LocalDirection;
+        let view = |state| -> TransferView {
+            serde_json::from_value(serde_json::json!({
+                "transferId": Uuid::nil(), "senderUserId": Uuid::nil(), "senderDeviceId": Uuid::nil(),
+                "senderKeyVersion": 1, "recipientUserId": Uuid::nil(), "recipientDeviceId": Uuid::nil(),
+                "recipientKeyVersion": 1, "sizeBytes": 1, "chunkCount": 1, "state": state, "route": "TCP",
+                "version": 1, "createdAt": "", "expiresAt": "", "reason": null
+            }))
+            .unwrap()
+        };
+        let receipt = |state, dir, check| {
+            let mut m = TransferMeta::new(Uuid::nil(), LocalDirection::Out, "a".into(), String::new());
+            m.receipt = check;
+            TransferInfo::new(view(state), dir, Some(&m), false).receipt
+        };
+        let out = Direction::Outgoing;
+        assert_eq!(
+            receipt("DELIVERED", out, Some(ReceiptCheck::Verified)),
+            Some(ReceiptState::Verified)
+        );
+        assert_eq!(
+            receipt("DELIVERED", out, Some(ReceiptCheck::Invalid)),
+            Some(ReceiptState::Invalid)
+        );
+        assert_eq!(receipt("DELIVERED", out, None), Some(ReceiptState::Unchecked));
+        assert_eq!(receipt("QUEUED", out, None), None);
+        assert_eq!(receipt("DELIVERED", Direction::Incoming, None), None);
+        assert!(TransferInfo::new(view("UPLOADING"), out, None, true).resumable);
+        assert!(!TransferInfo::new(view("CANCELLED"), out, None, true).resumable);
     }
 }
