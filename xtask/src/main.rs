@@ -28,11 +28,15 @@ const USAGE: &str = "kullanım: cargo xtask <komut> [seçenekler]
   mobile:android [--debug]       NDK ile .so (arm64-v8a, x86_64) + Kotlin bağlayıcıları → mobile/android/app/src/main/ (NDK yoksa çıkış 4)
   package:edge                   dist/guide-edge_<sürüm>_{arm64,amd64}.tar.gz (+ lisans, SBOM, içerik denetimi)
   package:desktop [--only macos|linux|windows]   dist/ macOS zip/dmg, Linux tar.gz/deb, Windows zip
+  package:android <apk>          Gradle'ın imzaladığı sürüm APK'sını denetleyip dist/ altına alır (+ lisans, SBOM)
   audit:hygiene                  F-21/F-26: .env depo dışı mı, üretim derlemesinde `testing` özelliği kapalı mı
-  audit:package <dosya>...       paket içerik denetimi (CA anahtarı, .env, DB, log, PDF, profil yok mu)
+  audit:package [--debug-apk] <dosya>...   paket içerik denetimi (sır, .env, DB, log, derleme yolu yok; lisans var;
+                                 Windows pencere programı; APK debuggable değil. --debug-apk: yalnız geliştirme derlemesi)
+  audit:desktop-features         üç masaüstü hedefinde sistem panosu ve ekran okuyucu derlemede mi
   acceptance --suite local | --case Txx [--report]
   bench --profile smoke|remote   bu makine | uzak edge (seçenekler: bench.rs); pi-full ve soak yalnız ÇALIŞTIRILAMADI kaydı yazar
   report [--json]                son koşuların özeti
+  verify:acceptance              son yerel kabul koşusunda listede olmayan KISMİ ya da başarısız durum varsa 1
   verify:release --scope local|full";
 
 fn main() {
@@ -82,10 +86,13 @@ fn main() {
         "mobile:android" => mobile::android(rest),
         "package:edge" => pkg::package_edge(),
         "package:desktop" => pkg::package_desktop(rest),
+        "package:android" => pkg::package_android(rest),
+        "audit:desktop-features" => pkg::audit_desktop_features(),
         "audit:package" => pkg::audit_cmd(rest),
         "audit:hygiene" => hygiene(),
         "bench" => bench::run(rest),
         "report" => report(rest),
+        "verify:acceptance" => verify::acceptance(),
         "verify:release" => verify::run(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
@@ -133,8 +140,8 @@ fn hygiene() -> R<()> {
 }
 
 fn cargo_with(args: &[&str]) -> Command {
-    let mut c = cargo();
-    c.args(args);
+    let mut c = cargo(args[0]);
+    c.args(&args[1..]);
     c
 }
 
@@ -201,9 +208,9 @@ fn acceptance(args: &[String]) -> R<()> {
             "kullanım: cargo xtask acceptance --suite local | --case Txx [--report]",
         );
     }
-    let mut c = cargo();
+    let mut c = cargo("run");
     c.env_remove("CARGO_TARGET_DIR")
-        .args(["run", "-q", "-p", "guide-system", "--bin", "acceptance", "--"])
+        .args(["-q", "-p", "guide-system", "--bin", "acceptance", "--"])
         .args(args);
     run(c)
 }

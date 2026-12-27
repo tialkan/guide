@@ -15,6 +15,52 @@ use crate::util::*;
 /// definition the target-platform layer (section 12: "T12'nin yerel bölümü"). Shown explicitly.
 const LOCAL_ACCEPTED_PARTIAL: [(&str, &str); 3] = [("T04", "loopback"), ("T05B", "loopback"), ("T12", "YEREL PROVA")];
 
+/// Partial on a developer machine or CI runner by definition: T13's packet capture needs root and
+/// ran on the Pi. Accepted by `verify:acceptance` (weekly CI), not by `verify:release`.
+const CI_ACCEPTED_PARTIAL: [(&str, &str); 1] = [("T13", "root/pcap yok")];
+
+const LOCAL_CASES: [&str; 21] = [
+    "T01", "T02", "T03", "T04", "T05", "T05B", "T06", "T07", "T08", "T09", "T10", "T11", "T12", "T13", "M01", "M02",
+    "M03", "M04", "M05", "M06", "D01",
+];
+
+/// Cases that neither passed nor are partial for an accepted, listed reason.
+fn unexpected_cases(results: &Value) -> Vec<String> {
+    LOCAL_CASES
+        .iter()
+        .filter_map(|case| match case_status(results, case) {
+            Some((s, _)) if s == "GEÇTİ" => None,
+            Some((s, partial))
+                if s == "KISMİ"
+                    && LOCAL_ACCEPTED_PARTIAL
+                        .iter()
+                        .chain(&CI_ACCEPTED_PARTIAL)
+                        .any(|(c, key)| c == case && partial.contains(key)) =>
+            {
+                None
+            }
+            Some((s, partial)) => Some(format!("{case} {s} {partial}")),
+            None => Some(format!("{case} koşuda yok")),
+        })
+        .collect()
+}
+
+/// `verify:acceptance`: the latest local suite run has no failure, gap or unlisted partial.
+pub fn acceptance() -> R<()> {
+    let Some((run, results)) = latest_run(|n| n.contains("-local-"), "results.json") else {
+        return fail(1, "yerel kabul koşusu yok (cargo xtask acceptance --suite local)");
+    };
+    let bad = unexpected_cases(&results);
+    if results["exitCode"].is_null() || !bad.is_empty() {
+        return fail(
+            1,
+            format!("{run}: beklenmeyen sonuç ya da bitmemiş koşu\n  {}", bad.join("\n  ")),
+        );
+    }
+    println!("{run}: {} durum, beklenmeyen sonuç yok", LOCAL_CASES.len());
+    Ok(())
+}
+
 struct Layer {
     name: &'static str,
     reasons: Vec<String>,
@@ -125,10 +171,7 @@ pub fn run(args: &[String]) -> R<()> {
                     &tree[..12]
                 ));
             }
-            for case in [
-                "T01", "T02", "T03", "T04", "T05", "T05B", "T06", "T07", "T08", "T09", "T10", "T11", "T12", "T13",
-                "M01", "M02", "M03", "M04", "M05", "M06", "D01",
-            ] {
+            for case in LOCAL_CASES {
                 match case_status(v, case) {
                     Some((s, _)) if s == "GEÇTİ" => {}
                     Some((s, partial)) if s == "KISMİ" => {
@@ -240,11 +283,14 @@ pub fn run(args: &[String]) -> R<()> {
     check_pkg(&mut local, "macOS masaüstü", &format!("GUIDE_{v}_macos_arm64.zip"));
     for a in &arts {
         if let Some(f) = a["file"].as_str()
-            && (f.ends_with(".tar.gz") || f.ends_with(".zip") || f.ends_with(".deb"))
+            && [".tar.gz", ".zip", ".deb", ".msi", ".apk"]
+                .iter()
+                .any(|e| f.ends_with(e))
             && d.join(f).exists()
             && let Err(e) = crate::pkg::audit_archive(&d.join(f))
         {
-            local.reasons.push(e.msg);
+            let layer = if f.ends_with(".apk") { &mut target } else { &mut local };
+            layer.reasons.push(e.msg);
         }
     }
 
@@ -376,5 +422,34 @@ pub fn run(args: &[String]) -> R<()> {
         Ok(())
     } else {
         fail(1, format!("{scope} kapsamı geçmedi: {}", failed.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_listed_partials_are_accepted() {
+        let run = |change: Option<(&str, &str, &str)>| {
+            let results: Vec<Value> = LOCAL_CASES
+                .iter()
+                .map(|case| {
+                    let (status, partial) = match change {
+                        Some((c, s, p)) if c == *case => (s, p),
+                        _ if *case == "T13" => ("KISMİ", "root/pcap yok: gözlenmedi"),
+                        _ if *case == "T04" => ("KISMİ", "aynı makinede loopback"),
+                        _ => ("GEÇTİ", ""),
+                    };
+                    json!({"case": case, "status": status, "partial": partial})
+                })
+                .collect();
+            unexpected_cases(&json!({"results": results}))
+        };
+        assert!(run(None).is_empty());
+        assert_eq!(run(Some(("T10", "KISMİ", "yeni eksik"))).len(), 1);
+        assert_eq!(run(Some(("T04", "KISMİ", "başka neden"))).len(), 1);
+        assert_eq!(run(Some(("T10", "BAŞARISIZ", ""))).len(), 1);
+        assert_eq!(unexpected_cases(&json!({"results": []})).len(), LOCAL_CASES.len());
     }
 }

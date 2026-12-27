@@ -350,8 +350,8 @@ fn save_secrets(v: &Value) -> R<()> {
 }
 
 fn dev_edge(secrets: &Value) -> R<Edge> {
-    let mut c = cargo();
-    c.args(["build", "-q", "-p", "guide", "--bin", "guide-edge"]);
+    let mut c = cargo("build");
+    c.args(["-q", "-p", "guide", "--bin", "guide-edge"]);
     run(c)?;
     Ok(Edge {
         bin: target_dir().join("debug/guide-edge"),
@@ -568,8 +568,8 @@ pub fn desktop(args: &[String]) -> R<()> {
             dev_dir().join("data/pki/ca.crt").display()
         );
     }
-    let mut c = cargo();
-    c.args(["run", "-q", "-p", "guide-desktop", "--", "--profile", &profile])
+    let mut c = cargo("run");
+    c.args(["-q", "-p", "guide-desktop", "--", "--profile", &profile])
         .env("GUIDE_PROFILE_DIR", &profiles);
     run(c)
 }

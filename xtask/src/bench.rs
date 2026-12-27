@@ -54,8 +54,8 @@ fn is_pi5() -> bool {
 /// transfers.csv, probes.csv, samples_raw.csv, summary.json; ortam ve rapor bu fonksiyonda yazılır.
 fn remote(args: &[String]) -> R<()> {
     let (id, d) = run_dir("remote")?;
-    let mut c = cargo();
-    c.args(["build", "--release", "-q", "-p", "guide-field", "--bin", "field"]);
+    let mut c = cargo("build");
+    c.args(["--release", "-q", "-p", "guide-field", "--bin", "field"]);
     crate::util::run(c)?;
     let bin = target_dir().join("release/field");
     let mut cmd = Command::new(&bin);
@@ -358,8 +358,8 @@ fn smoke() -> R<()> {
     println!("bench smoke: {id}");
     disk_guard("bench smoke")?;
     for (p, b) in [("guide", "guide-edge"), ("guide-client", "guide")] {
-        let mut c = cargo();
-        c.args(["build", "--release", "-q", "-p", p, "--bin", b]);
+        let mut c = cargo("build");
+        c.args(["--release", "-q", "-p", p, "--bin", b]);
         crate::util::run(c)?;
     }
     let bin_dir = target_dir().join("release");

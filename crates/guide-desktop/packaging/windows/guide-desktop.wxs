@@ -19,6 +19,9 @@
         <Component Id="Readme" Guid="*">
           <File Id="ReadmeTxt" Source="$(var.BinDir)\README-TEST-PAKETI.txt" KeyPath="yes" />
         </Component>
+        <Component Id="Licenses" Guid="*">
+          <File Id="LicensesTxt" Source="$(var.BinDir)\LICENSES\LICENSES.txt" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
@@ -31,6 +34,7 @@
       <ComponentRef Id="MainExe" />
       <ComponentRef Id="CliExe" />
       <ComponentRef Id="Readme" />
+      <ComponentRef Id="Licenses" />
       <ComponentRef Id="StartMenu" />
     </Feature>
   </Package>
