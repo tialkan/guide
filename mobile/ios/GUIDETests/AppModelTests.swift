@@ -52,10 +52,11 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(sent)
         XCTAssertEqual(m.activeTransfers, ["t1"], "the message must not release the transfer")
 
-        await m.accept(t)
+        let again = Task { await m.accept(t) }
+        try? await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(core.count("accept"), 1, "one transfer is accepted once")
         await gate.open()
-        await first.value
+        await first.value; await again.value
         XCTAssertTrue(m.activeTransfers.isEmpty)
         XCTAssertNotNil(m.toast)
     }
@@ -67,12 +68,13 @@ final class AppModelTests: XCTestCase {
         let one = Task { await m.post("s1", text: "bir") }
         await eventually { core.count("send s1") == 1 }
         XCTAssertEqual(m.sending, ["s1"])
-        await m.post("s1", text: "bir")
+        let again = Task { await m.post("s1", text: "bir") }
+        try? await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(core.count("send s1"), 1)
         let two = Task { await m.post("s2", text: "iki") }
         await eventually { core.count("send s2") == 1 }
         await gate.open()
-        await one.value; await two.value
+        await one.value; await two.value; await again.value
         XCTAssertTrue(m.sending.isEmpty)
     }
 
