@@ -1,6 +1,6 @@
 # GUIDE veri envanteri (A9)
 
-> **Kaynak:** `database/migrations/*.rs`, `src/transfers/store.rs`, `src/services/support.rs` ve `crates/guide-client/src/*`. İlk sürüm 16.12.2026; 22.12.2026'da 000200–000700 göçlerine ve bugünkü koda göre güncellendi.
+> **Kaynak:** `database/migrations/*.rs`, `src/transfers/store.rs`, `src/services/support.rs` ve `crates/guide-client/src/*`. İlk sürüm 16.12.2026; 22.12.2026'da 000200–000700 göçlerine ve bugünkü koda göre güncellendi. 27.12.2026'da 000900 ve 001000 göçleri, oturum temizliği ve istemci dosyaları eklendi.
 >
 > **Kişisel veri:** KVKK anlamında ilgili kişiyi doğrudan ya da dolaylı belirleyebilen veridir.
 > - Kullanıcıya bağlı UUID'ler, sertifika izleri ve oturum kimlikleri **takma kimliktir**, anonim veri değildir.
@@ -29,13 +29,15 @@
 | directory_group | Dizin görünürlüğü grubu | Evet | Açık | Süresiz |
 | read_receipts | Okundu bilgisi tercihi (bkz. §3b) | Evet | Açık | Süresiz |
 | admin_cert_fingerprint | Yönetici tarayıcı sertifikasının SHA-256 izi | Evet (takma kimlik) | Özet | Süresiz |
+| admin_cert_not_after | Yönetici tarayıcı sertifikasının bitişi, uyarı için (000900) | Evet | Açık | Süresiz |
+| disabled_by | Hesabı dizin kapattıysa `ldap` (000900) | Evet | Açık | Hesap açılınca boşalır |
 | created_at, updated_at | ms UTC | Evet | Açık | Süresiz |
 
 ### `sessions` (framework web oturumu, yalnız yönetim paneli)
 
 | Alan | Kişisel | Not |
 |---|---|---|
-| id, user_id, payload, last_activity | Evet | Panel bu tabloyu kullanır (`src/app.rs`, database sürücüsü). `payload` GUIDE oturumunun ve kullanıcının kimliğini tutar, belirteç tutmaz. Oturum 10 dakika boşta kalınca geçersizdir; süresi geçen satırlar panel istekleri sırasında ara ara silinir. `user_id` sütunu çerçevenin kendi giriş mekanizması içindir, panel onu kullanmaz. |
+| id, user_id, payload, last_activity | Evet | Panel bu tabloyu kullanır (`src/app.rs`, database sürücüsü). `payload` GUIDE oturumunun ve kullanıcının kimliğini tutar, belirteç tutmaz. Oturum 10 dakika boşta kalınca geçersizdir; süresi geçen satırları temizlik işçisi siler. Yedeğe girmez. `user_id` sütunu çerçevenin kendi giriş mekanizması içindir, panel onu kullanmaz. |
 | **ip_address**, **user_agent** | Evet | Ham IP ve tarayıcı bilgisi saklar. Kılavuz §4.3 ham IP'yi *denetim* kaydına yasaklar. Bu tabloda değerler oturum satırıyla birlikte silinir; maskeleme kararı kurumundur (`privacy-register.md` R-04). |
 
 ### `cache`, `cache_locks`, `jobs`, `failed_jobs`, `job_batches`, `job_batch_jobs`
@@ -52,9 +54,9 @@
 | devices | id, user_id, name, status, cert_fingerprint, current_key_version, created_at, approved_at, approved_by, revoked_at | Evet. Cihaz adı kişiyi tanımlayabilir. İz takma kimliktir. | İz özet, diğerleri açık | Süresiz. İptalde satır kalır. |
 | device_keys | device_id, version, sign_public_key, wrap_public_key, fingerprint, created_at, approved_at, revoked_at | Evet (kullanıcıya bağlı açık anahtar) | Açık anahtar. **Özel anahtar yok.** | Süresiz |
 | enrollments | id, user_id, code_hash, expires_at, used_at, device_id, created_by, created_at | Evet | Kod yalnız SHA-256 özeti olarak saklanır | Süresiz (F-06) |
-| challenges | id, challenge, cert_fingerprint, expires_at, used_at, created_at | Evet (iz; sertifikasız kayıtta `nocert:` + IP özeti) | Sınama açık, tek kullanımlık | Süre bitiminden 1 gün sonra silinir |
-| auth_sessions | id, user_id, device_id, cert_fingerprint, refresh_hash, created_at, expires_at, rotated_at, revoked_at, revoke_reason | Evet | Yenileme belirtecinin yalnız özeti | Süresiz (F-06) |
-| refresh_tokens | token_hash, session_id, created_at, used_at | Evet (oturuma bağlı) | Özet | Süresiz (F-06) |
+| challenges | id, challenge, cert_fingerprint, expires_at, used_at, created_at | Evet (iz; sertifikasız kayıtta `nocert:` + düğüm anahtarıyla alınan IP özeti) | Sınama açık, tek kullanımlık | Süre bitiminden 1 gün sonra silinir. Yedeğe girmez |
+| auth_sessions | id, user_id, device_id, cert_fingerprint, refresh_hash, created_at, expires_at, rotated_at, revoked_at, revoke_reason | Evet | Yenileme belirtecinin yalnız özeti | Süresi ya da iptalinden 30 gün sonra silinir |
+| refresh_tokens | token_hash, session_id, created_at, used_at | Evet (oturuma bağlı) | Özet | Oturum bitince silinir |
 | service_keys | id, name, key_hash, scope, cert_fingerprint, created_by, created_at, expires_at, revoked_at | Dolaylı (oluşturan yönetici) | Anahtarın yalnız özeti; anahtar bir kez gösterilir | Süresiz |
 | settings | version, ttl_secs, user_quota_bytes, node_quota_bytes, allowed_cidrs, message_ttl_secs, p2p_cidrs, p2p_allow_mdns, audit_retention_days, disposal_retention_days, receipt_retention_days, directory_scope, read_receipts_enabled, updated_by, updated_at | Dolaylı (updated_by) | Açık | Tek satır, üzerine yazılır. Geçmiş yalnız denetim olayıdır. |
 
@@ -77,17 +79,18 @@
 |---|---|---|---|---|
 | audit_events | seq, at, type, transfer_ref, actor_ref, event (JCS: seq, at, type, result, nodeId, actorRef, deviceRef, transferRef, reasonCode), prev_hash, hash | Evet (takma kimlik: tam UUID'ler) | Açık. Zincir özetli. Dosya adı, ham IP, anahtar ve belirteç yazılmaz. | Ekleme-yalnız. `audit_retention_days` (varsayılan 1095 gün) dolunca imzalı dönem kapanışıyla `<data_dir>/audit-archive/` altına taşınır (ADR 0010). |
 | checkpoints | seq, head_hash, signature, key_id, created_at | Hayır | İmzalı | Süresiz. Ayrıca `<data_dir>/checkpoints/*.json` dosyalarına yazılır. |
-| disposal_records | subject_kind (`transfer`/`message`), transfer_id, message_id, method, objects, bytes, verified, result, physical_method, physical_verified, created_at | Dolaylı (aktarım ya da mesaj kimliği) | Açık | `disposal_retention_days` (varsayılan ve alt sınır 1095 gün), sonra işçi siler. Kayıt silmeyle aynı işlemde yazılır; fiziksel kanıt alanları WAL kesmesinden sonra bir kez tamamlanır (göç 000800). Alt sınır kurumla doğrulanacak (Yönetmelik m.7/3). |
+| disposal_records | subject_kind (`transfer`/`message`), transfer_id, message_id, method, objects, bytes, verified, result, physical_method, physical_verified, created_at | Dolaylı (aktarım ya da mesaj kimliği) | Açık | `disposal_retention_days` (varsayılan ve alt sınır 1096 gün), sonra işçi siler. Kayıt silmeyle aynı işlemde yazılır; fiziksel kanıt alanları WAL kesmesinden sonra bir kez tamamlanır (göç 000800). Alt sınır kurumla doğrulanacak (Yönetmelik m.7/3). |
 | audit_periods | first_seq, last_seq, last_hash, archive_sha256, signature, key_id, closed_at | Hayır | İmzalı | Ekleme-yalnız, süresiz |
 | retention_permits | kind, cutoff | Hayır | Açık | Yalnız süre temizliği sırasında var olan izin satırı |
+| purge_counts | class, day, count | Hayır | Açık | Günün silme sayıları; ertesi gün denetim olayına yazılıp silinir (001000) |
 
-### Kimlik ve sertifika: sonraki göçler (000200, 000400, 000500)
+### Kimlik ve sertifika: sonraki göçler (000200, 000400, 000500, 000900)
 
 | Tablo | Alanlar | Kişisel | Şifreli/özet | Saklama (kodda) |
 |---|---|---|---|---|
-| login_failures | username, source_hash, failures, locked_until, updated_at | Evet (kullanıcı adı; kaynak yalnız özet) | Kaynak özeti, ham IP yok | Son güncellemeden 1 gün sonra, kilit bittiyse silinir |
+| login_failures | username, source_hash, failures, refused, locked_until, updated_at | Evet (kullanıcı adı; kaynak yalnız özet) | Kaynak, düğüm anahtarıyla alınan HMAC özetidir; ham IP yok | Son güncellemeden 1 gün sonra, kilit bittiyse silinir. Yedeğe girmez |
 | csr_enrollments | id, device_id, csr_pem, csr_fingerprint, poll_secret_hash, state, certificate_pem, chain_pem, created_at, updated_at | Evet (cihaza bağlı) | Yoklama sırrının yalnız özeti; özel anahtar yok | Süresiz |
-| device_certificates | fingerprint, device_id, serial_hex, not_after, issued_at, revoked_at | Evet (takma kimlik) | İz özet | Süresiz (CRL için gerekir) |
+| device_certificates | fingerprint, device_id, serial_hex, not_after, issued_at, revoked_at, issuer_fingerprint | Evet (takma kimlik) | İz özet | Süresiz (CRL için gerekir) |
 | certificate_renewals | device_id, csr_fingerprint, cert_fingerprint, certificate_pem, issued_at | Evet (takma kimlik) | İz özet | Süresiz |
 | ldap_state | last_sync_at, last_error_code | Hayır | Açık | Tek satır |
 
@@ -103,7 +106,10 @@
 | `/etc/guide/pki/issuing-ca.key` (`GUIDE_ISSUING_CA_KEY`) | Kısıtlı ara CA anahtarı (ADR 0005) | Hayır | 0600, üretimde veri dizini dışında olmak zorunda | Ara CA sertifikası süresince |
 | `<data_dir>/audit-archive/period-*.jsonl` | Kapanan denetim dönemleri | Evet (takma kimlik) | İmzalı dönem kaydına bağlı | Kurum kararı; düğüm dışına kopyalanmalı |
 | `<data_dir>/checkpoints/*.json` | İmzalı zincir başı | Hayır | 0600 | Düğüm dışına kopyalanmalı |
-| SQLite `database.sqlite`, `-wal`, `-shm` | Tüm tablolar | Evet | Dosya izinlerini kurulum belirler (`docs/ops/install.md`) | `secure_delete` ve WAL kırpma uygulanır; SD kart ve SSD'de ortam düzeyinde silme kanıtlanmaz (F-02) |
+| `<data_dir>/clock-last-seen` | Temizliğin son gördüğü saat | Hayır | 0600 | Üzerine yazılır |
+| `/var/lib/guide/backups/guide.sqlite.rolledback-*` | `rollback.sh --restore-pre-migration` ile kenara alınan veritabanı | Evet | Yedek anahtarıyla şifreli; şifreleme başarısızsa düz kopya kalır (çıkış 24) | 30 gün |
+| `/var/lib/guide/backups/` altındaki göç öncesi yedekler | Şifreli yönetim yedeği | Evet | Yedek anahtarıyla şifreli | 30 gün; en son kayıtlı olan kalır |
+| SQLite `guide.sqlite`, `-wal`, `-shm` | Tüm tablolar | Evet | Dosya izinlerini kurulum belirler (`docs/ops/install.md`) | `secure_delete` ve WAL kırpma uygulanır; SD kart ve SSD'de ortam düzeyinde silme kanıtlanmaz (F-02) |
 
 ## 3. İstemci cihazı (`crates/guide-client`)
 
@@ -113,11 +119,16 @@
 | iOS Anahtar Zinciri, Android Keystore ile mühürlü kayıt | Mobil cihaz anahtarları ve yenileme belirteci | Evet | Yalnız o cihazda, yedeğe girmez (ADR 0011) | Profil silinene kadar |
 | `profiles/<ad>/config.json` | Edge adresi, CA yolu, kullanıcı adı, kullanıcı ve cihaz kimliği | Evet | Dizin 0700, dosya 0600 (`docs/desktop/client.md`) | Profil ömrü |
 | `profiles/<ad>/trust.json` | TOFU alıcı parmak izleri ve görünen adlar | Evet (başkalarına ait) | 0600 | Profil ömrü |
-| `profiles/<ad>/journal.json` | transferId, hedef dizin, aşama, imzalı makbuz | Evet | 0600 | Silme kuralı belgelenmemiş (A6) |
+| `profiles/<ad>/journal.json` | transferId, hedef dizin, aşama, imzalı makbuz. Alım sürerken dosya adı, yolu ve özeti de **açık** durur; teslim bitince bunlar şifreli yerel depoya geçer | Evet | 0600, içerik şifresiz | Profil ömrü |
+| `profiles/<ad>/peers.json` | Sohbetlerin bu cihazda sabitlenen kişileri (kullanıcı kimlikleri) | Evet (başkalarına ait) | 0600, şifresiz | Profil ömrü |
+| `profiles/<ad>/cursors.json` | Sohbet başına son okunan yer | Dolaylı | 0600, şifresiz | Profil ömrü |
+| `profiles/<ad>/cert-renewal` | Sertifika yenilemenin son deneme zamanı | Hayır | 0600 | Üzerine yazılır |
 | `profiles/<ad>/local.enc` | Açılmış mesajlar, dosya ve kişi adları gibi yalnız yerel veriler | Evet | AES-256-GCM ile şifreli, 0600; anahtarı işletim sisteminin anahtar deposunda | Profil ömrü |
 | `profiles/<ad>/local.enc.bozuk-<tarih>` | Bozulan yerel deponun kenara alınmış hali | Evet | `local.enc` ile aynı | Yerel geçmiş silinene kadar |
 | Gönderici şifreli geçici alanı (`spool`) | Şifreli parçalar | İçerik | 0600 | Kuyruk onayı veya terminal durumdan sonra silinir (`remove_spool`) |
-| Alınan dosya | Açık içerik | Evet | Kullanıcının seçtiği dizin | Edge TTL'si bu kopyayı silmez (§6.2.5). Kullanıcının sorumluluğundadır. |
+| Alınan dosya (masaüstü) | Açık içerik | Evet | Kullanıcının seçtiği dizin | Edge TTL'si bu kopyayı silmez (§6.2.5). Kullanıcının sorumluluğundadır. |
+| Alınan dosya (Android) | Açık içerik, `files/received/` | Evet | Uygulamaya özel alan, yedeğe girmez | Uygulama içinden ya da çıkışta silinir |
+| Alınan dosya (iOS) | Açık içerik, `Documents/Gelen` | Evet | Dosyalar uygulamasında görünür, yedeğe girmez | Dosyalar uygulamasından silinir |
 
 ## 3b. Okundu bilgisi (ADR 0003 ek, `2026_12_17_000700_read_receipts.rs`)
 
