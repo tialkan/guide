@@ -1494,5 +1494,8 @@ async fn a_clock_jump_while_running_deletes_nothing(app: Application) {
     std::fs::write(&seen, (recorded + 40 * DAY_MS).to_string()).unwrap();
     clock::simulate(0, 0);
     assert!(clock::paused());
+    std::fs::remove_file(&seen).unwrap();
+    clock::simulate(0, 0);
+    assert!(!clock::paused(), "removing the file is the way out");
     app.travel_back();
 }

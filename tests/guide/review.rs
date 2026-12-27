@@ -619,8 +619,14 @@ async fn ended_sessions_lose_their_tokens_and_live_ones_detect_reuse(app: Applic
     .insert()
     .await
     .unwrap();
+    let active = laravel::now().timestamp();
+    db::query!("INSERT INTO sessions (id, payload, last_activity) VALUES ('yeni', '', {active})")
+        .insert()
+        .await
+        .unwrap();
     cleanup::run_once().await.unwrap();
-    assert_eq!(count("SELECT COUNT(*) FROM sessions").await, 0, "idle panel session");
+    assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id = 'eski'").await, 0);
+    assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id = 'yeni'").await, 1);
     let tokens =
         "SELECT COUNT(*) FROM refresh_tokens r JOIN auth_sessions s ON s.id = r.session_id WHERE s.revoked_at IS";
     assert_eq!(
