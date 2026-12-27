@@ -11,20 +11,26 @@ final class KeychainStore: SecretStore, @unchecked Sendable {
         service = "GUIDE/\(profile)"
     }
 
-    /// Remove every GUIDE item of this app (all profiles); used only on a fresh install.
-    static func deleteAll() {
+    /// Remove every GUIDE item of this app (all profiles); used only on a fresh install. False: some
+    /// may still be there (the Keychain is locked until the first unlock), try again later.
+    static func deleteAll() -> Bool {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword]
         var out: CFTypeRef?
         let all: [String: Any] = q.merging([
             kSecMatchLimit as String: kSecMatchLimitAll,
             kSecReturnAttributes as String: true,
         ]) { $1 }
-        guard SecItemCopyMatching(all as CFDictionary, &out) == errSecSuccess,
-              let items = out as? [[String: Any]] else { return }
+        let found = SecItemCopyMatching(all as CFDictionary, &out)
+        if found == errSecItemNotFound { return true }
+        guard found == errSecSuccess, let items = out as? [[String: Any]] else { return false }
+        var clean = true
         for item in items {
             guard let svc = item[kSecAttrService as String] as? String, svc.hasPrefix("GUIDE/") else { continue }
-            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: svc] as CFDictionary)
+            // The first call removes all items of a service, so the next ones find nothing.
+            let st = SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: svc] as CFDictionary)
+            clean = clean && (st == errSecSuccess || st == errSecItemNotFound)
         }
+        return clean
     }
 
     private func query(_ item: String) -> [String: Any] {

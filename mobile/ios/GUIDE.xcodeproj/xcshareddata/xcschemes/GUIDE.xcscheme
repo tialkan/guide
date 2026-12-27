@@ -11,6 +11,10 @@
    <TestAction buildConfiguration = "Debug" selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv = "YES">
       <Testables>
          <TestableReference skipped = "NO">
+            <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "A70000000000000000000003" BuildableName = "GUIDETests.xctest" BlueprintName = "GUIDETests" ReferencedContainer = "container:GUIDE.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference skipped = "NO">
             <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "A70000000000000000000002" BuildableName = "GUIDEUITests.xctest" BlueprintName = "GUIDEUITests" ReferencedContainer = "container:GUIDE.xcodeproj">
             </BuildableReference>
          </TestableReference>

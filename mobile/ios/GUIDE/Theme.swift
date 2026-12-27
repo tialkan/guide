@@ -12,11 +12,10 @@ enum G {
     static func bold(_ size: CGFloat = 16, _ style: Font.TextStyle = .body) -> Font { .custom("Lato-Bold", size: size, relativeTo: style) }
     static func display(_ size: CGFloat = 22, _ style: Font.TextStyle = .title2) -> Font { .custom("Oswald-Regular", size: size, relativeTo: style).weight(.medium) }
     static func serif(_ size: CGFloat = 18, _ style: Font.TextStyle = .title3) -> Font { .custom("CrimsonPro-Regular", size: size, relativeTo: style) }
-    static func mono(_ size: CGFloat = 15) -> Font { .system(size: size, design: .monospaced) }
+    static func mono(_ style: Font.TextStyle = .body) -> Font { .system(style, design: .monospaced) }
 }
 
-enum Tone {
-    case ok, warn, err, info, muted
+extension Tone {
     var fg: Color { switch self { case .ok: Color("Ok"); case .warn: Color("Warn"); case .err: Color("Err"); case .info: Color("Info"); case .muted: G.muted } }
     var bg: Color { switch self { case .ok: Color("OkBg"); case .warn: Color("WarnBg"); case .err: Color("ErrBg"); case .info: Color("InfoBg"); case .muted: G.canvas } }
 }
@@ -86,51 +85,18 @@ struct Masthead: View {
     }
 }
 
-func groupFingerprint(_ s: String) -> String {
-    // Only whitespace is presentation; every other character (base64url "-" / "_") is part of the fingerprint.
-    let compact = s.filter { !$0.isWhitespace }
-    guard compact.count > 4, !s.contains(" ") else { return s }
-    var out: [String] = []
-    var i = compact.startIndex
-    while i < compact.endIndex {
-        let j = compact.index(i, offsetBy: 4, limitedBy: compact.endIndex) ?? compact.endIndex
-        out.append(String(compact[i..<j])); i = j
-    }
-    return out.joined(separator: " ")
-}
-
 /// Fingerprint block: monospaced, grouped by 4, read aloud group by group by VoiceOver.
 struct FingerprintView: View {
     let value: String
     var body: some View {
         let g = groupFingerprint(value)
-        Text(g).font(G.mono(17)).foregroundStyle(G.ink).textSelection(.enabled)
+        Text(g).font(G.mono()).foregroundStyle(G.ink).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(G.canvas).overlay(RoundedRectangle(cornerRadius: G.radius).stroke(G.line))
             .accessibilityLabel("Parmak izi: " + g.split(separator: " ").map { $0.map(String.init).joined(separator: " ") }.joined(separator: ", "))
             .accessibilityIdentifier("fingerprint")
     }
-}
-
-/// Decimal units with a Turkish comma, as on the desktop and Android.
-func formatBytes(_ n: UInt64) -> String {
-    func dec(_ unit: Double) -> String { String(format: "%.1f", locale: Locale(identifier: "tr_TR"), Double(n) / unit) }
-    return switch n {
-    case ..<1_000: "\(n) bayt"
-    case ..<1_000_000: "\(dec(1e3)) kB"
-    case ..<1_000_000_000: "\(dec(1e6)) MB"
-    default: "\(dec(1e9)) GB"
-    }
-}
-
-func shortTime(_ iso: String?) -> String {
-    guard let iso else { return "" }
-    let p = ISO8601DateFormatter(); p.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    let d = p.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
-    guard let d else { return "" }
-    let f = DateFormatter(); f.locale = Locale(identifier: "tr_TR")
-    f.dateFormat = Calendar.current.isDateInToday(d) ? "HH:mm" : "d MMM HH:mm"
-    return f.string(from: d)
 }
 
 /// Initials avatar (no photos in GUIDE).

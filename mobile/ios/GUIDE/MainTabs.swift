@@ -30,23 +30,30 @@ struct EmptyState: View {
     }
 }
 
-// MARK: - Status mapping (no raw codes on screen)
+/// Why the lists are not up to date. Calm: what is stored on the phone is still here.
+struct OfflineNote: View {
+    @EnvironmentObject var m: AppModel
+    var problem: SyncProblem?
+    var body: some View {
+        if !m.online {
+            Notice(tone: .info, text: "Kurum sunucusuna bağlanılamadı. Bu telefonda kayıtlı mesajlar gösteriliyor.").accessibilityIdentifier("offlineNote")
+        } else if let problem {
+            Notice(tone: .info, text: "Liste güncel olmayabilir. \(problem.suggestion)").accessibilityIdentifier("offlineNote")
+        }
+    }
+}
 
-/// Same labels as the desktop (guide-desktop `state_label`); incoming files from the recipient's side.
-func stateLabel(_ s: String, incoming: Bool) -> (String, Tone) {
-    switch s {
-    case "PREPARING": ("Hazırlanıyor", .info)
-    case "NEGOTIATING": ("Bağlantı kuruluyor", .info)
-    case "DIRECT": ("Doğrudan aktarılıyor", .info)
-    case "UPLOADING": ("Yükleniyor", .info)
-    case "QUEUED": (incoming ? "Onayınızı bekliyor" : "Kuyrukta, alıcı bekleniyor", .warn)
-    case "DOWNLOADING": (incoming ? "İndiriliyor" : "Alıcı indiriyor", .info)
-    case "DELIVERED": (incoming ? "Kaydedildi" : "Teslim edildi", .ok)
-    case "EXPIRED": ("Süresi doldu", .err)
-    case "CANCELLED": ("İptal edildi", .muted)
-    case "REJECTED": (incoming ? "Reddedildi" : "Alıcı reddetti", .err)
-    case "FAILED": ("Başarısız", .err)
-    default: ("İşleniyor", .muted)
+/// Lines above a list: errors, the end of the certificate.
+struct TopNotes: View {
+    @EnvironmentObject var m: AppModel
+    var body: some View {
+        VStack(spacing: 8) {
+            Banners()
+            if let n = certNotice(m.status?.certState, expiresAt: m.status?.certExpiresAt) {
+                Notice(tone: .warn, text: n).accessibilityIdentifier("certNotice")
+            }
+        }
+        .padding(.horizontal)
     }
 }
 
@@ -57,6 +64,7 @@ struct ChatsView: View {
     @State private var compose = false
     @State private var path: [String] = []
     @State private var query = ""
+    @State private var leaving: Chat?
     var filtered: [Chat] {
         let q = query.trimmingCharacters(in: .whitespaces)
         let list = m.chats.sorted { ($0.lastMessageAt ?? "") > ($1.lastMessageAt ?? "") }
@@ -66,13 +74,15 @@ struct ChatsView: View {
         NavigationStack(path: $path) {
             Group {
                 if m.chats.isEmpty {
-                    EmptyState(icon: "chat", text: "Henüz sohbet yok. Sağ üstteki kalemle bir kişiye yazın.")
+                    EmptyState(icon: "chat", text: m.online && m.chatsProblem == nil ? "Henüz sohbet yok. Sağ üstteki kalemle bir kişiye yazın."
+                                                                                     : "Sohbetler kurum sunucusuna bağlanınca burada görünür.")
                 } else {
                     List(filtered, id: \.conversationId) { c in
                         NavigationLink(value: c.conversationId) { ChatRow(chat: c) }
-                            .swipeActions(edge: .trailing) {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 if c.group {
-                                    Button(role: .destructive) { Task { await m.leave(c.conversationId) } } label: { Label("Ayrıl", systemImage: "rectangle.portrait.and.arrow.right") }
+                                    // Not `.destructive`: the row would go before the question is answered.
+                                    Button { leaving = c } label: { Label("Ayrıl", systemImage: "rectangle.portrait.and.arrow.right") }.tint(Color("Err"))
                                 }
                             }
                     }
@@ -80,14 +90,27 @@ struct ChatsView: View {
                     .refreshable { await m.refreshChats() }
                 }
             }
-            .safeAreaInset(edge: .top) { Banners().padding(.horizontal) }
+            .safeAreaInset(edge: .top) {
+                VStack(spacing: 8) {
+                    TopNotes()
+                    Group {
+                        OfflineNote(problem: m.chatsProblem)
+                        if let n = failedNotice(m.failedMessages) { Notice(tone: .warn, text: n).accessibilityIdentifier("failedMessages") }
+                    }
+                    .padding(.horizontal)
+                }
+            }
+            .confirmationDialog("Gruptan ayrılmak istiyor musunuz?", isPresented: Binding(get: { leaving != nil }, set: { if !$0 { leaving = nil } }),
+                                titleVisibility: .visible, presenting: leaving) { c in
+                Button("Ayrıl", role: .destructive) { Task { await m.leave(c.conversationId) } }.accessibilityIdentifier("confirmLeave")
+            } message: { c in Text("\(m.chatTitle(c)) grubunun yeni mesajlarını almazsınız. Geri dönmek için grup sahibinin sizi eklemesi gerekir.") }
             .navigationTitle("Sohbetler")
             .searchable(text: $query, prompt: "Ara")
             .navigationDestination(for: String.self) { ChatView(id: $0) }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button { compose = true } label: { Image(systemName: "square.and.pencil") }
-                        .accessibilityLabel("Yeni sohbet").accessibilityIdentifier("compose")
+                        .accessibilityLabel("Yeni sohbet").accessibilityIdentifier("compose").disabled(!m.online)
                 }
             }
             .sheet(isPresented: $compose) { NewChatSheet { id in path = [id] } }
@@ -135,7 +158,7 @@ struct NewChatSheet: View {
     @State private var query = ""
     var people: [Contact] {
         var seen = Set<String>()
-        return m.contacts.filter { $0.userId != m.me?.userId && seen.insert($0.userId).inserted }
+        return m.contacts.filter { $0.userId != m.myId && seen.insert($0.userId).inserted }
             .filter { query.isEmpty || $0.displayName.localizedCaseInsensitiveContains(query) }
     }
     var body: some View {
@@ -193,38 +216,49 @@ struct ChatView: View {
     @State private var picking = false
     @State private var replying: Message?
     @State private var confirmLeave = false
+    @State private var card: String?
     @FocusState private var focused: Bool
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) private var phase
 
     var chat: Chat? { m.chats.first { $0.conversationId == id } }
-    var messages: [Message] { m.openMessages[id] ?? [] }
-    var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !m.busy }
+    var messages: [Message] { m.openMessages[id]?.messages ?? [] }
+    var canSend: Bool { m.online && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !m.sending.contains(id) }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 4) {
                     ForEach(Array(messages.enumerated()), id: \.element.messageId) { i, msg in
-                        if i == 0 || dayKey(messages[i - 1].sentAt) != dayKey(msg.sentAt) {
-                            Text(dayLabel(msg.sentAt)).font(G.bold(12, .caption)).foregroundStyle(G.muted)
+                        if i == 0 || dayKey(messages[i - 1].displayTime) != dayKey(msg.displayTime) {
+                            Text(dayLabel(msg.displayTime)).font(G.bold(12, .caption)).foregroundStyle(G.muted)
                                 .padding(.vertical, 10).accessibilityAddTraits(.isHeader)
                         }
                         MessageBubble(msg: msg, group: chat?.group ?? false,
                                       quoted: msg.replyTo.flatMap { r in messages.first { $0.messageId == r } },
                                       showSender: i == 0 || messages[i - 1].senderUserId != msg.senderUserId,
-                                      reply: { replying = msg; focused = true })
+                                      reply: { replying = msg; focused = true },
+                                      showSenderCard: { card = msg.senderDeviceId })
                             .id(msg.messageId)
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
             }
             .defaultScrollAnchor(.bottom)
+            .overlay {
+                if m.openMessages[id] == nil { ProgressView().accessibilityLabel("Mesajlar yükleniyor") }
+                else if messages.isEmpty {
+                    EmptyState(icon: "chat", text: m.openMessages[id]?.problem == nil && m.online ? "Henüz mesaj yok. İlk mesajı siz yazın."
+                                                                                                    : "Bu sohbetin mesajları bu telefonda kayıtlı değil. Kurum sunucusuna bağlanınca görünür.")
+                }
+            }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: messages.count) { _, _ in
                 if let last = messages.last { withAnimation { proxy.scrollTo(last.messageId, anchor: .bottom) } }
             }
-            .safeAreaInset(edge: .top) { Banners().padding(.horizontal) }
+            .safeAreaInset(edge: .top) {
+                VStack(spacing: 8) { Banners(); OfflineNote(problem: m.openMessages[id]?.problem) }.padding(.horizontal)
+            }
             .safeAreaInset(edge: .bottom) { composer }
         }
         .background(G.surface)
@@ -234,7 +268,7 @@ struct ChatView: View {
             if chat?.group == true {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Section("Üyeler") { ForEach(chat?.members ?? [], id: \.userId) { Text($0.displayName + ($0.owner ? " · yönetici" : "")) } }
+                        Section("Üyeler") { ForEach(chat?.members ?? [], id: \.userId) { Text($0.displayName + ($0.owner ? " · grup sahibi" : "")) } }
                         Button("Gruptan ayrıl", role: .destructive) { confirmLeave = true }
                     } label: { Image(systemName: "person.2") }.accessibilityLabel("Grup bilgisi")
                 }
@@ -243,6 +277,7 @@ struct ChatView: View {
         .confirmationDialog("Gruptan ayrılmak istiyor musunuz?", isPresented: $confirmLeave, titleVisibility: .visible) {
             Button("Ayrıl", role: .destructive) { Task { await m.leave(id); dismiss() } }
         }
+        .sheet(item: Binding(get: { card.map(DeviceRef.init) }, set: { card = $0?.id })) { ContactCard(deviceId: $0.id) }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { r in
             guard case let .success(u) = r else { return }
             do { send(file: try m.importFile(u)) }
@@ -254,13 +289,17 @@ struct ChatView: View {
         .task { m.visibleChat = id; await m.open(id); await m.refreshTransfers() }
     }
 
-    /// The draft and the reply bar go only once it is really sent, and only if still the same.
+    /// The draft and the reply bar go only once it is really sent, and only if still the same. With a
+    /// file the text goes along at once, or it could be sent a second time during a long upload.
     private func send(file: URL? = nil) {
         let t = text, r = replying?.messageId
+        if file != nil { text = "" }
         Task {
             await m.post(id, text: t, file: file, replyTo: r) {
-                if text == t { text = "" }
+                if file == nil, text == t { text = "" }
                 if replying?.messageId == r { replying = nil }
+            } failed: {
+                if file != nil, text.isEmpty { text = t }
             }
         }
     }
@@ -278,14 +317,14 @@ struct ChatView: View {
                     Button { replying = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(G.lineStrong) }
                         .accessibilityLabel("Yanıtı iptal et")
                 }
-                .frame(height: 40).padding(.horizontal, 12).padding(.top, 6)
+                .frame(minHeight: 40).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 12).padding(.top, 6)
             }
             HStack(alignment: .bottom, spacing: 8) {
                 Button { focused = false; picking = true } label: {
                     Image(systemName: "plus").font(.system(size: 18, weight: .semibold)).foregroundStyle(G.muted)
                         .frame(width: 36, height: 36).background(Color(.systemGray5), in: Circle())
                 }
-                .disabled(m.busy)
+                .disabled(!m.online)
                 .accessibilityLabel("Dosya ekle").accessibilityIdentifier("attach")
                 TextField("Mesaj", text: $text, axis: .vertical).lineLimit(1...6).focused($focused)
                     .font(G.body(17)).padding(.horizontal, 14).padding(.vertical, 8)
@@ -304,22 +343,6 @@ struct ChatView: View {
     }
 }
 
-func parseDate(_ iso: String) -> Date? {
-    let p = ISO8601DateFormatter(); p.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return p.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
-}
-func dayKey(_ iso: String) -> String {
-    guard let d = parseDate(iso) else { return "" }
-    return Calendar.current.startOfDay(for: d).description
-}
-func dayLabel(_ iso: String) -> String {
-    guard let d = parseDate(iso) else { return "" }
-    if Calendar.current.isDateInToday(d) { return "Bugün" }
-    if Calendar.current.isDateInYesterday(d) { return "Dün" }
-    let f = DateFormatter(); f.locale = Locale(identifier: "tr_TR"); f.dateFormat = "d MMMM EEEE"
-    return f.string(from: d)
-}
-
 struct MessageBubble: View {
     @EnvironmentObject var m: AppModel
     let msg: Message
@@ -327,19 +350,17 @@ struct MessageBubble: View {
     let quoted: Message?
     let showSender: Bool
     let reply: () -> Void
+    let showSenderCard: () -> Void
 
     var mine: Bool { msg.outgoing }
-    var status: String {
-        if !mine { return "" }
-        switch msg.status {
-        case .read: return "Okundu"
-        case .delivered where msg.readCount > 0: return "\(msg.readCount)/\(msg.recipientUsers) kişi okudu"
-        case .delivered: return "Teslim edildi"
-        case .sent where msg.deliveredDevices > 0: return "\(msg.deliveredDevices)/\(msg.recipientDevices) cihaza teslim edildi"
-        case .sent: return "Gönderildi"
-        }
+    var spoken: String {
+        // One transfer per recipient device, one file.
+        let files = mine && !msg.transferIds.isEmpty
+            ? [fileLabel(msg.transferIds.compactMap { m.transfer($0) }, devices: msg.transferIds.count)]
+            : msg.transferIds.map { fileLabel([m.transfer($0)].compactMap { $0 }, devices: 1) }
+        return bubbleLabel(msg, sender: mine ? "Siz" : m.name(of: msg.senderUserId), files: files)
     }
-
+    var warned: Bool { !mine && msg.senderTrust != .known }
     var body: some View {
         HStack {
             if mine { Spacer(minLength: 56) }
@@ -363,29 +384,36 @@ struct MessageBubble: View {
                     } else {
                         ForEach(msg.transferIds, id: \.self) { FileCard(transferId: $0, mine: mine) }
                     }
-                    if !msg.text.isEmpty && !(msg.transferIds.count > 0 && msg.text.hasPrefix("📎")) {
+                    if !visibleText(msg).isEmpty {
                         Text(msg.text).font(G.body(17)).foregroundStyle(mine ? .white : G.text)
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .background(mine ? Color("Bubble") : Color(.systemGray5), in: RoundedRectangle(cornerRadius: 18))
                 .contextMenu {
-                    if !msg.text.isEmpty { Button { UIPasteboard.general.string = msg.text } label: { Label("Kopyala", systemImage: "doc.on.doc") } }
+                    if !msg.text.isEmpty { Button { Platform.copy(msg.text) } label: { Label("Kopyala", systemImage: "doc.on.doc") } }
                     Button(action: reply) { Label("Yanıtla", systemImage: "arrowshape.turn.up.left") }
                 }
                 HStack(spacing: 4) {
-                    if !mine && msg.senderTrust == .changed { Badge(text: "Cihaz değişti", tone: .err) }
-                    if !mine && msg.senderTrust == .new { Badge(text: "Yeni cihaz", tone: .warn) }
-                    Text(shortTime(msg.sentAt)).font(G.body(11, .caption2)).foregroundStyle(G.muted)
-                    if mine { Ticks(status: msg.status).accessibilityLabel(status) }
+                    if warned {
+                        let changed = msg.senderTrust == .changed
+                        Button(action: showSenderCard) { Badge(text: changed ? "Cihaz değişti" : "Yeni cihaz", tone: changed ? .err : .warn) }
+                            .buttonStyle(.plain).frame(minHeight: 32).contentShape(Rectangle())
+                            .accessibilityHint("Parmak izini gösterir").accessibilityIdentifier("trustBadge")
+                    }
+                    Text(shortTime(msg.displayTime)).font(G.body(11, .caption2)).foregroundStyle(G.muted)
+                    if mine { Ticks(status: msg.status).accessibilityLabel(deliveryLabel(msg)) }
                 }
                 .padding(.horizontal, 6)
+                if let n = msg.clockNote { Text(n).font(G.body(11, .caption2)).foregroundStyle(G.muted).padding(.horizontal, 6) }
             }
             if !mine { Spacer(minLength: 56) }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(mine ? "Siz" : m.name(of: msg.senderUserId)): \(msg.text). \(shortTime(msg.sentAt)). \(status)")
+        // The buttons of a file stay elements of their own.
+        .accessibilityElement(children: msg.transferIds.isEmpty ? .combine : .contain)
+        .accessibilityLabel(spoken)
         .accessibilityAction(named: "Yanıtla", reply)
+        .accessibilityActions { if warned { Button("Gönderenin parmak izini göster", action: showSenderCard) } }
     }
 }
 
@@ -396,15 +424,7 @@ struct FileCard: View {
     let mine: Bool
     var siblings: [String] = []
     @State private var preview: URL?
-    var subtitle: String? {
-        guard let t = m.transfer(transferId) else { return nil }
-        if siblings.count > 1 {
-            let all = siblings.compactMap { m.transfer($0) }
-            let done = all.filter { $0.state == "DELIVERED" }.count
-            return "\(formatBytes(t.sizeBytes)) · \(done)/\(siblings.count) cihaza teslim edildi"
-        }
-        return "\(formatBytes(t.sizeBytes)) · \(stateLabel(t.state, incoming: t.direction == .incoming).0)"
-    }
+    var all: [TransferInfo] { (siblings.isEmpty ? [transferId] : siblings).compactMap { m.transfer($0) } }
     var body: some View {
         let t = m.transfer(transferId)
         let fg: Color = mine ? .white : G.text
@@ -413,19 +433,14 @@ struct FileCard: View {
                 Image(systemName: "doc.fill").font(.system(size: 26)).foregroundStyle(mine ? .white.opacity(0.9) : G.steel)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(t?.fileName ?? "Dosya").font(G.bold(15)).foregroundStyle(fg).lineLimit(2)
-                    if let subtitle { Text(subtitle).font(G.body(12, .caption)).foregroundStyle(fg.opacity(0.8)) }
+                    if let state = fileState(all, devices: max(siblings.count, 1)) { Text(state).font(G.body(12, .caption)).foregroundStyle(fg.opacity(0.8)) }
+                    if let n = notedTransfer(all) { TransferNotes(t: n, plain: mine ? .white : nil) }
                 }
             }
             if let t, !t.terminal, let p = m.progress[t.transferId], ["PREPARING", "UPLOADING", "DOWNLOADING"].contains(t.state) || p.fraction < 1 {
                 ProgressView(value: p.fraction).tint(mine ? .white : G.steel).accessibilityValue("Yüzde \(Int(p.fraction * 100))")
             }
-            if let t, t.direction == .incoming, !t.terminal {
-                HStack(spacing: 8) {
-                    Button { Task { await m.accept(t) } } label: { Text("Kabul et").foregroundStyle(.white) }.buttonStyle(.borderedProminent).tint(G.steel)
-                    Button("Reddet") { Task { await m.reject(t) } }.buttonStyle(.bordered).tint(Color("Err"))
-                }
-                .font(G.bold(14)).disabled(m.busy)
-            }
+            if let t { TransferActions(t: t, onDark: mine, siblings: siblings) }
             if let t, let url = m.savedFile(t) {
                 HStack(spacing: 14) {
                     Button { preview = url } label: { Label("Aç", systemImage: "eye") }
@@ -438,6 +453,58 @@ struct FileCard: View {
         .background((mine ? Color.white : G.surface).opacity(mine ? 0.15 : 1), in: RoundedRectangle(cornerRadius: 12))
         .quickLookPreview($preview)
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// Until when it can be received, what the receipt says, what to do after it expired.
+struct TransferNotes: View {
+    let t: TransferInfo
+    /// One colour for all lines, on the dark own bubble.
+    var plain: Color?
+    var body: some View {
+        if !t.terminal, let d = deadline(t.expiresAt) {
+            Text(d.text).font(G.body(13, .footnote)).foregroundStyle(plain ?? d.tone.fg).accessibilityIdentifier("deadline")
+        }
+        if let n = transferNote(t) {
+            Text(n).font(G.body(13, .footnote)).foregroundStyle(plain ?? (t.receipt == .invalid ? Tone.err.fg : G.muted))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Who sent it, then what can be done with it. Only this transfer's own work disables the buttons.
+struct TransferActions: View {
+    @EnvironmentObject var m: AppModel
+    let t: TransferInfo
+    var onDark = false
+    /// All transfers of a shared file (one per recipient device).
+    var siblings: [String] = []
+    @State private var card = false
+    var waiting: [TransferInfo] {
+        (siblings.isEmpty ? [t] : siblings.compactMap { m.transfer($0) }).filter(m.canResume)
+    }
+    var body: some View {
+        if let n = senderNote(t) {
+            Button { card = true } label: {
+                Label { Text(n.text).multilineTextAlignment(.leading) } icon: { Icon("fingerprint", size: 16) }
+                    .font(G.body(13, .footnote)).foregroundStyle(n.tone.fg).frame(minHeight: 32)
+            }
+            .buttonStyle(.borderless).accessibilityHint("Parmak izini gösterir").accessibilityIdentifier("senderTrust")
+            .sheet(isPresented: $card) { ContactCard(deviceId: t.senderDeviceId) }
+        }
+        if t.direction == .incoming, !t.terminal {
+            HStack(spacing: 10) {
+                Button { Task { await m.accept(t) } } label: { Text(t.resumable ? "Devam et" : "Kabul et").foregroundStyle(.white) }
+                    .buttonStyle(.borderedProminent).tint(G.steel).accessibilityIdentifier("accept")
+                Button("Reddet") { Task { await m.reject(t) } }.buttonStyle(.bordered).tint(Color("Err")).accessibilityIdentifier("reject")
+            }
+            .font(G.bold(15)).disabled(!m.online || m.activeTransfers.contains(t.transferId))
+        }
+        if !waiting.isEmpty {
+            Button("Devam et") { for w in waiting { Task { await m.resume(w) } } }
+                .buttonStyle(.bordered).tint(onDark ? .white : G.steel).font(G.bold(15))
+                .accessibilityHint("Yarım kalan yüklemeyi sürdürür").accessibilityIdentifier("resume")
+        }
     }
 }
 
@@ -458,7 +525,8 @@ struct FilesView: View {
                 }
                 if list.isEmpty {
                     EmptyState(icon: tab == 0 ? "inbox" : "outbox",
-                               text: tab == 0 ? "Size gönderilen dosyalar burada görünür." : "Gönderdiğiniz dosyalar burada görünür.")
+                               text: !m.online ? "Dosya listesi kurum sunucusuna bağlanınca görünür."
+                                   : tab == 0 ? "Size gönderilen dosyalar burada görünür." : "Gönderdiğiniz dosyalar burada görünür.")
                         .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 } else {
                     ForEach(list, id: \.transferId) { TransferRow(t: $0) }
@@ -466,12 +534,12 @@ struct FilesView: View {
             }
             .listStyle(.insetGrouped)
             .refreshable { await m.refreshTransfers() }
-            .safeAreaInset(edge: .top) { Banners().padding(.horizontal) }
+            .safeAreaInset(edge: .top) { TopNotes() }
             .navigationTitle("Dosyalar")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button { sending = true } label: { Image(systemName: "paperplane") }
-                        .accessibilityLabel("Dosya gönder").accessibilityIdentifier("sendFile")
+                        .accessibilityLabel("Dosya gönder").accessibilityIdentifier("sendFile").disabled(!m.online)
                 }
             }
             .sheet(isPresented: $sending) { SendFileSheet() }
@@ -485,7 +553,7 @@ struct TransferRow: View {
     @State private var preview: URL?
     var body: some View {
         let incoming = t.direction == .incoming
-        let (label, tone) = stateLabel(t.state, incoming: incoming)
+        let (label, tone) = transferLabel(t)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Image(systemName: incoming ? "arrow.down.doc.fill" : "arrow.up.doc.fill").font(.system(size: 26)).foregroundStyle(G.steel)
@@ -494,6 +562,7 @@ struct TransferRow: View {
                     Text(t.fileName ?? "Şifreli dosya").font(G.bold(16, .headline)).lineLimit(2)
                     Text("\(incoming ? "Gönderen" : "Alıcı"): \(t.peerName ?? m.name(of: incoming ? t.senderUserId : t.recipientUserId)) · \(formatBytes(t.sizeBytes))")
                         .font(G.body(13, .footnote)).foregroundStyle(G.muted)
+                    TransferNotes(t: t)
                 }
                 Spacer()
                 Text(label).font(G.bold(12, .caption)).foregroundStyle(tone.fg)
@@ -502,15 +571,7 @@ struct TransferRow: View {
             if let p = m.progress[t.transferId], !t.terminal, p.fraction < 1 {
                 ProgressView(value: p.fraction).tint(G.steel).accessibilityValue("Yüzde \(Int(p.fraction * 100))")
             }
-            if incoming && !t.terminal {
-                HStack(spacing: 10) {
-                    Button { Task { await m.accept(t) } } label: { Text("Kabul et").foregroundStyle(.white) }.buttonStyle(.borderedProminent).tint(G.steel)
-                        .accessibilityIdentifier("accept")
-                    Button("Reddet") { Task { await m.reject(t) } }.buttonStyle(.bordered).tint(Color("Err"))
-                        .accessibilityIdentifier("reject")
-                }
-                .font(G.bold(15)).disabled(m.busy)
-            }
+            TransferActions(t: t)
             if let url = m.savedFile(t) {
                 HStack(spacing: 16) {
                     Button { preview = url } label: { Label("Aç", systemImage: "eye") }.buttonStyle(.borderless)
@@ -520,9 +581,9 @@ struct TransferRow: View {
             }
         }
         .padding(.vertical, 4)
-        .swipeActions(edge: .trailing) {
-            if !t.terminal {
-                if incoming { Button("Reddet", role: .destructive) { Task { await m.reject(t) } } }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if !t.terminal, m.online {
+                if incoming { Button("Reddet", role: .destructive) { Task { await m.reject(t) } }.disabled(m.activeTransfers.contains(t.transferId)) }
                 else { Button("İptal", role: .destructive) { Task { await m.cancel(t) } } }
             }
         }
@@ -589,21 +650,29 @@ struct ContactsView: View {
     @State private var sendTo: Contact?
     @State private var picking = false
     @State private var path: [String] = []
+    @State private var card: DeviceRef?
     var people: [Contact] { m.contacts.filter { $0.deviceId != m.me?.deviceId && $0.matches(query) } }
     var body: some View {
         NavigationStack(path: $path) {
             List(people, id: \.deviceId) { c in
                 HStack(spacing: 12) {
-                    Avatar(name: c.displayName, size: 44)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(c.displayName).font(G.bold(17, .headline))
-                            if c.trust == .known { Image(systemName: "checkmark.seal.fill").foregroundStyle(Color("Ok")).accessibilityLabel("Onaylı") }
-                            if c.trust == .changed { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color("Err")).accessibilityLabel("Cihaz değişti") }
+                    Button { card = DeviceRef(id: c.deviceId) } label: {
+                        HStack(spacing: 12) {
+                            Avatar(name: c.displayName, size: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(c.displayName).font(G.bold(17, .headline))
+                                    if c.trust == .known { Image(systemName: "checkmark.seal.fill").foregroundStyle(Color("Ok")).accessibilityLabel("Onaylı") }
+                                    if c.trust == .changed { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color("Err")).accessibilityLabel("Cihaz değişti") }
+                                }
+                                Text(c.deviceName).font(G.body(13, .footnote)).foregroundStyle(G.muted).lineLimit(1)
+                            }
+                            Spacer()
                         }
-                        Text(c.deviceName).font(G.body(13, .footnote)).foregroundStyle(G.muted).lineLimit(1)
+                        .contentShape(Rectangle())
                     }
-                    Spacer()
+                    .buttonStyle(.borderless).accessibilityElement(children: .combine)
+                    .accessibilityHint("Kişi kartını ve parmak izini gösterir").accessibilityIdentifier("contact-\(c.displayName)")
                     Button {
                         Task { if let ch = await m.direct(c.userId) { path = [ch.conversationId] } }
                     } label: { Image(systemName: "message.fill").foregroundStyle(G.steel) }
@@ -616,10 +685,11 @@ struct ContactsView: View {
                 .padding(.vertical, 2)
             }
             .listStyle(.plain)
-            .overlay { if people.isEmpty { EmptyState(icon: "members", text: "Kurum dizininde kişi bulunamadı.") } }
+            .overlay { if people.isEmpty { EmptyState(icon: "members", text: m.online ? "Kurum dizininde kişi bulunamadı." : "Kişiler kurum sunucusuna bağlanınca görünür.") } }
             .searchable(text: $query, prompt: "Kişi ara")
             .refreshable { await m.refreshContacts() }
-            .safeAreaInset(edge: .top) { Banners().padding(.horizontal) }
+            .sheet(item: $card) { ContactCard(deviceId: $0.id) }
+            .safeAreaInset(edge: .top) { TopNotes() }
             .navigationTitle("Kişiler")
             .navigationDestination(for: String.self) { ChatView(id: $0) }
             // Person already chosen: one tap to the system file picker, sending starts on pick.
@@ -629,6 +699,63 @@ struct ContactsView: View {
                 catch { m.error = "Dosya eklenemedi. Başka bir dosya seçin." }
             }
         }
+    }
+}
+
+struct DeviceRef: Identifiable { let id: String }
+
+/// Person, device and fingerprint, to compare at any time. A changed device needs its own tick.
+struct ContactCard: View {
+    @EnvironmentObject var m: AppModel
+    @Environment(\.dismiss) var dismiss
+    let deviceId: String
+    @State private var ticked = false
+    @State private var saving = false
+    @State private var loaded = false
+    var contact: Contact? { m.contacts.first { $0.deviceId == deviceId } }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let c = contact { details(c) }
+                else if loaded || !m.online {
+                    EmptyState(icon: "members", text: m.online ? "Bu cihaz artık kurum dizininde yok. Kişiye sorun ya da yöneticinize haber verin."
+                                                               : "Kişi bilgisi kurum sunucusuna bağlanınca görünür.")
+                } else { ProgressView().padding(40).accessibilityLabel("Kişi yükleniyor") }
+            }
+            .background(G.surface)
+            .navigationTitle("Kişi").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Kapat") { dismiss() } } }
+            .task { await m.refreshContacts(); loaded = true }
+        }
+    }
+
+    @ViewBuilder private func details(_ c: Contact) -> some View {
+        let others = m.contacts.filter { $0.userId == c.userId && $0.deviceId != c.deviceId }
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                Avatar(name: c.displayName, size: 56)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(c.displayName).font(G.display(24, .title2)).foregroundStyle(G.ink).accessibilityAddTraits(.isHeader)
+                    Text(c.deviceName).font(G.body(15, .subheadline)).foregroundStyle(G.muted)
+                }
+            }
+            Banners()
+            Notice(tone: c.trust == .known ? .ok : c.trust == .changed ? .err : .warn, text: trustStateText(c, others: others, myId: m.myId))
+                .accessibilityIdentifier("trustState")
+            Text("Cihazın parmak izi").font(G.bold(14, .footnote)).foregroundStyle(G.muted)
+            FingerprintView(value: c.fingerprint)
+            if c.trust != .known {
+                if c.trust == .changed {
+                    Toggle("Bu cihazın izini kişiyle karşılaştırdım, aynı", isOn: $ticked).font(G.bold(15, .subheadline)).accessibilityIdentifier("cardTick")
+                }
+                Button("Karşılaştırdım, doğrula") {
+                    saving = true
+                    Task { _ = await m.confirm(c); saving = false; ticked = false }
+                }
+                .buttonStyle(PrimaryButton()).disabled(saving || !m.online || (c.trust == .changed && !ticked)).accessibilityIdentifier("confirmContact")
+            }
+        }
+        .padding(20)
     }
 }
 
@@ -654,12 +781,16 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                if m.error != nil || m.storeDamaged { Section { Banners() }.listRowInsets(EdgeInsets()) }
+                if let n = certNotice(m.status?.certState, expiresAt: m.status?.certExpiresAt) {
+                    Section { Notice(tone: .warn, text: n).accessibilityIdentifier("certNotice") }.listRowInsets(EdgeInsets())
+                }
                 Section {
                     HStack(spacing: 14) {
-                        Avatar(name: m.me?.displayName ?? "?", size: 60)
+                        Avatar(name: m.me?.displayName ?? m.status?.username ?? "?", size: 60)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(m.me?.displayName ?? "—").font(G.display(22)).foregroundStyle(G.ink)
-                            Text(m.me?.username ?? "").font(G.body(15)).foregroundStyle(G.muted)
+                            Text(m.me?.username ?? m.status?.username ?? "").font(G.body(15)).foregroundStyle(G.muted)
                         }
                     }
                     .padding(.vertical, 6)
@@ -674,7 +805,7 @@ struct SettingsView: View {
                         get: { m.readReceipts?.enabled ?? true },
                         set: { on in Task { await m.setReadReceipts(on) } }
                     ))
-                    .disabled(m.readReceipts?.organizationEnabled != true || m.busy)
+                    .disabled(m.readReceipts?.organizationEnabled != true || !m.online)
                     .accessibilityIdentifier("readReceipts")
                 } header: { Text("Gizlilik") } footer: {
                     if m.readReceipts?.organizationEnabled == false {
@@ -688,9 +819,12 @@ struct SettingsView: View {
                     LabeledContent("Kurum sunucusu", value: m.status?.edgeUrl ?? "—")
                     LabeledContent("Anahtar deposu", value: m.status?.keystore == nil ? "—" : "Anahtar Zinciri")
                     LabeledContent("Aktarım yolu", value: "Kurum sunucusu")
-                    if let d = m.status?.deviceId { LabeledContent("Cihaz kimliği") { Text(d).font(G.mono(11)).textSelection(.enabled) } }
+                    if let d = m.status?.deviceId { LabeledContent("Cihaz kimliği") { Text(d).font(G.mono(.caption2)).textSelection(.enabled) } }
                 }
                 Section {
+                    if !m.online {
+                        Button { m.showLogin = true } label: { Text("Parolayla giriş yap").font(G.bold(16)) }.accessibilityIdentifier("showLogin")
+                    }
                     Button(role: .destructive) { confirm = true } label: { Text("Oturumu kapat").font(G.bold(16)) }
                         .accessibilityIdentifier("logout")
                 } footer: {
@@ -700,7 +834,10 @@ struct SettingsView: View {
             .font(G.body(16))
             .navigationTitle("Ayarlar")
             .confirmationDialog("Oturum kapatılsın mı?", isPresented: $confirm, titleVisibility: .visible) {
-                Button("Oturumu kapat", role: .destructive) { Task { await m.logout() } }
+                Button("Oturumu kapat") { Task { await m.logout() } }.accessibilityIdentifier("logoutKeep")
+                Button("Oturumu kapat ve mesajları sil", role: .destructive) { Task { await m.logout(erase: true) } }.accessibilityIdentifier("logoutErase")
+            } message: {
+                Text("Mesajlar siz silmedikçe bu telefonda kalır ve yeniden giriş yapınca görünür. Silerseniz geri getirilemez, yarım kalan aktarımlar da durur. Dosyalar uygulamasındaki Gelen klasörü silinmez.")
             }
         }
     }
