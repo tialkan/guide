@@ -175,17 +175,24 @@ pub fn escape_filter_value(value: &str) -> String {
     out
 }
 
+fn filter_for(config: &LdapConfig, value: &str) -> String {
+    let template = config.settings.user_filter.as_deref().unwrap_or(DEFAULT_USER_FILTER);
+    template.replace("{username}", value)
+}
+
 fn user_filter(config: &LdapConfig, username: &str) -> String {
-    let template = config
-        .settings
-        .user_filter
-        .clone()
-        .unwrap_or_else(|| DEFAULT_USER_FILTER.into());
-    template.replace("{username}", &escape_filter_value(username))
+    filter_for(config, &escape_filter_value(username))
+}
+
+/// `filter`, limited to people the configured user filter admits under any name: the filter may be
+/// the only place that says an account is closed, so no search may go around it.
+fn admitted(config: &LdapConfig, filter: &str) -> String {
+    format!("(&{filter}{})", filter_for(config, "*"))
 }
 
 fn member_filter(config: &LdapConfig) -> String {
-    format!("(memberOf={})", escape_filter_value(&config.settings.user_group_dn))
+    let group = escape_filter_value(&config.settings.user_group_dn);
+    admitted(config, &format!("(memberOf={group})"))
 }
 
 fn normalize_dn(dn: &str) -> String {
@@ -399,6 +406,7 @@ pub async fn still_allowed(username: &str, guid: Option<&str>) -> Option<bool> {
     let Ok(Some(config)) = config() else { return None };
     let filters = guid
         .and_then(guid_filter)
+        .map(|filter| admitted(&config, &filter))
         .into_iter()
         .chain([user_filter(&config, username)]);
     let mut ldap = service_bind(&config).await.ok()?;
@@ -448,8 +456,6 @@ struct KnownRow {
     id: String,
     username: String,
     roles: String,
-    status: String,
-    disabled_by: Option<String>,
 }
 
 /// The local name after the directory renamed the account; the old one if the new one cannot be used.
@@ -484,16 +490,30 @@ async fn renamed(known: &KnownRow, user: &DirUser) -> laravel::Result<String> {
     }
 }
 
+/// Open an account the directory had closed; one closed by an administrator stays closed.
+async fn reopen(id: &str) -> laravel::Result<()> {
+    let now = now_ms();
+    let opened = db::query!(
+        "UPDATE users SET status = 'ACTIVE', disabled_by = NULL, updated_at = {now}
+         WHERE id = {id} AND status = 'DISABLED' AND disabled_by = 'ldap'"
+    )
+    .update()
+    .await?;
+    if opened > 0 {
+        audit::append(Event::new("ldap.user.reopen").actor(id)).await?;
+    }
+    Ok(())
+}
+
 /// Create or update the local record of a directory account that may use GUIDE (inside a
 /// transaction). An account the directory had closed opens again; one closed by an administrator
 /// stays closed. A local account with the same username is never taken over. Returns the user id.
 pub async fn upsert(user: &DirUser) -> laravel::Result<Option<String>> {
     let roles = serde_json::to_string(&roles_for(user)).unwrap();
     let now = now_ms();
-    let existing =
-        db::query!("SELECT id, username, roles, status, disabled_by FROM users WHERE ldap_guid = {user.guid}")
-            .select_one_as::<KnownRow>()
-            .await?;
+    let existing = db::query!("SELECT id, username, roles FROM users WHERE ldap_guid = {user.guid}")
+        .select_one_as::<KnownRow>()
+        .await?;
     if let Some(known) = existing {
         let id = known.id.clone();
         let username = renamed(&known, user).await?;
@@ -503,12 +523,7 @@ pub async fn upsert(user: &DirUser) -> laravel::Result<Option<String>> {
         )
         .update()
         .await?;
-        if known.status == "DISABLED" && known.disabled_by.as_deref() == Some("ldap") {
-            db::query!("UPDATE users SET status = 'ACTIVE', disabled_by = NULL, updated_at = {now} WHERE id = {id}")
-                .update()
-                .await?;
-            audit::append(Event::new("ldap.user.reopen").actor(id.as_str())).await?;
-        }
+        reopen(&id).await?;
         if known.roles != roles {
             db::query!("UPDATE auth_sessions SET revoked_at = {now}, revoke_reason = 'USER_CHANGED' WHERE user_id = {id} AND revoked_at IS NULL")
                 .update()
@@ -529,6 +544,7 @@ pub async fn upsert(user: &DirUser) -> laravel::Result<Option<String>> {
         )
         .update()
         .await?;
+        reopen(&id).await?;
         return Ok(Some(id));
     }
     if !valid_username(&user.username) {

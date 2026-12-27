@@ -1124,3 +1124,69 @@ async fn spellings_the_directory_equates_share_one_limit(app: Application) {
     attempt("alice.dizin").await.expect(401);
     assert_eq!(binds(), before, "refused before the bind");
 }
+
+/// The configured filter decides who may sign in; on OpenLDAP it is the only sign of a closed
+/// account. Finding the person by identity must not go around it, at refresh or at sync.
+#[laravel::test(app = node)]
+async fn an_account_the_filter_excludes_is_closed_and_stays_closed(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let mut settings = directory.settings(&app::services::support::data_dir().join("ldap-test"));
+    settings.user_filter = Some("(&(sAMAccountName={username})(accountStatus=active))".into());
+    ldap::save_settings("console", settings).await.unwrap();
+    let state = |name: &str, value: &str| directory.dir.lock().unwrap().set(name, "accountStatus", &[value]);
+    state("alice", "active");
+    state("carol", "active");
+    let (alice, refresh) = directory_member(&world).await;
+    // Renamed and still active: found by identity.
+    directory
+        .dir
+        .lock()
+        .unwrap()
+        .set("alice", "sAMAccountName", &["alice.yeni"]);
+    let refreshed = alice
+        .client
+        .post("/api/v1/auth/refresh", json!({"refreshToken": refresh}))
+        .await;
+    refreshed.expect(200);
+    let refresh = refreshed.json()["refreshToken"].clone();
+
+    state("alice.yeni", "closed");
+    alice
+        .client
+        .post("/api/v1/auth/refresh", json!({"refreshToken": refresh}))
+        .await
+        .expect(401);
+    assert_eq!(status_of(&alice.user_id).await.0, "DISABLED");
+    // Still a member of the group, but nobody who could sign in.
+    ldap::sync().await.unwrap();
+    assert_eq!(status_of(&alice.user_id).await.0, "DISABLED");
+
+    state("alice.yeni", "active");
+    ldap::sync().await.unwrap();
+    assert_eq!(status_of(&alice.user_id).await.0, "ACTIVE");
+}
+
+/// An account converted before its owner was in the GUIDE group is closed by the sync. When the
+/// person joins, the first contact links and opens it.
+#[laravel::test(app = node)]
+async fn a_converted_account_opens_when_its_owner_joins(app: Application) {
+    let (world, directory) = setup(&app).await;
+    for (name, by_sync) in [("dave", true), ("erin", false)] {
+        let id = world.user(name).await;
+        ldap::convert_to_ldap("console", &id).await.unwrap();
+        ldap::sync().await.unwrap();
+        assert_eq!(status_of(&id).await.0, "DISABLED");
+        directory.dir.lock().unwrap().add(name, PASSWORD, &[USERS]);
+        if by_sync {
+            ldap::sync().await.unwrap();
+        } else {
+            // The password is right; only this certificate is not theirs.
+            let anyone = world.node.client(Some(&world.admin_identity));
+            let login = anyone
+                .post("/api/v1/auth/login", json!({"username": name, "password": PASSWORD}))
+                .await;
+            assert_eq!(login.code(), "device_not_allowed");
+        }
+        assert_eq!(status_of(&id).await.0, "ACTIVE", "{name}");
+    }
+}
