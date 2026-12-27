@@ -712,8 +712,8 @@ impl Guide {
         }
     }
 
-    /// Check the leaf pairs with the key in `key_item`, then write leaf + issuing CA (root
-    /// excluded) to the profile.
+    /// Check that the leaf pairs with the key in `key_item` and was signed by the CA in `chain`,
+    /// then write leaf + issuing CA (root excluded) to the profile.
     fn install_certificate(&self, key_item: &str, leaf: &str, chain: &str) -> Result<String> {
         let presented = tls::presented_chain(leaf, chain)?;
         let key = self
@@ -722,6 +722,7 @@ impl Guide {
             .ok_or_else(|| ClientError::Tls("TLS anahtarı yok".into()))?;
         let ca = std::fs::read(&self.config.ca_path)?;
         tls::client_config(&ca, Some((presented.as_bytes(), &key)))?;
+        tls::check_issuer(&presented, chain, &ca)?;
         crate::fsutil::write_atomic(&self.profile.cert_path(), presented.as_bytes())?;
         tls::cert_fingerprint(presented.as_bytes())
     }

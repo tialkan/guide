@@ -92,6 +92,40 @@ pub fn presented_chain(cert_pem: &str, chain_pem: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Whether `presented` (leaf first) leads through its issuing CA to a root in `chain_pem` or in the
+/// institution's CA file; a chain sent without its root ends at the CA it does contain. The edge
+/// may take device certificates from another root than the one behind its own certificate. The
+/// clock is not asked: a wrong one would refuse a good certificate.
+pub fn check_issuer(presented: &str, chain_pem: &str, ca_pem: &[u8]) -> Result<()> {
+    let bad = |e: String| {
+        ClientError::Tls(format!(
+            "sunucunun gönderdiği CA zinciri cihaz sertifikasıyla eşleşmiyor: {e}"
+        ))
+    };
+    let mut roots = load_ca(ca_pem)?;
+    let sent: Vec<_> = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| bad(e.to_string()))?;
+    let with_root = sent.iter().any(|c| is_self_signed(c));
+    for c in sent.iter().filter(|c| !with_root || is_self_signed(c)) {
+        roots.add(c.clone()).map_err(|e| bad(e.to_string()))?;
+    }
+    let certs = parse_cert_chain(presented.as_bytes())?;
+    let started = certs.iter().filter_map(|c| validity(c).map(|(from, _)| from)).max();
+    let at = u64::try_from(started.unwrap_or_default()).unwrap_or_default();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+        .build()
+        .map_err(|e| bad(e.to_string()))?;
+    verifier
+        .verify_client_cert(
+            &certs[0],
+            &certs[1..],
+            rustls_pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(at)),
+        )
+        .map_err(|e| bad(e.to_string()))?;
+    Ok(())
+}
+
 fn pem_encode(der: &[u8]) -> String {
     use base64::Engine;
     let b = base64::engine::general_purpose::STANDARD.encode(der);

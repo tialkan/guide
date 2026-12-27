@@ -840,3 +840,43 @@ async fn a_cut_connection_goes_on_with_the_permit_that_still_runs() {
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(permits_asked(&e), 1);
 }
+
+/// The issuing CA was replaced after the certificate was signed, and the edge sends the new one.
+#[tokio::test]
+async fn a_certificate_is_installed_only_with_the_ca_that_signed_it() {
+    let mut e = Edge::new().await;
+    let root = guide_pki::Ca::generate_root("Kurum").unwrap();
+    let [old, new] = [(); 2].map(|()| root.issue_intermediate("Kurum Cihaz", &["guide.test"], 90).unwrap());
+    let approved = |csr: &str, chain: &str| {
+        let leaf = old.sign_device_csr(csr, "x").unwrap().cert_pem;
+        json!({"state": "APPROVED", "certificatePem": leaf, "chainPem": chain})
+    };
+    let installed = |e: &Edge| std::fs::read(e.guide.profile.cert_path()).ok();
+    let (key, csr) = tls::generate_tls_key_and_csr("x").unwrap();
+    e.guide.store.put(ITEM_TLS_KEY, &key).unwrap();
+    e.guide.store.put(ITEM_ENROLLMENT_ID, b"E").unwrap();
+    e.guide.store.put(ITEM_POLL_SECRET, b"S").unwrap();
+    const POLL: &str = "GET /devices/enrollment/E";
+    for wrong in [new.chain_pem.clone(), root.cert_pem.clone(), String::new()] {
+        e.on(POLL, 200, approved(&csr, &wrong));
+        assert_eq!(e.guide.poll_enrollment().await.unwrap_err().code(), "TLS");
+        assert!(installed(&e).is_none());
+    }
+    // Nothing was given up: the right chain completes the same enrollment. The root is not the one
+    // of the edge's own certificate, and need not be sent.
+    let issuing_only = old.cert_pem.clone();
+    e.on(POLL, 200, approved(&csr, &issuing_only));
+    assert_eq!(e.guide.poll_enrollment().await.unwrap(), EnrollmentState::Approved);
+
+    let before = installed(&e);
+    let (key, csr) = tls::generate_tls_key_and_csr("x").unwrap();
+    e.guide.store.put(ITEM_TLS_KEY_NEXT, &key).unwrap();
+    e.guide.store.put(ITEM_TLS_CSR_NEXT, csr.as_bytes()).unwrap();
+    const RECOVER: &str = "POST /devices/certificate/recover";
+    e.on(RECOVER, 200, approved(&csr, &new.chain_pem));
+    assert_eq!(e.guide.recover_renewal().await.unwrap_err().code(), "TLS");
+    assert!(installed(&e) == before && e.guide.renewal_pending().unwrap());
+    e.on(RECOVER, 200, approved(&csr, &old.chain_pem));
+    e.guide.recover_renewal().await.unwrap();
+    assert!(installed(&e) != before && !e.guide.renewal_pending().unwrap());
+}
