@@ -18,3 +18,9 @@
 **Sonuç.** Tek kripto/protokol uygulaması üç platformda paylaşılır; mobil uygulama yalnız arayüz, dosya seçici ve platform deposunu yazar. Mobilde P2P ve anlık bildirim yok; teslim edge üzerinden ve uygulama açıldığında olur.
 
 **Testler.** `guide-mobile-core` `tests/e2e_edge.rs`: gerçek `guide-edge` sürecine karşı sahte `SecretStore` ile CSR kaydı + yönetici onayı + giriş, parmak izi onaylı dosya gönderme/alma ve ret, kişisel mesaj (yanıtta onay istemi), oturumu sürdürme ve çıkış; profil dosyalarında sır yok. `store::tests::platform_errors_reach_the_client`. Güvenlik taraması `hardening::no_dns_resolution_outside_configured_hosts` mobil çekirdeği de kapsar.
+
+**Ek (2026-12-27).**
+- Çekirdek, bağlantı yokken yerel geçmişi açar, yarım kalan aktarımı sürdürür (`resume_transfer`) ve kayıttan önce sunucuyu yoklar (`probe_server`).
+- Android sürüm derlemesi imza anahtarını ortam değişkenlerinden alır; anahtar yoksa APK imzasız kalır. Ayrıntı: `docs/mobile/android.md`.
+- iOS için birim testleri (`GUIDETests`) ve simülatörsüz koşu betiği vardır. Ayrıntı: `docs/mobile/ios.md`.
+- Android paketi üçüncü taraf lisanslarını taşır (`LICENSES.txt`; UniFFI'nin MPL-2.0 metni de buradadır). iOS uygulamasında bu liste henüz yoktur; dağıtımdan önce eklenir.

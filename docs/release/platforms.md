@@ -18,7 +18,8 @@ kaynağı orasıdır.
 | `guide-desktop_<v>_amd64.deb` | Debian 12 / Ubuntu 22.04+ | amd64 | aynı | `Depends: libc6 (>= 2.35)` | Recommends: libegl1 \| libgl1, libxkbcommon0, libx11-6, libwayland-client0, xdg-desktop-portal, gnome-keyring \| kwalletmanager | imzasız (dpkg-sig yok) — TEST PAKETİ |
 | `GUIDE_<v>_windows_x86_64.zip` | Windows | x86_64 | `x86_64-pc-windows-gnu` (mingw-w64 14) | Windows 10+ (Rust hedefi); PE başlığı: OS 4.0 / alt sistem 5.2 (mingw varsayılanı) | Win32 sistem DLL'leri | Authenticode yok — TEST PAKETİ; SmartScreen uyarısı |
 | `GUIDE_<v>_windows_x86_64.msi` (`crates/guide-desktop/packaging/windows/guide-desktop.wixl.wxs`) | Windows | x86_64 | aynı ikili; MSI `wixl` (msitools) ile üretilir | zip ile aynı | zip ile aynı | Authenticode yok, TEST PAKETİ; Windows'ta kurulumu denenmedi |
-| Android debug APK (yalnız GitHub sürümünde) | Android | arm64 ve x86_64 çekirdek | `cargo xtask mobile:android`, `./gradlew assembleDebug` | `docs/mobile/android.md` | sistem kitaplıkları | debug anahtarı; mağazada yok, `dist/MANIFEST.json` dışında |
+| Android sürüm APK'sı (0.1.2 ve sonrası, `cargo xtask package:android <apk>`) | Android 8.0+ | arm64 ve x86_64 | `cargo xtask mobile:android`, `./gradlew assembleRelease` | `docs/mobile/android.md` | sistem kitaplıkları | kurumun kendi anahtarı; anahtar yoksa imzasız ve kurulmaz |
+| Android debug APK (yalnız v0.1.0 ve v0.1.1 GitHub sürümlerinde) | Android | arm64 ve x86_64 çekirdek | `cargo xtask mobile:android`, `./gradlew assembleDebug` | `docs/mobile/android.md` | sistem kitaplıkları | debug anahtarı; mağazada yok, `dist/MANIFEST.json` dışında |
 
 ## Ortak kurallar
 
@@ -32,10 +33,14 @@ kaynağı orasıdır.
 - Edge ikilisi panel varlıklarını gömülü taşır (ADR 0007). `package:edge`, `public/` altındaki her
   dosyanın baş ve son 256 baytının ikilide bulunduğunu doğrular (v0.1.0'da 96 varlık, `MANIFEST.json → embeddedPanelAssets`). Göçler de ikilinin içindedir.
 - Lisanslar `dist/LICENSES/<paket>/THIRD-PARTY.md` altındadır; lisans metinleri crate kaynaklarından kopyalanır.
+  `.deb`, `.msi` ve `.apk` bu metinleri tek dosyada taşır: `LICENSES.txt` (v0.1.0 ve v0.1.1'de yoktu).
   SBOM'lar `dist/SBOM/<paket>.cdx.json` altındadır (CycloneDX 1.5). İkisi de
   `cargo metadata --filter-platform <hedef>` çıktısından, yalnız normal bağımlılıklarla üretilir.
   Geliştirme bağımlılıkları (`ldap3_proto` gibi) ve başka platforma ait crate'ler (`windows-sys` gibi)
   ilgili pakete girmez.
+- Yayımlanan dosyaların özetleri `dist/SHA256SUMS.txt` dosyasındadır.
+- `cargo xtask audit:desktop-features` sistem panosu ve ekran okuyucu desteğinin üç masaüstü hedefinde derlemeye girdiğini denetler.
+- `audit:package` lisansı olmayan paketi, konsol programı olarak derlenmiş Windows ikilisini ve hata ayıklamaya açık APK'yı reddeder.
 - Kaynak ağaç özeti: `MANIFEST.json → sourceTree.valueNow` ve her paketin `treeDigestAtBuild` alanı
   (`tests/system` ile aynı yöntem). İki değer farklıysa paket eski kaynaktan derlenmiştir.
 

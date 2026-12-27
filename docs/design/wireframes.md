@@ -2,6 +2,8 @@
 
 > **Durum.** Bu çizimler ilk tasarım taslağıdır (16.12.2026, tarihsel). Panel ve masaüstü sonradan yazıldı; aşağıdaki **[PLANLI]** etiketleri ve bulgu notları taslağın yazıldığı güne aittir.
 >
+> **Bugünkü düğme adları (27.12.2026).** Panelde cihaz için "Eşleşiyorsa onayla", "Reddet" (bekleyen) ve "Cihazı kapat" (etkin); servis anahtarında "Anahtarı kapat"; kullanıcıda "Kilitle", "Kilidi aç", "Oturumları kapat", "Parolayı değiştir". Aşağıdaki çizimlerde geçen "İptal et" ve "Doğrula ve onayla" kalktı. Masaüstünde "Klasörü aç" yerine "Klasörde göster", kapanan aktarımda "Yeniden gönder" yerine "Yeni gönderim" yazar.
+>
 > **Veri kaynakları.** Ekranlardaki her alan bugün var olan bir API ucuna veya servis fonksiyonuna bağlanmıştır. Bağlanamayan alanlar **[PLANLI]** olarak işaretlidir.
 >
 > **Gerçek görünüm.** Panelin ekranları `docs/admin/screens/` altındadır; `docs/design/panel-onizleme.html` ilk tasarım önizlemesidir.

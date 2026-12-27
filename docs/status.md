@@ -1,6 +1,6 @@
 # GUIDE durum tablosu
 
-## Güncel durum (23.12.2026)
+## Güncel durum (23.12.2026; bulgular 27.12.2026)
 
 | Konu | Durum |
 |---|---|
@@ -10,7 +10,7 @@
 | Sürüm doğrulama | `verify:release` yerel ve tam kapsamda sıfır dışı çıkar. Yerelde tek zorunlu eksik T13 paket yakalamasıdır; tam kapsamda imza, T14, hedef donanım ölçümü ve pilot da eksiktir |
 | Pi 5 | Tek düğüm, 16 GB, SD kart, Wi-Fi: `install.sh`, systemd ve yükseltme denendi; F-33/F-34 düzeltmeli paket ve 000700 göçü kurulu. 23.12.2026'da yayımlanan 0.1.1 arm64 paketi root'suz ayrı kurulumda denendi: v0.1.0'dan yükseltme (000800 göçü), bekleyen dosyanın teslimi, önceki kodla derlenmiş istemcinin yeni sunucuyla çalışması, mesaj, şifreli yedek ve geri yükleme geçti. Pi'deki kalıcı kurulum v0.1.0'dadır. NVMe ve ikinci düğüm denenmedi |
 | Dayanıklılık (T19) | GEÇTİ: 24 saat, 1378/1378 aktarım, 24/24 yeniden başlatma (`docs/research/soak.md`) |
-| Güvenlik bulguları | 34 bulgu: 32'si düzeltildi, 2'si (F-06, F-10; Orta) kısmi; açık Yüksek yok (`docs/security/findings.md`) |
+| Güvenlik bulguları | 57 bulgu: 54'ü düzeltildi, 3'ü kısmi (F-06, F-10 Orta; F-22 Düşük); açık Yüksek yok. F-35 ve sonrası v0.1.1'den sonra düzeltildi, yayımlanan pakette yoktur (`docs/security/findings.md`) |
 | Mobil | iOS simülatöründe ve Android emülatöründe denendi; gerçek cihaz yok. Okundu bilgisi var; arka plan bağlantısı, QR kurulum, P2P ve anlık bildirim yok |
 | Kararlar | ADR 0001–0011 (`docs/adr/`) |
 | Yapılmayanlar | Gerçek Windows/Linux kurulumu (T14), iki gerçek düğüm, kod imzası, bağımsız değerlendirme, kurum pilotu (T15) |

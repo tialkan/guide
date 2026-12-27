@@ -2,7 +2,7 @@
 
 > **Kaynak 1: A0'ın bildirdiği ortam.** Aşağıdaki sürümler A0 tarafından bildirilmiştir. A9 bu oturumda `rustc --version` gibi komutlar çalıştırmadı.
 >
-> **Kaynak 2: dosyalar.** `Cargo.toml` ve `Cargo.lock` içeriği dosyalardan okunmuştur (16.12.2026; tablodaki sürümler 22.12.2026'da `Cargo.lock` ile yeniden karşılaştırıldı).
+> **Kaynak 2: dosyalar.** `Cargo.toml` ve `Cargo.lock` içeriği dosyalardan okunmuştur (16.12.2026; tablodaki sürümler 27.12.2026'da `Cargo.lock` ile yeniden karşılaştırıldı).
 >
 > **Not.** Kılavuz §3 ARM64 uyumluluğunun bir derleme testiyle sınanmasını ister. Yapıldı: edge `aarch64-unknown-linux-gnu.2.36` hedefine `cargo zigbuild` ile derlendi ve Pi 5 (16 GB, Debian 13) üzerinde çalıştı (`evidence/pi/evidence.json`).
 
@@ -10,7 +10,7 @@
 
 | Araç | Sürüm | Not |
 |---|---|---|
-| rustc | 1.100.1 | `Cargo.toml` alt sınırı `rust-version = "1.99"`, `edition = "2024"` |
+| rustc | 1.100.1 | `rust-toolchain.toml` ile sabit; `rustup` bu sürümü kendisi kurar. `Cargo.toml` alt sınırı `rust-version = "1.99"`, `edition = "2024"` |
 | cargo | rustc ile aynı dağıtım | Tek çalışma alanı, tek `Cargo.lock` |
 | laravel-rust | 0.3.0 | Beta, 1.0 öncesi. Kilit dosyasıyla sabit (ADR 0001). |
 | Laravel CLI | 0.5.5 | `~/.laravel/bin` |
@@ -19,7 +19,7 @@
 
 ## `Cargo.lock` içindeki önemli paketler
 
-Toplam 793 paket kaydı var (`grep -c '^name = ' Cargo.lock`).
+Toplam 833 paket kaydı var (`grep -c '^name = ' Cargo.lock`).
 
 | Alan | Paket | Sürüm |
 |---|---|---|
@@ -36,7 +36,7 @@ Toplam 793 paket kaydı var (`grep -c '^name = ' Cargo.lock`).
 | PKI | rcgen | 0.14.12 (GUIDE); 0.13.2 dolaylı bağımlılık |
 | WebSocket | tokio-tungstenite | 0.28.0 ve 0.29.0 (iki sürüm) |
 | | tungstenite | 0.28.0 ve 0.29.0 (iki sürüm) |
-| Kimlik | jsonwebtoken | 9.3.1 |
+| Kimlik | jsonwebtoken | 10.4.0 |
 | | argon2 | 0.5.3 |
 | Kripto | aes-gcm | 0.11.1 (GUIDE); 0.10.3 dolaylı bağımlılık |
 | | rsa | 0.10.0 |
@@ -61,8 +61,7 @@ Toplam 793 paket kaydı var (`grep -c '^name = ' Cargo.lock`).
 
 | İş | Sorumlu |
 |---|---|
-| `cargo audit` / `cargo deny` CI adımı (OWASP A03) | A0 |
 | Yinelenen sürümlerin (getrandom, rand_core, tungstenite) gözden geçirilmesi | A0 |
 | `rsa` için Marvin yan kanal riskinin izlenmesi (`docs/crypto/protocol.md` §12) | A3 |
 
-Tamamlananlar: SBOM ve lisans listesi (`dist/SBOM`, `dist/LICENSES`), ARM64 çapraz derleme ve Pi 5 üzerinde çalıştırma.
+Tamamlananlar: haftalık RustSec taraması (`.github/workflows/danisma.yml`, istisnalar `deny.toml`), SBOM ve lisans listesi (`dist/SBOM`, `dist/LICENSES`), ARM64 çapraz derleme ve Pi 5 üzerinde çalıştırma.

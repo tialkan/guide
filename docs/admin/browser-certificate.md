@@ -3,6 +3,7 @@
 Yönetim paneli (`https://<edge>:8443/admin`) yalnız **kayıtlı yönetici tarayıcı sertifikasıyla** açılır.
 Sertifika sunmayan veya sertifikası etkin bir yöneticinin `admin_cert_fingerprint` değeriyle eşleşmeyen
 tarayıcı giriş sayfasını bile görmez; "Yönetici sertifikası gerekli" sayfası (HTTP 403) gösterilir.
+Yönetim API'si (`/api/v1/admin/...`) de aynı sertifikayla açılan oturumu ister; kayıtlı cihazın oturumu 403 `admin_certificate_required` alır (0.1.2 ve sonrası).
 Sertifika cihazı, parola kişiyi doğrular: oturum açmak için ikisi birlikte gerekir.
 
 ## 1. Sertifikayı hazırlama (sunucu tarafı, bir kez)
@@ -24,6 +25,8 @@ Sertifika cihazı, parola kişiyi doğrular: oturum açmak için ikisi birlikte 
    ```
    Dosya yerine `--cert-fingerprint` ile parmak izi de verilebilir. Komutun HTTP karşılığı yoktur; yöneticinin
    açık oturumlarını kapatır ve işlemi denetim kaydına yazar.
+   Sertifika 365 gün geçerlidir. `--cert` ile dosya verildiyse panel kalan günü gösterir ve sunucu 90, 60, 30 ve 7 gün kala günlüğe uyarı yazar;
+   yalnız parmak izi verildiyse bitiş bilinmez. Bitmeden yenisini çıkarıp kaydedin.
 3. Sertifika ve anahtarı parola korumalı bir PKCS#12 dosyasına koyun:
    ```sh
    openssl pkcs12 -export -inkey yonetici.key -in yonetici.crt -certfile ca.crt -out yonetici.p12
@@ -66,7 +69,9 @@ Firefox kendi deposunu kullanır: *Ayarlar → Gizlilik ve Güvenlik → Sertifi
 |---|---|---|
 | "Yönetici sertifikası gerekli · sertifika sunmadı" | Sertifika yüklenmemiş ya da seçim penceresinde iptal edildi | Tarayıcıyı tamamen kapatıp açın, sertifikayı seçin |
 | "… etkin bir yöneticiye kayıtlı değil" | Başka bir sertifika seçildi, yönetici kilitli veya parmak izi değişti | Doğru sertifikayı seçin; sertifika yenilendiyse `guide-edge admin:set-cert` ile kaydedin (bkz. bölüm 1) |
-| "Bu ağdan erişim izni yok" | İzinli ağ (CIDR) listesi bu adresi kapsamıyor | Sunucuda yerel olarak `guide-edge admin:recover-network` |
+| Yönetici parolası unutuldu | Panel tek yöneticinin parolasını değiştiremez | Düğüm konsolunda `guide-edge admin:set-password --username <ad>` (0.1.2 ve sonrası) |
+| Sayfa hiç açılmıyor, hata sayfası da yok | Adres `GUIDE_ALLOWED_CIDRS` dışında; bağlantı TLS'den önce kapanır (0.1.2 ve sonrası) | `/etc/guide/guide.env` içindeki listeyi düzeltin, servisi yeniden başlatın |
+| "Bu ağdan erişim izni yok" | Panelde kayıtlı izinli ağ (CIDR) listesi bu adresi kapsamıyor | Sunucuda yerel olarak `guide-edge admin:recover-network` |
 | Tarayıcı bağlantı hatası (TLS) | `ca.crt` güvenilir değil veya saat yanlış | CA'yı içe aktarın, sistem saatini düzeltin |
 
 ## 6. Oturum kuralları (4.1.6)

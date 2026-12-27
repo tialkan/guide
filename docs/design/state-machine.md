@@ -1,6 +1,6 @@
 # Aktarım durum makinesi
 
-> Kaynak: kılavuz §6.1 ve `src/transfers/mod.rs`, `src/transfers/cleanup.rs`, `src/services/identity.rs`. İlk sürüm 16.12.2026, 22.12.2026'da bugünkü koda göre güncellendi.
+> Kaynak: kılavuz §6.1 ve `src/transfers/mod.rs`, `src/transfers/cleanup.rs`, `src/services/identity.rs`. İlk sürüm 16.12.2026, 27.12.2026'da bugünkü koda göre güncellendi.
 >
 > Durum, rota ve temizlik ayrı alanlarda tutulur: `transfers.state`, `transfers.route`, `transfers.cleanup_state`.
 >
@@ -36,7 +36,9 @@
   - QUEUED (indirme kirası düşmüş) ve UPLOADING (rota değişmiş) durumlarından kabul, §6.1 "Yarışlar" maddesinin kapsamındadır.
   - `direct` kirası yalnız aktarım DIRECT'e geçmişse (`direct_at` dolu) teslim izni sayılır. Test: `tests/guide/hardening.rs::receipt_during_negotiation_is_refused`.
 - **F-12: kira kuralı.** Etkin kira sınırı transfer başına değil, transfer ve cihaz başınadır (P2P'de iki uç). Karar: ADR 0004.
-- **F-13: sunucu zamanlayıcıları (düzeltildi).** NEGOTIATING 10 sn, DIRECT 15 sn ilerlemesiz kalınca edge aktarımı kendisi TCP'ye geçirir. Süreler her okumada ve saniyede bir (`enforce_route_timers`) denetlenir. İstemci geçişi daha erken bildirebilir.
+- **F-13: sunucu zamanlayıcıları (düzeltildi).** NEGOTIATING 10 sn, DIRECT 15 sn ilerlemesiz kalınca edge aktarımı kendisi TCP'ye geçirir. Süreler her okumada ve saniyede bir (`enforce_route_timers`) denetlenir. Sinyal aktarımı (`rtc.*`) da önce bu süreleri uygular; süresi geçmiş görüşme `stale_negotiation` ile reddedilir. İstemci geçişi daha erken bildirebilir.
+- **Saat bekçisi.** Sistem saati şüpheliyken `settle` ve `expire_due` süre doldurmaz; saat düzelince sürer (`src/transfers/clock.rs`).
+- **Kira yenileme.** Kira bu arada başkasına geçtiyse ya da bittiyse yenileme 409 `lease_lost` alır.
 - **Geri sıçrama yok.** UPLOADING'den NEGOTIATING veya DIRECT'e geçiş tanımlı değildir (`change_route` yalnız ileri yönde çalışır). Kılavuzdaki "aynı işlemde geri sıçrama yok" kuralı sağlanır.
 
 ## 3. Diyagram

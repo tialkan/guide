@@ -12,3 +12,5 @@
 - Kurtarma: `guide-edge admin:recover-network [--cidr <ağ>]...` yalnız düğüm konsolundan çalışır (HTTP karşılığı yok), politika listesini boşaltır (varsayılan geçerli olur) veya verilen ağlara ayarlar, sürümü artırır, `admin.network.recover` denetim olayı yazar ve açık soketleri yeniden denetletir.
 
 **Sonuç.** Kurulumda liste unutulsa da düğüm internete açılmaz. Kurumun özel ağı RFC 1918 dışındaysa (ör. kamuya açık blok kullanan kurum içi ağ) kurulumda `GUIDE_ALLOWED_CIDRS` zorunlu hâle gelir; A7 kurulum belgesine yazmalıdır. Test: `hardening::cidr_default_socket_recheck_and_console_recovery`, `identity::authorization_matrix_rejections`.
+
+**Ek (2026-12-27).** Kurulum listesi (`GUIDE_ALLOWED_CIDRS`, boşsa varsayılan ağlar) artık TLS'den önce denetlenir: dışarıdaki adresin bağlantısı yanıt verilmeden kapanır. Panel politikasının dışında kalan adres TLS'i tamamlar ve 403 `address_not_allowed` alır. Dışarıdan gelen denemeler denetim izine toplu yazılır, her bağlantı için ayrı satır açılmaz.

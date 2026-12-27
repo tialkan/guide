@@ -1,6 +1,6 @@
 # GUIDE mimarisi
 
-> **Kaynak:** kılavuz §3, ADR 0001–0011 ve kaynak kod. İlk sürüm 16.12.2026, 22.12.2026'da bugünkü koda göre güncellendi.
+> **Kaynak:** kılavuz §3, ADR 0001–0011 ve kaynak kod. İlk sürüm 16.12.2026, 27.12.2026'da bugünkü koda göre güncellendi.
 >
 > **Durum etiketleri:**
 > - **UYGULANDI:** kodda var, testi kaynakta bulunuyor.
@@ -14,13 +14,13 @@
 | Bileşen | Yol | Görev | Durum |
 |---|---|---|---|
 | Edge sunucusu (`guide`) | `src/` | Laravel for Rust 0.3 (Tokio + Axum) uygulaması. Kimlik, cihaz dizini, yetki, aktarım durum makinesi, kalıcı kuyruk, temizlik işçisi, WebSocket sinyali, denetim. | UYGULANDI (yerel) |
-| TLS dinleyicisi | `src/edge.rs`, `src/console/serve.rs` | Uygulama içinde rustls ile TLS 1.3. İstemci sertifikası el sıkışmada isteğe bağlı, uygulamada zorunlu. Sertifika izi ve IP isteğe sunucu tarafından eklenir (ADR 0002). | UYGULANDI. SIGTERM'de açık istekler süreli boşaltılır (F-03). |
+| TLS dinleyicisi | `src/edge.rs`, `src/console/serve.rs` | Uygulama içinde rustls ile TLS 1.3. İstemci sertifikası el sıkışmada isteğe bağlı, uygulamada zorunlu. Sertifika izi ve IP isteğe sunucu tarafından eklenir (ADR 0002). | UYGULANDI. SIGTERM'de açık istekler süreli boşaltılır (F-03). `GUIDE_ALLOWED_CIDRS` TLS'den önce denetlenir. El sıkışma, sertifikasız ve sertifikalı bağlantılar ayrı havuzlarda sayılır (F-38). |
 | PKI | `crates/guide-pki` | Kök CA (edge dışında), edge'deki kısıtlı ara CA, sunucu ve cihaz sertifikası, CRL (`/pki/crl`), TLS yapılandırmaları (ADR 0005) | UYGULANDI |
 | Sözleşmeler | `crates/guide-contracts` | API ve olay tipleri, sabitler | KISMİ. OpenAPI/JSON şema üretimi yok. |
 | Kripto | `crates/guide-crypto` | Zarf, parça, makbuz, denetim özeti, `guide.message.v1` | UYGULANDI. Bağımsız inceleme yok. |
 | İstemci kütüphanesi ve CLI | `crates/guide-client` | Profil, anahtar deposu, TLS, gönderme (spool), alma (doğrula → atomik yayın), makbuz, günlük, TOFU | UYGULANDI (macOS). Windows ve Linux anahtar deposu yazıldı, gerçek makinede denenmedi (F-10). |
-| P2P (WebRTC) | `crates/guide-client/src/p2p.rs`, `client/direct.rs` | Yalnız kurum ağında doğrudan veri kanalı (ADR 0009). Mobil derlemede yok. | UYGULANDI. Saha T04 KISMİ. |
-| Yönetim paneli | `src/routes/web.rs`, `src/http/handlers/panel/`, `resources/views/admin/`, `public/assets/` | MiniJinja ile sunucu tarafında üretilen panel | UYGULANDI |
+| P2P (WebRTC) | `crates/guide-client/src/p2p.rs`, `client/direct.rs` | Yalnız kurum ağında doğrudan veri kanalı (ADR 0009). Alıcı tarafında yalnız `guide watch --auto-accept` kullanır; masaüstü alıcısı edge yolundan alır. Mobil derlemede yok. | UYGULANDI. Saha T04 KISMİ. |
+| Yönetim paneli | `src/routes/web.rs`, `src/http/handlers/panel/`, `resources/views/admin/`, `public/assets/` | MiniJinja ile sunucu tarafında üretilen panel. Panel ve `/api/v1/admin` yalnız yönetici tarayıcı sertifikasıyla açılan oturumu kabul eder; kayıtlı cihaz oturumu yetmez (F-42). | UYGULANDI |
 | Masaüstü uygulaması | `crates/guide-desktop` | Rust grafik arayüzü (eframe/egui) | UYGULANDI (macOS). Windows ve Linux paketleri gerçek makinede denenmedi. |
 | Mobil uygulamalar | `crates/guide-mobile-core`, `mobile/ios`, `mobile/android` | UniFFI ile ortak çekirdek, SwiftUI ve Jetpack Compose arayüzleri (ADR 0011) | UYGULANDI. Yalnız simülatör ve emülatörde denendi. |
 | Mesajlaşma sunucusu | `src/services/messaging.rs` | Konuşma, üyelik, mühürlü mesaj kuyruğu, okundu bilgisi (ADR 0003) | UYGULANDI |
@@ -94,7 +94,7 @@ flowchart LR
 | Veri: kuyruk ve TCP yedeği | `PUT/GET /transfers/{id}/chunks/{n}`: `ciphertext‖tag` | HTTPS | Yalnız şifreli bayt ve özet |
 | Veri: doğrudan (P2P) | Aynı şifreli parçalar | WebRTC DataChannel (DTLS/SCTP) | Hiçbir parça. Yalnız kira ve durum. |
 
-**Teslim kuralı.** "Teslim edildi" (DELIVERED) yalnız alıcının imzaladığı `guide.receipt.v1` makbuzu edge tarafından doğrulandıktan sonra yazılır (`post_receipt`). Alıcı bu makbuzu dosyayı diske yazıp tüm özetleri doğruladıktan sonra üretir (`crates/guide-client/src/recv.rs`).
+**Teslim kuralı.** "Teslim edildi" (DELIVERED) yalnız alıcının imzaladığı `guide.receipt.v1` makbuzu edge tarafından doğrulandıktan sonra yazılır (`post_receipt`). Alıcı bu makbuzu dosyayı diske yazıp tüm özetleri doğruladıktan sonra üretir (`crates/guide-client/src/recv.rs`). Gönderen istemci makbuzu kendisi de doğrular (F-41).
 
 ## 4. Kod düzeyinde akış
 
@@ -104,3 +104,4 @@ flowchart LR
 4. **İndirme.** `POST …/lease` (download) → DOWNLOADING. `GET …/chunks/{n}` yalnız kiralı hedef cihaza açıktır. Okunan parça yeniden özetlenir.
 5. **Makbuz ve temizlik.** `POST …/receipt` → DELIVERED. Ardından `outbox cleanup` → `cleanup::dispose`: nesneler silinir, zarf gövdesi NULL yapılır, `disposal_records` yazılır.
 6. **Açılış.** `serve` her açılışta `cleanup::reconcile` çalıştırır: geçici ve yetim dosyalar, kayıp parçalar, kiralar ve yarım işler uzlaştırılır.
+7. **Saat.** Sistem saati sıçramışsa süre dolumu ve silme durur, hazır yanıtı 503 olur (`src/transfers/clock.rs`, F-44).

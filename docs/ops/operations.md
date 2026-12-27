@@ -14,11 +14,27 @@ Bu kabuk işlevi edge komutlarını servisle aynı ortamda ve `guide` kullanıc�
 |---|---|---|
 | Hazır | `curl -fsS --cacert /var/lib/guide/pki/ca.crt --resolve guide.kurum.local:8443:10.20.0.5 https://guide.kurum.local:8443/api/v1/health/ready` | 200 `ready`. 503 dönüyorsa `checks` alanında database, schema, disk, clock veya cleanupWorker false'tur |
 | Canlı | `.../api/v1/health/live` | 200 |
-| Ölçümler | `.../api/v1/metrics` (servis anahtarı, `SERVICE` rolü) | kuyruk, bayt, en eski kayıt |
+| Ölçümler | `.../api/v1/metrics` (servis anahtarı, `SERVICE` rolü) | kuyruk, bayt, en eski kayıt. 0.1.2 ve sonrasında `certificates` (bitiş ve kalan gün), `lastBackupAt` ve `ldap` (son eşitleme, son hata) da vardır |
 | Servis | `systemctl status guide-edge`, `systemctl is-failed guide-edge` | active (running) |
 | Sıcaklık | `vcgencmd measure_temp`, `cat /sys/class/thermal/thermal_zone0/temp` | < 80 °C; kısma için `vcgencmd get_throttled` = 0x0 |
 | Panel | `/admin/` → Genel bakış | kuyruk, disk ve son temizlik |
 | Saat | `timedatectl show -p NTPSynchronized --value` | `yes` ([install.md](install.md#saat)) |
+
+### Saat bekçisi
+
+0.1.2 ve sonrasında sunucu şüpheli saatte **süre doldurmaz ve silmez**. `/health/ready` 503 döner, `checks` içinde `clock` false olur ve
+günlüğe `system clock jumped` yazılır. İki durumda devreye girer:
+
+- Sunucu çalışırken sistem saati bir saatten fazla ileri ya da geri atlarsa. Başlangıçtan sonraki ilk 10 dakikadaki düzeltme olağan sayılır.
+- Sunucu, son gördüğü saatten bir saatten fazla geride başlarsa. Son görülen saat `/var/lib/guide/clock-last-seen` dosyasındadır.
+
+Sıra önemlidir: **önce saati düzeltin, sonra gerekiyorsa sunucuyu yeniden başlatın.** Yeniden başlatma o anki saati doğru kabul eder. Saat ilerideyken
+yeniden başlatırsanız süresi dolmamış içerik silinebilir.
+
+1. `timedatectl` ile saati ve NTP'yi düzeltin.
+2. Hazır ucuna yeniden bakın. Saat düzelince bekçi kendiliğinden kalkar.
+3. Hâlâ 503 ise ve saatin doğru olduğundan eminseniz `sudo systemctl restart guide-edge`.
+4. Yeniden başlatma da yetmiyorsa kayıtlı saat yanlıştır (saat bir süre ileride kalmıştır). Servisi durdurun, `/var/lib/guide/clock-last-seen` dosyasını silin, başlatın.
 
 ### Başka bir makineden yoklama
 
@@ -60,6 +76,22 @@ kurumun e-posta ya da izleme komutu konabilir. Bildirimin kime gideceğine kurum
 - Yer açmak için önce süresi dolmuş kayıtlar temizlenir: `ge guide:cleanup`. Sonra yedekler
   düğüm dışına taşınıp silinir: `/var/lib/guide/backups`.
 
+## Bağlantı sınırları
+
+0.1.2 ve sonrasında `/etc/guide/guide.env` içindeki iki değerle ayarlanır. Değişiklikten sonra `sudo systemctl restart guide-edge` gerekir.
+
+| Ayar | Varsayılan | Anlam |
+|---|---|---|
+| `GUIDE_MAX_CONNECTIONS` | 512 (64 ile 20000 arası) | Aynı anda açık HTTPS bağlantısı. Sekizde biri (64) sertifikasız istemcilere, kalanı (448) sertifikalı cihazlara ayrılır. Açık WebSocket bu sayıya girmez |
+| `GUIDE_MAX_ANONYMOUS_PER_IP` | 32 | Bir adresin istemci sertifikası olmadan tutabileceği bağlantı |
+
+- Sertifikasız bağlantı 30 saniye sonra kapanır. Kayıt, iptal listesi ve hazır yoklaması buna sığar.
+- Bir istemci sertifikası en çok 32 bağlantı tutar. Süren TLS el sıkışmaları ayrı sayılır (256).
+- Sertifikalı yerler doluysa yeni bağlantı bekletilmeden kapatılır; istemci yeniden dener.
+- **Toplu kayıt:** Çok sayıda cihaz aynı NAT adresinin arkasından birlikte kaydedilecekse `GUIDE_MAX_ANONYMOUS_PER_IP` değerini geçici olarak yükseltin.
+  Onay bekleme yoklaması ayrıca adres başına dakikada 30 istekle sınırlıdır ve ayarı yoktur. Bekleyen her uygulama 3 saniyede bir (dakikada 20) yoklar;
+  aynı adresin arkasında iki cihaz birlikte beklerse sınır aşılır ve fazlası 429 alır. Kayıt kaybolmaz. Cihazları sırayla kaydedip onaylayın ya da onaydan sonra yeniden yoklayın.
+
 ## Log
 
 Loglar journald'a yazılır (`LOG_CHANNEL=stderr`), dosya yoktur, bu yüzden logrotate gerekmez
@@ -73,6 +105,18 @@ journalctl -u guide-edge --since today -o json > /media/usb/guide-log-$(date +%F
 ```
 
 Loglar dosya içeriği, parola, belirteç veya anahtar içermez ([data-inventory.md](https://github.com/tialkan/guide/blob/main/docs/security/data-inventory.md)).
+
+## Dizin (LDAP) eşitlemesi
+
+- 0.1.2 ve sonrasında `GUIDE_LDAP_USER_FILTER` girişte olduğu gibi eşitlemede de uygulanır. **Süzgecin ya da grubun dışında kalan hesap eşitlemede kapanır**,
+  oturumları biter ve açık aktarımları düşer. Süzgeci değiştirmeden önce kimleri dışarıda bıraktığına dizinde bakın.
+- Dizine dönen kişinin hesabı sonraki eşitlemede açılır. Yöneticinin panelden kilitlediği hesap kilitli kalır.
+- Aynı anda tek eşitleme çalışır. Süren varken ikinci istek 409 `ldap_sync_running` alır; bitmesini bekleyin.
+
+## Yönetici parolası
+
+Tek yönetici parolasını yitirirse düğümün konsolundan yenisi verilir (0.1.2 ve sonrası): `ge admin:set-password --username admin`.
+Komut parolayı sorar, işlemi denetim izine yazar ve o yöneticinin açık oturumlarını kapatır. Dizin hesabının parolası dizinde değişir.
 
 ## Sertifikalar ve ara CA
 
@@ -93,6 +137,10 @@ for f in /etc/guide/pki/issuing-ca.crt /var/lib/guide/pki/server.crt; do sudo op
 Yönetici sertifikasının süresini aynı komutla CA makinesindeki `admin-browser.crt` üzerinde denetleyin. Ayda bir bakın ve
 bitiş tarihlerini kurum takvimine yazın. `cargo xtask doctor` yalnız geliştirme makinesindeki `.guide-dev`
 sertifikalarına bakar; üretim düğümünü denetlemez.
+
+0.1.2 ve sonrasında panelin Genel bakış sayfası da kalan günleri gösterir ("Sertifikalar, yedek ve dizin") ve sunucu 90, 60, 30 ve 7 gün kala günlüğe uyarı
+yazar; 7 günden sonra her gün yazar. Yönetici sertifikasının bitişi yalnız `admin:create` ya da `admin:set-cert` komutuna `--cert` ile dosya verildiyse bilinir.
+`admin:set-cert` yükseltmeden sonra ancak `migrate --force` çalıştıktan sonra kullanılır.
 
 ### Cihaz sertifikası
 
@@ -155,14 +203,14 @@ tablosundaki izinlerle kopyalanır, ardından `systemctl restart guide-edge`. K�
 cihazlarda bir değişiklik gerekmez.
 
 **CRL:** Ara CA'nın imzaladığı iptal listesi `GET /pki/crl` adresindedir. Edge kendi
-doğrulayıcısında bu listeyi uygular. İptal panelden (Cihazlar → İptal) yapılır; oturum hemen biter.
+doğrulayıcısında bu listeyi uygular. İptal panelden (Cihazlar → Cihazı kapat) yapılır; oturum hemen biter.
 Kontrol: `curl -fsS --cacert /var/lib/guide/pki/ca.crt --resolve guide.kurum.local:8443:10.20.0.5 https://guide.kurum.local:8443/pki/crl | openssl crl -noout -text | head` (PEM; `Content-Type: application/x-pem-file`, istemci sertifikası gerekmez, CIDR denetimi uygulanır).
 
 ### Anahtarlar
 
 - **Cihazın imza ve sarma anahtarları** kayıtta üretilir ve cihaz yeniden kaydolana kadar aynı kalır. İstemcilerde anahtar yenileme yoktur;
   sertifika yenileme de bu anahtarları değiştirmez. Bir cihazın anahtarından şüphelenirseniz cihazı panelden iptal edin
-  (Cihazlar → İptal), sonra yeni kayıt koduyla yeniden kaydedin ve yeni parmak izini karşılaştırarak onaylayın. Bu cihaza gönderilmiş, henüz alınmamış
+  (Cihazlar → Cihazı kapat), sonra yeni kayıt koduyla yeniden kaydedin ve yeni parmak izini karşılaştırarak onaylayın. Bu cihaza gönderilmiş, henüz alınmamış
   dosya ve mesajlar yeniden gönderilir. Eski anahtarla şifrelenmiş ve başkasının eline geçmiş içerik geri alınamaz.
 - **Denetim imza anahtarını** (`/etc/guide/audit.key`) değiştirmeyin. Sunucu tek anahtara güvenir: anahtar değişince
   `audit:verify` eski kontrol noktaları için `signature invalid` yazar, 1 ile çıkar ve gece dış aktarımı durur. Anahtar kaybolduysa ya da

@@ -2,6 +2,9 @@
 
 Sürüm 0.1.1 · 23.12.2026 · kabul koşusu `evidence/runs/20261222T233044Z-local-90717`: **17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.** Pi 5 saha kanıtı: `docs/research/field-pi5.md`.
 Durum değerleri: `geçti / kısmi / başarısız / çalıştırılamadı`. Yerel kanıt, hedef platform kanıtının yerine geçmez.
+**27.12.2026 notu.** Tablo 0.1.1 koşusunu anlatır; 0.1.2 için yeni kabul koşusu bekleniyor. Uzman incelemesinden sonra `findings.md` 57 bulgu listeler: 54'ü düzeltildi, 3'ü kısmi (F-06, F-10, F-22).
+H1 ve H2 sonuçları koşulludur: H1 (8/20) kurgulanmış, bir bölümü bilerek dönmeyen alıcılarla tek koşudur. H2 yalnız doğrudan yol **kurulduğunda** geçerlidir
+ve masaüstü alıcısı bugün doğrudan yolu kullanmaz.
 `artifacts/` yolları ham kayıtlardır; yayımlanabilen bölümün temizlenmiş kopyaları `evidence/` altındadır.
 
 ## Gereksinimler

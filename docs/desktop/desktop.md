@@ -1,7 +1,7 @@
 # GUIDE masaüstü (A6) — `guide-desktop`
 
 Kod: `crates/guide-desktop` (ikili `guide-desktop`). ADR 0001 gereği Electron yerine Rust: eframe/egui 0.38
-(yalnız `glow` + `default_fonts`), dosya seçici `rfd`. Ağ, anahtar, kripto ve dosya işleri yalnız
+(`glow`, `default_fonts`, `clipboard`, `accesskit`), dosya seçici `rfd`. Ağ, anahtar, kripto ve dosya işleri yalnız
 `guide_client::Guide` içinde; arayüz bunları görmez (bölüm 8 "süreç sınırı"nın Rust karşılığı).
 
 ```sh
@@ -38,7 +38,11 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
    Onay 3 sn'de bir kendiliğinden yoklanır (`poll_enrollment`); reddedilirse "Kayıt reddedildi" ve "Yeni kodla yeniden dene" (2. adıma döner).
    Elle akışla kaydedilmiş cihazda yoklama yoktur; "Durumu yenile" = `login`.
 4. **Sertifika**: APPROVED olunca yaprak + ara CA profile yazılır (TLS'de ikisi sunulur), sertifika izi gösterilir.
-5. **Giriş** → sekmeler (Gönder, Gelen, Giden, Mesajlar, Ayarlar). Oturum açılamazsa "Mesajları çevrimdışı görüntüle" (veya `--offline-messages`) yerel şifreli kopyayı salt okunur açar.
+5. **Giriş**. Sertifika ömrünün üçte ikisi geçtiyse istemci girişte kendisi yeniler ve aynı parolayla yeniden girer. Sertifika bitmiş ya da cihaz iptal
+   edilmişse "Bu cihazı yeniden kaydet" sunulur: önce sunucu yoklanır, yeni kod istenir, eski mesajlar kalır. Başka kullanıcı adı reddedilir (`OTHER_USER`).
+   Giriş → sekmeler (Gönder, Gelen, Giden, Mesajlar, Ayarlar). Oturum açılamazsa "Mesajları çevrimdışı görüntüle" (veya `--offline-messages`) yerel şifreli kopyayı salt okunur açar.
+   Çıkış önce sorar. Oturum bu cihazda hemen kapanır; sunucuya en çok 5 sn ulaşılmaya çalışılır, ulaşılamazsa bu yazılır. Çıkışta mesajları ve istenirse
+   onaylanmış cihazları silme seçeneği vardır, varsayılan silmemektir.
    Çıkışta önceki kullanıcının listeleri, seçimleri ve sonuçları bellekten temizlenir. Canlı bağlantı kalıcı olarak
    biterse (oturum iptali, yenileme reddi) "Bağlantı sona erdi. Yeniden giriş yapın." şeridi ve "Girişe dön" düğmesi çıkar.
 
@@ -46,34 +50,39 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
   açık onay kutusu (`TrustDecision`). Dosya seçici ve sürükle-bırak aynı `logic::validate_source`
   (= `guide_client::spool::check_source`: normal dosya, ≤ 1.000.000.000 bayt). Boyut, beklenen rota
   ("Uygunsa doğrudan, değilse kurum sunucusu üzerinden"), beklenen süre (son ölçülen hız; yoksa "Ölçüm yok").
-  Aynı anda birden çok gönderim: `begin_send` aktarım kimliğini mühürlemeden önce `Progress::SendStarted` ile verir, `finish_send` mühürler ve yükler. Dosya ve alıcı adı yalnız yerel şifreli depoda (`local.enc`) tutulur.
-- **Gelen**: kabul → hedef klasör seçici → `receive` → doğrulama sonucu; reddet. "Alınanlar" listesi journal'dan:
-  `Kaydedildi ve teslim onaylandı` ile `Kaydedildi, teslim onayı alınamadı` ayrı; ikincisi için
+  Birden çok dosya bırakılırsa yalnız ilki alınır ve bu yazılır. Aynı anda birden çok gönderim: `begin_send` aktarım kimliğini mühürlemeden önce `Progress::SendStarted` ile verir, `finish_send` mühürler ve yükler. Dosya ve alıcı adı yalnız yerel şifreli depoda (`local.enc`) tutulur.
+  Masaüstü alıcısı doğrudan yolu bugün kullanmaz: bir masaüstüne giden dosya her zaman kurum sunucusu üzerinden gider ([p2p.md](p2p.md)).
+- **Gelen**: parmak izi hiç onaylanmamış gönderenin dosyası, indirilmeden önce bir kez sorulur. Kabul → hedef klasör seçici → `receive` → doğrulama sonucu; reddet. "Alınanlar" listesi journal'dan:
+  kayıtta "Klasörde göster" düğmesi vardır (dosyayı açmaz, klasörü açar). `Kaydedildi ve teslim onaylandı` ile `Kaydedildi, teslim onayı alınamadı` ayrı; ikincisi için
   "Teslim onayını yeniden gönder" (`resume`).
 - **Giden**: durum rozeti (renk + metin), aşama (Hazırlama/Aktarım/Kuyruk/Teslim), ilerleme çubuğu, hız,
-  kalan süre, rota, son değişim; etkinken "İptal et", geçici hatada "Devam et" (`drive_upload`), terminal
-  hatada "Yeni gönderim". **"Teslim edildi" yalnız `DELIVERED`** (edge makbuzu kabul ettikten sonra).
+  kalan süre, rota, son değişim; bitmemiş aktarımda "İptal et" ve duruma göre "Devam et". "Yeni gönderim" yalnız kapanmış
+  (başarısız ya da süresi dolmuş) aktarımda vardır; bitmemiş aktarımı istemci bağlantı gelince kendisi tamamlar.
+  **"Teslim edildi" yalnız `DELIVERED`** ve makbuz bu cihazda doğrulanmışsa yazılır. Doğrulama yapılmadıysa "Teslim edildi (makbuz bu cihazda
+  doğrulanmadı)", doğrulama başarısızsa "Sunucu teslim edildi diyor, makbuz doğrulanamadı" yazar.
 - **Mesajlar**: solda konuşmalar (yerel okunmamış sayısı, son mesaj), "Kişisel mesaj"/"Grup oluştur" (dizinden kullanıcı seçimi);
   sağda akış: gönderen, saat (tr-TR; bugün değilse tarih), giden mesajda tek tik (gönderildi), çift gri tik (teslim edildi), çift mavi tik (okundu), yanıt (alıntı), dosya
   ekle/sürükle-bırak (grupta alıcı cihaz başına ayrı aktarım, Giden'de izlenir), sahip için üye ekle/çıkar, gruptan ayrıl.
   Gönderimde yeni/değişen cihaz varsa tüm cihazlar tek pencerede (gruplanmış parmak izi, önceki iz) listelenir; onaylanmadan gönderilmez.
   Aynı pencere, gönderenin onaylanmış izi değiştiğinde dosya alımında da çıkar ("Onayla ve al"); dosya o ana kadar indirilmez.
   Paylaşılan dosya bazı cihazlara ulaşmadıysa üst şeritte hangileri olduğu yazar.
+  Değişen her cihaz kendi onay kutusunu ister. Taslak, ek ve yanıt sohbet başına saklanır. Uzun sohbette önce son 200 mesaj çizilir ("Öncekileri göster").
+  Mesaj yalnız pencere odaktayken ve sohbet açıkken okundu sayılır. Doğrulanamayan ya da daha yeni sürümden gelen mesajlar bir kez bildirilir.
   Gelen mesajda gönderenin parmak izi onaylanmamış/değişmişse rozet gösterilir.
 - **Ayarlar**: cihaz kimliği ve parmak izi, anahtar deposu, profil, oturum, kurum adresi, bağlantı sağlığı
   (`health/live`+`ready`, canlı bildirim durumu), yerel geçici alan boyutu, sürüm, çıkış.
 - **Hatalar**: ana metin öneridir (`UiError::text`); ham kod gösterilmez. Yöneticiye iletilecek istek kimliği varsa ikinci satırdadır.
 - **Profil başka yerde açık**: aynı profil ikinci pencerede ya da `guide` komutunda açıksa sihirbaz yerine bu bilgi
   gösterilir; öteki süreç kapanınca uygulama kendiliğinden sürer.
-- **Kapanış**: tamamlanmamış gönderim/indirme/teslim onayı varsa kapanış iptal edilir ve uyarı penceresi açılır.
+- **Kapanış**: tamamlanmamış gönderim/indirme/teslim onayı varsa kapanış iptal edilir ve uyarı penceresi açılır. macOS'ta Cmd+Q bu uyarıyı atlayabilir (koddan görüldü, denenmedi); yarım iş sonraki açılışta sürer.
 
 ## Paketleme (`crates/guide-desktop/packaging/`)
 
 | Hedef | Dosyalar | Durum |
 |---|---|---|
 | macOS | `macos/Info.plist`, `macos/bundle.sh`, `macos/make-icns.sh`, `macos/icon.svg` | `bundle.sh` release ikilisinden `GUIDE.app` + `GUIDE.icns` (qlmanage→sips→iconutil) üretir; `GUIDE_SIGN_IDENTITY` yoksa ad-hoc imza ve "TEST PAKETİ" uyarısı. Debug ikiliyle karalama dizininde denendi |
-| Windows | `windows/guide-desktop.wxs` (WiX v4), `windows/guide-desktop.wixl.wxs` (wixl/WiX v3 alt kümesi) | `cargo xtask package:desktop --only windows` zip + `dist/GUIDE_0.1.0_windows_x86_64.msi` (wixl, imzasız test paketi) üretir; kurulum Windows'ta ÇALIŞTIRILAMADI |
-| Linux | `linux/guide-desktop.desktop`, `linux/debian-control`, `linux/build-deb.sh` | taslak, derlenmedi |
+| Windows | `windows/guide-desktop.wxs` (WiX v4), `windows/guide-desktop.wixl.wxs` (wixl/WiX v3 alt kümesi) | `cargo xtask package:desktop --only windows` zip + `dist/GUIDE_<sürüm>_windows_x86_64.msi` (wixl, imzasız test paketi) üretir; kurulum Windows'ta ÇALIŞTIRILAMADI |
+| Linux | `linux/guide-desktop.desktop`, `linux/debian-control`, `linux/build-deb.sh` | `.tar.gz` ve `.deb` üretilir (`docs/release/platforms.md`); gerçek Linux makinede denenmedi |
 
 ## Kanıt
 
@@ -122,8 +131,10 @@ Sınır: egui pencere çizimi otomatik DOĞRULANMADI (egui_kittest eklenmedi: ye
 
 - Kayıt→onay→giriş, dosya ve mesaj akışları worker katmanında D01 ile edge'e karşı koşuldu; egui çiziminin
   kendisi (düğme/ekran) otomatik test edilmedi (egui_kittest yok).
+- Ekran okuyucu desteği (`accesskit`) açıktır ve klavye ile gezinme penceresiz testle sınanır. VoiceOver, NVDA ve Orca ile denenmedi.
+- Yerel depo bozulursa (`LOCAL_STORE`) ekranda kurtarma düğmesi yoktur; genel hata yazar.
 - MSI: wixl ile üretildi, Windows'ta kurulum/kaldırma ve Authenticode imzası ÇALIŞTIRILAMADI.
-- Windows/Linux `KeyStore` bağdaştırıcıları (`keyring`) yazıldı; Linux `cargo check` geçer, Windows'ta istemcinin
-  unix'e özgü dosya kodu (`fsutil`, `publish`, `sealing_alive`) taşınmadı. Masaüstü bu platformlarda denenmedi.
+- Windows/Linux `KeyStore` bağdaştırıcıları (`keyring`) ve Windows dosya kodu yazıldı, iki platform için derleme yapılır.
+  Masaüstü bu platformlarda gerçek makinede denenmedi.
 - Mesajlar sekmesi worker katmanında D01'de edge'e karşı denendi (ekran çizimi hariç).
 - Variable Oswald/Crimson yazı tipleri varsayılan örnekle (400) çizilir.

@@ -245,7 +245,7 @@ erDiagram
     }
 ```
 
-## Sonraki göçler (000200'den 000800'e)
+## Sonraki göçler (000200'den 001000'e)
 
 | Göç | Değişiklik |
 |---|---|
@@ -256,6 +256,8 @@ erDiagram
 | `2026_12_17_000600_retention_and_p2p_policy.rs` | `audit_periods`, `retention_permits`. `settings`: `p2p_cidrs`, `p2p_allow_mdns`, `audit_retention_days`, `disposal_retention_days`, `receipt_retention_days`, `directory_scope`. `users.directory_group`. |
 | `2026_12_17_000700_read_receipts.rs` | `message_reads` (PK `message_id, user_id`). `settings.read_receipts_enabled`, `users.read_receipts`. |
 | `2026_12_23_000800_transfer_user_index_and_disposal_evidence.rs` | `transfers` için gönderen ve alıcı kullanıcı indeksleri. `disposal_records` satırı silmeyle aynı işlemde yazılır; fiziksel kanıt alanları sonradan bir kez doldurulabilir, diğer değişiklikler reddedilir. |
+| `2026_12_28_000900_ldap_disable_source.rs` | `users.disabled_by` (`'ldap'`: hesabı dizin kapattı), `users.admin_cert_not_after`, `device_certificates.issuer_fingerprint`, `login_failures.refused`. |
+| `2026_12_28_001000_cleanup_indexes.rs` | Yeni tablo `purge_counts` (PK `class`; `day`, `count`). Temizlik ve kota sorguları için indeksler. `settings.disposal_retention_days` en az 1096 yapılır. |
 
 Mesajlaşma ilişkileri: `conversations` 1–n `conversation_members` ve `messages`; `messages` 1–n `message_deliveries` ve `message_reads`. Alanların anlamı ve saklama süreleri: `docs/security/data-inventory.md`.
 

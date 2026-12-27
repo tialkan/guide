@@ -86,6 +86,9 @@ sudo systemctl start guide-edge
 sürümden kaldıysa 0.1.1 eksik şemayla açılır, temizlik işi hata verir ve hazır yanıtı 503 olur. 0.1.2 ve sonrası eksik göçte hiç başlamaz ve bu komutu ister.
 Eksik göç yoksa komut hiçbir şeyi değiştirmez.
 
+Yedekteki veritabanı bütünlük denetiminden geçmezse komut durur. Önce daha eski bir yedeği deneyin. Başka yedek yoksa `backup:restore ... --force` bozuk yedeği yine de yükler;
+bozulan kayıtlar eksik ya da hatalı olabilir (0.1.2 ve sonrası).
+
 Geri yükleme sırasında:
 - Tüm oturumlar ve yenileme belirteçleri iptal edilir.
 - Bütün etkin cihazlar yönetici onayına döner. Kullanılmamış kayıt kodları ve servis anahtarları geçersiz olur.

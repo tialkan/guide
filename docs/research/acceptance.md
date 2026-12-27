@@ -12,8 +12,13 @@ cargo test -p guide-system                                   # kısa durumlar: T
 cargo run -p guide-system --bin acceptance -- --suite local  # tümü (T01–T13, T05B, M01–M06, D01)
 cargo run -p guide-system --bin acceptance -- --case T07 --case M03
 cargo run -p guide-system --bin acceptance -- --case D01 --report   # masaüstü worker katmanı
+cargo run -p guide-system --bin acceptance -- compat --old-edge .. --old-client .. --new-client ..   # yayımlanmış v0.1.1 ile uyum
+cargo run -p guide-system --bin acceptance -- load --clients 50 --seconds 120                        # kısa yük
+cargo xtask verify:acceptance                                # son yerel koşuda listede olmayan KISMİ ya da başarısız durum varsa 1
 cargo run -p guide-system --bin acceptance -- --report       # son koşunun özeti + results.json
 ```
+
+`compat`, `load` ve kabul paketi haftada bir ve elle `.github/workflows/uyum.yml` ile de koşar.
 
 Durumlar: `GEÇTİ`, `BAŞARISIZ`, `ÇALIŞTIRILAMADI`, `KISMİ` (tüm denetimler geçti ama durumun bir kısmı bu
 makinede gözlenemedi; neden `partial` alanında ve özette yazılır). `results.json` özetinde `partial` sayısı da var.
@@ -115,7 +120,7 @@ Doğrulandı (bu tur): WS `session.revoked` (rol değişikliği, cihaz iptali). 
 - **F-09:** `pki:issue-device` `--csr` olmadan yalnız `--allow-ca-host-key` ile çalışır ve uyarı basar. `tests/system/src/edge.rs` yönetici tarayıcı sertifikası satırına bu bayrak eklendi. `--ca-dir` `GUIDE_DATA_DIR` içinde olamaz; üretimde zorunludur.
 - **T06:** Teslim edilmiş, terminal aktarımda `GET /envelope` artık **410** `terminal` döner.
 - **T01:** `/assets/*` ikiliye gömülü (ADR 0007). `APP_BASE_PATH` olmadan da 200 döner.
-- **Kapanma:** SIGINT/SIGTERM sonrası yeni bağlantı kabulü durur, açık istekler 5 sn içinde biter, soketlere `session.revoked {reason:SHUTDOWN}` gider, işçi durur ve WAL kırpılır. Süreç 10 sn sınırının altında kapanır.
+- **Kapanma:** SIGINT/SIGTERM sonrası yeni bağlantı kabulü durur, açık istekler 5 sn içinde biter, soketler Close 1001 (`restart`) ile kapanır (oturum iptal edilmez, `session.revoked` gitmez; 0.1.1 `SHUTDOWN` nedenli ileti gönderirdi), işçi durur ve WAL kırpılır. Süreç 10 sn sınırının altında kapanır.
 
 ## 17.12.2026 sağlamlık turu — yeni kollar
 
