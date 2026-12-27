@@ -101,13 +101,13 @@ async fn retention_archives_audit_periods_and_keeps_disposal_records_for_their_p
         .admin
         .patch(
             "/api/v1/admin/settings",
-            json!({"expectedVersion": version, "disposalRetentionDays": 100}),
+            json!({"expectedVersion": version, "disposalRetentionDays": 1095}),
         )
         .await
         .expect(400);
     let view = world.admin.get("/api/v1/admin/settings").await.json();
     assert_eq!(view["auditRetentionDays"], 1095);
-    assert_eq!(view["disposalRetentionDays"], 1095);
+    assert_eq!(view["disposalRetentionDays"], 1096);
 
     let now = app::services::support::now_ms();
     laravel::db::query!(
@@ -156,7 +156,9 @@ async fn retention_archives_audit_periods_and_keeps_disposal_records_for_their_p
         .unwrap()
         .unwrap();
 
-    let report = app::services::retention::enforce(now + 1096 * DAY_MS).await.unwrap();
+    let report = app::services::retention::enforce(now + 1096 * DAY_MS + 1)
+        .await
+        .unwrap();
     assert_eq!(report.audit_archived, Some((1, before)));
     assert_eq!(report.disposal_records_removed, 1);
     assert_eq!(report.receipts_removed, 1);
@@ -170,7 +172,9 @@ async fn retention_archives_audit_periods_and_keeps_disposal_records_for_their_p
         .expect(404);
     app::transfers::cleanup::run_once().await.unwrap();
     // A second pass right away closes no new period (at most one per day).
-    let again = app::services::retention::enforce(now + 1096 * DAY_MS).await.unwrap();
+    let again = app::services::retention::enforce(now + 1096 * DAY_MS + 1)
+        .await
+        .unwrap();
     assert_eq!(again.audit_archived, None);
     let archive = app::services::support::data_dir()
         .join("audit-archive")
@@ -638,4 +642,107 @@ fn env_files_stay_local_and_the_example_is_current() {
     {
         assert!(keys.contains(&name), "{name} missing from .env.example");
     }
+}
+
+/// 1095 days miss a day of three years with a 29 February: the migration raises the stored value,
+/// and only that one.
+#[laravel::test(app = node)]
+async fn the_disposal_period_of_an_older_node_becomes_1096_days(app: Application) {
+    let _world = World::new(&app).await;
+    for sql in [
+        "DROP INDEX leases_transfer",
+        "DROP INDEX leases_active_expiry",
+        "DROP INDEX idempotency_transfer",
+        "DROP INDEX outbox_transfer",
+        "DROP INDEX reservations_open",
+        "DROP INDEX messages_expiry",
+        "DROP INDEX messages_sender_pending",
+        "DROP INDEX refresh_tokens_session",
+        "DROP TABLE purge_counts",
+        "UPDATE settings SET disposal_retention_days = 1095",
+        "DELETE FROM migrations WHERE migration = '2026_12_28_001000_cleanup_indexes'",
+    ] {
+        laravel::db::default_connection()
+            .unwrap()
+            .query(sql)
+            .statement()
+            .await
+            .unwrap();
+    }
+    crate::support::migrate(&app).await;
+    let settings = app::services::settings::current().await.unwrap();
+    assert_eq!(settings.disposal_retention_days, 1096);
+    assert_eq!(settings.audit_retention_days, 1095);
+    assert_eq!(settings.version, 1, "no administrator changed it");
+}
+
+/// A period close that stopped before its deletion (older versions deleted in a second step) heals:
+/// the rows the period covers go, and the next period continues the chain.
+#[laravel::test(app = node)]
+async fn a_half_closed_audit_period_is_completed(app: Application) {
+    let world = World::new(&app).await;
+    let now = app::services::support::now_ms();
+    laravel::db::query!("CREATE TABLE before_close AS SELECT * FROM audit_events")
+        .statement()
+        .await
+        .unwrap();
+    let (first, last) = app::services::audit::close_period(now + 2 * DAY_MS)
+        .await
+        .unwrap()
+        .unwrap();
+    laravel::db::query!("INSERT INTO audit_events SELECT * FROM before_close")
+        .insert()
+        .await
+        .unwrap();
+    let half = app::services::audit::verify(None).await.unwrap();
+    assert!(half.ok(), "{:?}", half.problems);
+    assert_eq!(first, 1);
+
+    world.member("alice").await;
+    let next = app::services::audit::close_period(now + 4 * DAY_MS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.0, last + 1, "the second period follows the first");
+    let report = app::services::audit::verify(None).await.unwrap();
+    assert!(report.ok(), "{:?}", report.problems);
+    let covered = laravel::db::query!("SELECT COUNT(*) FROM audit_events WHERE seq <= {next.1}")
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(covered, Some(0));
+}
+
+/// `serve` and `audit:checkpoint` sign at the same time from two processes while events arrive:
+/// the stored checkpoints never go back, none is stored twice.
+#[laravel::test(app = node)]
+async fn concurrent_checkpoints_keep_their_order(app: Application) {
+    let _world = World::new(&app).await;
+    let other = app::testing::node_in(&app::services::support::data_dir());
+    let work = async || {
+        for round in 0..60 {
+            app::services::support::tx(async |_| {
+                app::services::audit::append(app::services::audit::Event::new("test.event")).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            if round % 2 == 0 {
+                app::services::audit::checkpoint().await.unwrap();
+            }
+        }
+    };
+    tokio::join!(work(), other.scope(work));
+    let report = app::services::audit::verify(None).await.unwrap();
+    assert!(report.ok(), "{:?}", report.problems);
+    app::services::audit::checkpoint().await.unwrap();
+    let stored = async || {
+        laravel::db::query!("SELECT COUNT(*) FROM checkpoints")
+            .scalar::<i64>()
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+    app::services::audit::checkpoint().await.unwrap();
+    assert_eq!(stored().await, before, "an unchanged head keeps its checkpoint");
 }
