@@ -37,6 +37,10 @@ yeniden kullanılmaz; ele geçirilmiş olabilir). Eski cihaz anahtarı 0.1.1'den
 anahtarı vardır (`local-store-key`), v0.1.0'dan kalan `device-keys-previous` öğesi de silinir. Edge'de yeni cihaz kaydı açılır; yönetici yeni parmak izini karşılaştırarak onaylar (F-01).
 Eski cihaz kaydını iptal etmek yöneticinin işidir (varsayım).
 
+Yerel geçmiş durdukça cihaz yalnız aynı kullanıcıyla kaydedilir ve açılır; başkası `OTHER_USER` alır. Yeni kodla yeniden
+denemek serbesttir. Başka kullanıcıya geçmek için önce yerel mesajlar silinir. İstemci, zincirindeki ara CA'nın
+imzalamadığı sertifikayı kurmaz. Süresi açık bağlantıda biten sertifika (401 `certificate_expired`) `CERT_EXPIRED` sayılır.
+
 ## 3. Tek yazıcı (kılavuz 9 "İki düğüm", 6.2 WAL yerel disk)
 
 `serve`, `migrate*` ve `backup:restore`, `<GUIDE_DATA_DIR>/edge.lock` üzerinde süreç ömrü boyunca OS dosya

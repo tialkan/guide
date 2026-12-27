@@ -49,6 +49,8 @@
 
 **Bugün.** İstemci her sohbetin kişilerini ilk gördüğünde kendi cihazında sabitler (`peers.json`). Edge listeye başka kişinin cihazını koyarsa gönderim `FOREIGN_DEVICE` ile durur. Bu cihazdan gönderilmiş görünen mesaj yalnız cihazın kendi anahtarıyla doğrulanır; uymazsa `OWN_KEY_MISMATCH` olarak ayrılır. Üye listesini yine edge verir; imzalı üyelik v2 işidir.
 
+Cihaz listesi istenen sohbete ait değilse mesaj da dosya da gönderilmez. `peers.json` yoksa (v0.1.1 profili) sohbetin yerel depodaki üyeleri esas alınır; yerelde de kayıt yoksa ilk görülen kişi sabitlenir. Karşı tarafta onaylı cihaz yoksa gönderim `RECIPIENT_WITHOUT_DEVICE` ile durur.
+
 **Neden v2.** Bugünkü mesajda gönderen sayacı ve önceki mesaja bağ yoktur. Edge bir mesajı saklarsa ya da sırasını değiştirirse alıcı bunu fark etmez. v2'nin kapsamı: gönderen sayacı, önceki mesajın özeti, imzalı üyelik.
 
 **Yayılma koşulları.**
