@@ -1,7 +1,6 @@
 package tr.edu.aybu.guide
 
 import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
 import java.io.File
@@ -19,36 +18,57 @@ import javax.crypto.spec.GCMParameterSpec
 import uniffi.guide_mobile_core.SecretStore
 import uniffi.guide_mobile_core.SecretStoreException
 
+/** Mühür anahtarının durduğu yer; testler bellekteki bir anahtarla çalışır. */
+interface SealKey {
+    /** Var olan anahtar; yoksa null. Yeni anahtar üretmez. */
+    fun find(): SecretKey?
+    fun create(): SecretKey
+}
+
+/** Android Keystore'da üretilen, dışa aktarılamaz AES-256-GCM anahtarı. */
+object KeystoreSealKey : SealKey {
+    private const val PROVIDER = "AndroidKeyStore"
+    private const val ALIAS = "guide-secret-store-v1"
+
+    override fun find(): SecretKey? =
+        KeyStore.getInstance(PROVIDER).apply { load(null) }.getKey(ALIAS, null) as? SecretKey
+
+    override fun create(): SecretKey {
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
+        gen.init(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build(),
+        )
+        return gen.generateKey()
+    }
+}
+
 /**
  * Android Keystore tabanlı [SecretStore] (ADR 0011).
  *
- * - Anahtar: Android Keystore'da üretilen, dışa aktarılamaz AES-256-GCM anahtarı.
+ * - Anahtar: [KeystoreSealKey]. Yalnız `set` üretir: `get` sırasında anahtar yoksa eski kayıtlar açılamaz ve yeni bir
+ *   anahtar bunu gizlerdi. Kayıp anahtar [SecretStoreException.Failed] döner, yeniden kayıt bunun üstüne yazar.
  * - Veri: `<filesDir>/secrets/<sha256(profil/öğe)>.bin` = sürüm(1) ‖ IV(12) ‖ şifreli metin+etiket.
  *   `profil/öğe` ek doğrulanmış veri (AAD) olarak bağlanır; dosyayı başka bir öğeye taşımak açmayı bozar.
  * - `set`: geçici dosyaya yaz, fsync, aynı dizinde atomik yeniden adlandırma.
  * - Keystore kullanılamıyorsa [SecretStoreException.Unavailable]; düz metin yedek YOKTUR.
  */
-class KeystoreSecretStore(filesDir: File, private val profile: String) : SecretStore {
+class KeystoreSecretStore(
+    filesDir: File, private val profile: String, private val sealKey: SealKey = KeystoreSealKey,
+) : SecretStore {
     private val dir = File(filesDir, "secrets")
     private val lock = Any()
 
     private fun unavailable(e: Throwable): Nothing =
         throw SecretStoreException.Unavailable("Android Keystore: ${e.javaClass.simpleName}")
 
-    private fun key(): SecretKey {
+    private fun <T> keystore(block: () -> T): T {
         try {
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-            gen.init(
-                KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .setRandomizedEncryptionRequired(true)
-                    .build(),
-            )
-            return gen.generateKey()
+            return block()
         } catch (e: KeyStoreException) {
             unavailable(e)
         } catch (e: GeneralSecurityException) {
@@ -76,14 +96,12 @@ class KeystoreSecretStore(filesDir: File, private val profile: String) : SecretS
             throw SecretStoreException.Failed("okunamadı: ${e.message}")
         }
         if (blob.size < 1 + IV + 16 || blob[0] != VERSION) throw SecretStoreException.Failed("bozuk kayıt: $item")
-        val k = key()
+        val k = keystore { sealKey.find() } ?: throw SecretStoreException.Failed("anahtar yok: $item")
         try {
             val c = Cipher.getInstance(TRANSFORM)
             c.init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, blob, 1, IV))
             c.updateAAD(aad(item))
             c.doFinal(blob, 1 + IV, blob.size - 1 - IV)
-        } catch (e: KeyPermanentlyInvalidatedException) {
-            unavailable(e)
         } catch (e: UserNotAuthenticatedException) {
             unavailable(e)
         } catch (e: GeneralSecurityException) {
@@ -92,7 +110,7 @@ class KeystoreSecretStore(filesDir: File, private val profile: String) : SecretS
     }
 
     override fun set(item: String, value: ByteArray): Unit = synchronized(lock) {
-        val k = key()
+        val k = keystore { sealKey.find() ?: sealKey.create() }
         val sealed = try {
             val c = Cipher.getInstance(TRANSFORM)
             c.init(Cipher.ENCRYPT_MODE, k)
@@ -101,8 +119,6 @@ class KeystoreSecretStore(filesDir: File, private val profile: String) : SecretS
             val iv = c.iv
             check(iv.size == IV)
             byteArrayOf(VERSION) + iv + ct
-        } catch (e: KeyPermanentlyInvalidatedException) {
-            unavailable(e)
         } catch (e: GeneralSecurityException) {
             throw SecretStoreException.Failed("şifrelenemedi: ${e.javaClass.simpleName}")
         }
@@ -126,8 +142,6 @@ class KeystoreSecretStore(filesDir: File, private val profile: String) : SecretS
     }
 
     private companion object {
-        const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        const val ALIAS = "guide-secret-store-v1"
         const val TRANSFORM = "AES/GCM/NoPadding"
         const val IV = 12
         const val VERSION: Byte = 1
