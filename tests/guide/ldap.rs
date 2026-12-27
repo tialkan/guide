@@ -50,6 +50,8 @@ pub struct Directory {
     /// Fail the page that starts at this entry, after sending its entries.
     fail_page_at: Option<usize>,
     pages: usize,
+    /// (username, attribute) the service account may search by but not read.
+    hidden: Option<(String, String)>,
     /// Answer searches only after this long.
     pub search_delay: Option<Duration>,
 }
@@ -247,6 +249,11 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             attributes: e
                                 .attrs
                                 .iter()
+                                .filter(|(k, _)| {
+                                    dir.hidden
+                                        .as_ref()
+                                        .is_none_or(|(user, attr)| attr != *k || e.attrs["sAMAccountName"][0] != *user)
+                                })
                                 .map(|(k, v)| LdapPartialAttribute {
                                     atype: k.clone(),
                                     vals: v.iter().map(|s| s.as_bytes().to_vec()).collect(),
@@ -1189,4 +1196,49 @@ async fn a_converted_account_opens_when_its_owner_joins(app: Application) {
         }
         assert_eq!(status_of(&id).await.0, "ACTIVE", "{name}");
     }
+}
+
+/// The directory lists a member but hides who it is: nobody missing from the list is closed in that
+/// pass, and the pass says so. An account the directory itself shows as closed still is.
+#[laravel::test(app = node)]
+async fn an_unreadable_member_closes_nobody(app: Application) {
+    let (world, directory) = setup(&app).await;
+    let dave = world.member("dave").await;
+    let (alice, refresh) = directory_member(&world).await;
+    let carol = user_id("carol").await.unwrap();
+    let t = crate::transfers::create(&alice, &dave, 10).await;
+    let set = |name: &str, attr: &str, values: &[&str]| directory.dir.lock().unwrap().set(name, attr, values);
+
+    for attr in ["entryUUID", "memberOf"] {
+        // Hidden attributes are missing from the entry the search still finds.
+        directory.dir.lock().unwrap().hidden = Some(("alice".into(), attr.into()));
+        let report = world.admin.post("/api/v1/admin/ldap/sync", json!({})).await;
+        assert_eq!(report.expect(200).json()["disabled"], 0, "{attr}");
+        assert_eq!(status_of(&alice.user_id).await.0, "ACTIVE", "{attr}");
+        assert_eq!(report.json()["unreadable"], 1, "{attr}");
+        let status = world.admin.get("/api/v1/admin/ldap").await.json();
+        assert_eq!(status["lastErrorCode"], "ldap_sync_incomplete");
+        assert!(status["lastSyncAt"].is_string());
+    }
+    directory.dir.lock().unwrap().hidden = Some(("alice".into(), "entryUUID".into()));
+    alice
+        .client
+        .post("/api/v1/auth/refresh", json!({"refreshToken": refresh}))
+        .await
+        .expect(200);
+    let seen = crate::transfers::show(&dave, t.transfer_id).await;
+    assert_eq!(seen.state, guide_contracts::TransferState::Preparing);
+
+    set("carol", "userAccountControl", &["514"]);
+    ldap::sync().await.unwrap();
+    assert_eq!(status_of(&carol).await.0, "DISABLED");
+    assert_eq!(status_of(&alice.user_id).await.0, "ACTIVE");
+
+    // Readable again: the next pass works as before.
+    directory.dir.lock().unwrap().hidden = None;
+    set("alice", "memberOf", &[]);
+    ldap::sync().await.unwrap();
+    assert_eq!(status_of(&alice.user_id).await.0, "DISABLED");
+    let status = world.admin.get("/api/v1/admin/ldap").await.json();
+    assert_eq!(status["lastErrorCode"], json!(null));
 }

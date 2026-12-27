@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use axum::http::StatusCode;
+use axum::http::header::{CONNECTION, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use guide_contracts::ApiError;
@@ -227,12 +228,18 @@ impl IntoResponse for ApiErr {
             retryable: self.retryable,
             field_errors: self.field_errors,
         };
-        (
+        let mut response = (
             self.status,
             [(ERROR_MARKER, "1"), (ERROR_CODE_HEADER, self.code)],
             axum::Json(body),
         )
-            .into_response()
+            .into_response();
+        if self.code == super::auth::CERT_EXPIRED {
+            response
+                .headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+        }
+        response
     }
 }
 

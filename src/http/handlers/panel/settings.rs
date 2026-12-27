@@ -352,7 +352,7 @@ pub async fn ldap_view() -> Value {
         (false, _) if ldap::config().is_err() => ("Hatalı yapılandırma", "err"),
         (false, _) => ("Yapılandırılmadı", "mute"),
         // The pass itself succeeded.
-        (true, Some("ldap_mass_disable")) => ("Denetleyin", "warn"),
+        (true, Some("ldap_mass_disable" | "ldap_sync_incomplete")) => ("Denetleyin", "warn"),
         (true, Some(_)) => ("Hata", "err"),
         (true, None) => ("Etkin", "ok"),
     };
@@ -365,7 +365,7 @@ pub async fn ldap_view() -> Value {
         },
         "last_sync": status.last_sync_at.as_deref().map(|at| super::local_iso(at, false)).unwrap_or_else(|| "Henüz eşitlenmedi".into()),
         "last_result": match &status.last_error_code {
-            Some(code) if code == "ldap_mass_disable" => ldap_message(code),
+            Some(code) if code == "ldap_mass_disable" || code == "ldap_sync_incomplete" => ldap_message(code),
             Some(code) => format!("Başarısız ({})", ldap_message(code)),
             None => format!("{} dizin kullanıcısı", int(status.ldap_users)),
         },
@@ -391,6 +391,7 @@ fn ldap_message(code: &str) -> String {
         "ldap_sync_empty" => "grup üye listesi boş geldi; hiçbir hesap değiştirilmedi".into(),
         "ldap_sync_running" => "bir eşitleme zaten sürüyor; bitmesini bekleyin".into(),
         "ldap_mass_disable" => "Çok sayıda hesap kapatıldı. Dizindeki GUIDE grubunu denetleyin; gruba dönen kişilerin hesabı yeniden açılır.".into(),
+        "ldap_sync_incomplete" => "Bazı grup üyelerinin bilgisi okunamadı; listede görünmeyen hesaplar kapatılmadı. Servis hesabının okuma iznini denetleyin.".into(),
         other => format!("kod: {other}"),
     }
 }
@@ -445,6 +446,14 @@ pub async fn sync_ldap(request: Request) -> laravel::Result<Response> {
         );
     };
     match result {
+        Ok(report) if report.unreadable > 0 => super::back_msg(
+            &request,
+            "/admin/settings",
+            &format!(
+                "Eşitleme eksik kaldı: {} grup üyesinin bilgisi okunamadı, bu yüzden listede görünmeyen hesaplar kapatılmadı. Servis hesabının okuma iznini denetleyin. {} hesap denetlendi, {} eklendi, {} devre dışı bırakıldı, {} rol değişti.",
+                report.unreadable, report.checked, report.provisioned, report.disabled, report.role_changes
+            ),
+        ),
         Ok(report) => back_ok(
             &request,
             "/admin/settings",

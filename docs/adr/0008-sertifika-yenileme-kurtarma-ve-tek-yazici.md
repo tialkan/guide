@@ -17,7 +17,7 @@ kayıt — her ağ kesintisinde yönetici onayı ister. (c) Sertifikasız, cihaz
 - Edge her yenilemeyi `certificate_renewals (device_id, csr_fingerprint, cert_fingerprint, certificate_pem, issued_at)`
   tablosuna yazar (yeni migration `2026_12_17_000500`).
 - Aynı (cihaz, CSR izi) için 5 dk (`RENEWAL_REPLAY_WINDOW_SECS = 300`) içinde gelen yenileme yeni sertifika
-  kesmez, saklı sertifikayı döndürür (idempotent).
+  kesmez, saklı sertifikayı onu imzalayan zincirle döndürür (idempotent; arada ara CA değişmiş olabilir).
 - `POST /api/v1/devices/certificate/recover` istemci sertifikası istemez. Gövde `{deviceId, csr, signature}`;
   imza cihazın **geçerli** imza anahtarıyla `guide.renewal-recover.v1\n{deviceId}\n{csrİzi}` üzerindedir
   (`guide_contracts::renewal_recover_bytes`). Cihaz ACTIVE olmalı, kayıt 5 dk içinde olmalı ve kesilen sertifika

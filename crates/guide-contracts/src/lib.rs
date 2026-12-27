@@ -670,7 +670,8 @@ pub mod message_api {
     pub const DEVICES: &str = "/conversations/{id}/devices";
     /// POST SealedMessage → 201 MessageView (same messageId + same body → 200 same view; different body → 409).
     /// 409 `conversation_version` if header.conversationVersion is stale; 409 `recipients_mismatch` if the
-    /// recipient set differs from ConversationDevices; 422 on hash/signature failure; 403 if sender device ≠ session device.
+    /// recipient set differs from ConversationDevices; 409 `recipient_without_device` if no other member
+    /// has an active device (nobody could read it); 422 on hash/signature failure; 403 if sender device ≠ session device.
     /// GET ?after=&limit= → MessagePage (only messages wrapped to the caller's device, oldest first).
     pub const MESSAGES: &str = "/conversations/{id}/messages";
     /// GET → Vec<MessageView>: undelivered messages for the caller's device across conversations,
@@ -1190,4 +1191,8 @@ pub struct LdapSyncReport {
     pub provisioned: u32,
     pub disabled: u32,
     pub role_changes: u32,
+    /// Entries of the member list without a readable identity, name or group. Above 0, accounts
+    /// missing from the list were left open.
+    #[serde(default)]
+    pub unreadable: u32,
 }

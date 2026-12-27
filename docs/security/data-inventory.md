@@ -106,7 +106,7 @@
 | `/etc/guide/pki/issuing-ca.key` (`GUIDE_ISSUING_CA_KEY`) | Kısıtlı ara CA anahtarı (ADR 0005) | Hayır | 0600, üretimde veri dizini dışında olmak zorunda | Ara CA sertifikası süresince |
 | `<data_dir>/audit-archive/period-*.jsonl` | Kapanan denetim dönemleri | Evet (takma kimlik) | İmzalı dönem kaydına bağlı | Kurum kararı; düğüm dışına kopyalanmalı |
 | `<data_dir>/checkpoints/*.json` | İmzalı zincir başı | Hayır | 0600 | Düğüm dışına kopyalanmalı |
-| `<data_dir>/clock-last-seen` | Temizliğin son gördüğü saat | Hayır | 0600 | Üzerine yazılır |
+| `<data_dir>/clock-last-seen` | Temizliğin son gördüğü saat, açılıştan beri geçen süre ve makinenin açılış kimliği | Hayır | 0600 | Üzerine yazılır |
 | `/var/lib/guide/backups/guide.sqlite.rolledback-*` | `rollback.sh --restore-pre-migration` ile kenara alınan veritabanı | Evet | Yedek anahtarıyla şifreli; şifreleme başarısızsa düz kopya kalır (çıkış 24) | 30 gün |
 | `/var/lib/guide/backups/` altındaki göç öncesi yedekler | Şifreli yönetim yedeği | Evet | Yedek anahtarıyla şifreli | 30 gün; en son kayıtlı olan kalır |
 | SQLite `guide.sqlite` (geliştirmede `database.sqlite`), `-wal`, `-shm` | Tüm tablolar | Evet | Dosya izinlerini kurulum belirler (`docs/ops/install.md`) | `secure_delete` ve WAL kırpma uygulanır; SD kart ve SSD'de ortam düzeyinde silme kanıtlanmaz (F-02) |

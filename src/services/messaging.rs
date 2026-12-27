@@ -670,6 +670,10 @@ pub async fn store(p: &Principal, id: &str, raw: &[u8]) -> ApiResult<(bool, Mess
             return fail(ApiErr::conflict("conversation_version"));
         }
         let active = active_devices(&conversation).await?;
+        // Else the message would count as delivered with the sender's own device alone.
+        if !active.iter().any(|d| d.user_id != me) {
+            return fail(ApiErr::conflict("recipient_without_device"));
+        }
         let expected: HashSet<(String, i64)> = active.iter().map(|d| (d.device_id.clone(), d.key_version)).collect();
         if expected != wrapped_set {
             return fail(ApiErr::conflict("recipients_mismatch"));

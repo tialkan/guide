@@ -677,3 +677,120 @@ async fn a_certificate_of_an_earlier_version_can_always_move_to_the_new_ca(app: 
     again.expect(409);
     assert_eq!(again.code(), "renewal_not_longer");
 }
+
+/// TLS checks a certificate only when the connection starts. A connection that outlives it gets
+/// nothing more, above all no new certificate, and is closed; an open socket ends as well.
+#[laravel::test(app = node)]
+async fn an_expired_certificate_ends_connections_that_outlive_it(app: Application) {
+    use futures_util::StreamExt;
+    let world = World::new(&app).await;
+    let (device, identity) = approved(&world, "alice").await;
+    let end = guide_pki::cert_info_pem(&identity.cert).unwrap().not_after * 1000;
+    let left = (end - laravel::now().timestamp().as_millisecond()) / 1000;
+    app.travel((left - 60).seconds());
+    let client = world.node.client(Some(&identity)).login("alice").await;
+    client.get("/api/v1/me").await.expect(200);
+    let member = crate::support::Member {
+        user_id: String::new(),
+        username: "alice".into(),
+        device_id: device.device_id.clone(),
+        keys: device.keys,
+        identity,
+        client: client.clone(),
+    };
+    let mut socket = crate::transfers::ws_connect(&world.node, &member).await;
+
+    app.travel(120.seconds());
+    let (renewed, _) = renew(&client).await;
+    renewed.expect(401);
+    assert_eq!(renewed.code(), "certificate_expired");
+    assert_eq!(renewed.headers["connection"], "close", "the next request meets TLS");
+    let me = client.get("/api/v1/me").await;
+    assert_eq!((me.status, me.code().as_str()), (401, "certificate_expired"));
+    let issued = laravel::db::query!("SELECT COUNT(*) FROM device_certificates")
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(issued, Some(1));
+    // Without `session.revoked`: the client reconnects and learns the reason from TLS, instead of
+    // asking for a password that cannot help.
+    let rest = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut texts = Vec::new();
+        while let Some(Ok(message)) = socket.next().await {
+            match message {
+                tokio_tungstenite::tungstenite::Message::Text(text) => texts.push(text.to_string()),
+                tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        texts
+    })
+    .await
+    .expect("the socket is closed");
+    assert!(rest.is_empty(), "{rest:?}");
+    app.travel_back();
+}
+
+/// The same for the administrator's browser certificate, on the panel and in the API.
+#[laravel::test(app = node)]
+async fn an_expired_browser_certificate_does_not_open_the_panel(app: Application) {
+    let world = World::new(&app).await;
+    world.admin.get("/admin/login").await.expect(200);
+    app.travel(366.days());
+    let page = world.admin.get("/admin/login").await;
+    page.expect(403);
+    assert!(String::from_utf8_lossy(&page.body).contains("süresi doldu"));
+    let login = world
+        .admin
+        .post("/api/v1/auth/login", json!({"username": "admin", "password": PASSWORD}))
+        .await;
+    assert_eq!((login.status, login.code().as_str()), (401, "certificate_expired"));
+    app.travel_back();
+}
+
+/// The answer to a renewal is lost and the issuing CA changes before the device asks again: it gets
+/// its certificate with the chain that signed it, and can connect.
+#[laravel::test(app = node)]
+async fn a_renewal_recovered_after_a_ca_change_comes_with_its_own_chain(app: Application) {
+    let mut world = World::new(&app).await;
+    let (device, identity) = approved(&world, "alice").await;
+    let client = world.node.client(Some(&identity)).login("alice").await;
+    let (csr, key) = guide_pki::device_csr("renew").unwrap();
+    client
+        .post("/api/v1/devices/me/certificate", json!({"csr": csr}))
+        .await
+        .expect(201);
+    let old_chain = world.pki.issuing.chain_pem.clone();
+    switch_ca(&app, &mut world, 365).await;
+
+    let device_id: uuid::Uuid = device.device_id.parse().unwrap();
+    let signature = device.keys.sign(&guide_contracts::renewal_recover_bytes(
+        device_id,
+        &guide_pki::csr_fingerprint(&csr).unwrap(),
+    ));
+    let anonymous = world.node.client(None);
+    let recover = async || {
+        anonymous
+            .post(
+                "/api/v1/devices/certificate/recover",
+                json!({"deviceId": device_id, "csr": csr, "signature": signature}),
+            )
+            .await
+    };
+    let recovered = recover().await;
+    recovered.expect(200);
+    let status: EnrollmentStatus = serde_json::from_slice(&recovered.body).unwrap();
+    let fresh = identity_from(&status, &key);
+    guide_pki::verify_client_chain(&world.pki.root.cert_pem, &fresh.cert, &[]).expect("leaf and chain belong together");
+    assert_eq!(status.chain_pem.as_deref(), Some(old_chain.as_str()));
+    let client = world.node.client(Some(&fresh)).login("alice").await;
+    client.get("/api/v1/me").await.expect(200);
+    // The same renewal asked for again over the new certificate.
+    let again = client.post("/api/v1/devices/me/certificate", json!({"csr": csr})).await;
+    again.expect(201);
+    let again: EnrollmentStatus = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!(
+        (again.certificate_pem, again.chain_pem),
+        (status.certificate_pem, status.chain_pem)
+    );
+}

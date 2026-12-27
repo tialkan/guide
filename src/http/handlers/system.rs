@@ -56,7 +56,7 @@ pub async fn ws(peer: Peer, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Ap
     // The upgrade callback runs outside the request context, so a context-carrying task owns the socket...
     laravel::task::spawn(async move {
         if let Ok(socket) = rx.await {
-            crate::signaling::run(socket, principal).await;
+            crate::signaling::run(socket, principal, peer.0).await;
         }
     });
     Ok(upgrade

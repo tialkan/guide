@@ -1482,7 +1482,7 @@ async fn a_clock_jump_while_running_deletes_nothing(app: Application) {
 
     // Switched off for 40 days: the recorded time is old, the process is new.
     let seen = app::services::support::data_dir().join(clock::LAST_SEEN_FILE);
-    let recorded: i64 = std::fs::read_to_string(&seen).unwrap().parse().unwrap();
+    let recorded = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
     std::fs::write(&seen, (recorded - 40 * DAY_MS).to_string()).unwrap();
     clock::simulate(0, 0);
     assert!(!clock::paused());
@@ -1497,4 +1497,71 @@ async fn a_clock_jump_while_running_deletes_nothing(app: Application) {
     std::fs::remove_file(&seen).unwrap();
     assert!(!clock::paused(), "removing the file is the way out, without a restart");
     app.travel_back();
+}
+
+/// `guide:cleanup` is a process of its own. It sees what `serve` recorded: with a clock that jumped
+/// since, it expires nothing and says so, until the clock is right or the operator removes the file.
+#[laravel::test(app = node)]
+async fn a_manual_cleanup_respects_a_clock_jump(app: Application) {
+    use app::transfers::{cleanup, clock};
+    const DAY_MS: i64 = 86_400_000;
+    let world = World::new(&app).await;
+    let (alice, bob) = (world.member("alice").await, world.member("bob").await);
+    let t = create(&alice, &bob, 3000).await;
+    let id = t.transfer_id.to_string();
+    upload(&alice, &t, &seal(&t, &alice, &bob, &plain(3000))).await;
+    cleanup::run_once().await.unwrap();
+    // The system clock cannot be moved here. A record 40 days older with the same boot clock is what
+    // a jump of 40 days leaves behind, and content is due at the time it shows.
+    laravel::db::query!("UPDATE transfers SET expires_at = 1 WHERE id = {id}")
+        .update()
+        .await
+        .unwrap();
+    let dir = app::services::support::data_dir();
+    let seen = dir.join(clock::LAST_SEEN_FILE);
+    let recorded = std::fs::read_to_string(&seen).unwrap();
+    // Soon after the start of the machine a step counts as its time being set (a fresh CI runner).
+    let since_boot: i64 = recorded.split_whitespace().nth(1).unwrap().parse().unwrap();
+    if since_boot < 11 * 60_000 {
+        eprintln!("skipped: the machine started less than 11 minutes ago");
+        return;
+    }
+    let shifted: Vec<String> = recorded
+        .split_whitespace()
+        .enumerate()
+        .map(|(n, part)| match n {
+            0 => (part.parse::<i64>().unwrap() - 40 * DAY_MS).to_string(),
+            _ => part.to_string(),
+        })
+        .collect();
+    std::fs::write(&seen, shifted.join(" ")).unwrap();
+    let run = || {
+        crate::support::edge_command(&dir, &[], &["guide:cleanup"])
+            .output()
+            .unwrap()
+    };
+    let state = async || {
+        laravel::db::query!("SELECT state FROM transfers WHERE id = {id}")
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let refused = run();
+    assert_eq!(state().await, "QUEUED", "{refused:?}");
+    assert_eq!(app::transfers::store::all_keys().len(), 1);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let said = [refused.stdout, refused.stderr].concat();
+    assert!(String::from_utf8_lossy(&said).contains(clock::LAST_SEEN_FILE));
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        shifted.join(" "),
+        "not recorded"
+    );
+
+    std::fs::remove_file(&seen).unwrap();
+    let allowed = run();
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert_eq!(state().await, "EXPIRED");
+    assert!(app::transfers::store::all_keys().is_empty());
 }

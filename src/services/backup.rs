@@ -516,9 +516,8 @@ pub async fn replace_with_backup(
     }
     .await;
     if swapped.is_err() {
-        // Never leave the decrypted copy behind (`write_file` stages into `.tmp`).
+        // Never leave the decrypted copy behind.
         remove_sqlite(&staged);
-        let _ = std::fs::remove_file(staged.with_extension("tmp"));
     }
     swapped
 }

@@ -411,6 +411,7 @@ pub async fn still_allowed(username: &str, guid: Option<&str>) -> Option<bool> {
         .chain([user_filter(&config, username)]);
     let mut ldap = service_bind(&config).await.ok()?;
     let mut allowed = None;
+    let mut unreadable = false;
     for filter in filters {
         // A directory that rejects the identity filter still answers the search by name.
         let Ok(entries) = search_users(&mut ldap, &config, &filter).await else {
@@ -418,11 +419,10 @@ pub async fn still_allowed(username: &str, guid: Option<&str>) -> Option<bool> {
             continue;
         };
         allowed = Some(false);
-        let users: Vec<DirUser> = entries
-            .into_iter()
-            .filter_map(|e| dir_user(&config, e))
-            .filter(|u| Some(u.guid.as_str()) == guid)
-            .collect();
+        let found = entries.len();
+        let users: Vec<DirUser> = entries.into_iter().filter_map(|e| dir_user(&config, e)).collect();
+        unreadable |= users.len() < found;
+        let users: Vec<DirUser> = users.into_iter().filter(|u| Some(u.guid.as_str()) == guid).collect();
         match users.as_slice() {
             [] => {}
             [user] => {
@@ -436,7 +436,8 @@ pub async fn still_allowed(username: &str, guid: Option<&str>) -> Option<bool> {
         }
     }
     let _ = ldap.unbind().await;
-    allowed
+    // An entry that does not show whose it is may be this very account.
+    allowed.filter(|allowed| *allowed || !unreadable)
 }
 
 fn roles_for(user: &DirUser) -> Vec<Role> {
@@ -755,7 +756,8 @@ const MASS_DISABLE: usize = 5;
 
 /// One synchronisation pass: provision GUIDE-group members, disable local records of accounts
 /// that left the group, were disabled or vanished, and close their sessions and sockets. An
-/// unreachable directory, an incomplete or an empty member list changes nothing.
+/// unreachable directory, an incomplete or an empty member list changes nothing. A member whose
+/// entry cannot be read may be anybody: then only accounts the directory shows as disabled close.
 async fn sync_pass() -> ApiResult<LdapSyncReport> {
     let config = match config() {
         Ok(Some(config)) => config,
@@ -779,11 +781,14 @@ async fn sync_pass() -> ApiResult<LdapSyncReport> {
             return Err(ApiErr::unavailable("ldap_unavailable"));
         }
     };
+    let listed = entries.len();
+    // The search returned members only: one that does not show its group hides it, too.
     let members: Vec<DirUser> = entries
         .into_iter()
         .filter_map(|e| dir_user(&config, e))
         .filter(|u| u.member)
         .collect();
+    let unreadable = listed - members.len();
     let rows = db::query!("SELECT id, ldap_guid, status, roles FROM users WHERE auth_source = 'ldap'")
         .select_as::<LdapUserRow>()
         .await?;
@@ -797,6 +802,7 @@ async fn sync_pass() -> ApiResult<LdapSyncReport> {
         provisioned: 0,
         disabled: 0,
         role_changes: 0,
+        unreadable: unreadable as u32,
     };
     let mut closed = Vec::new();
     for member in members.iter().filter(|m| !m.disabled) {
@@ -823,10 +829,10 @@ async fn sync_pass() -> ApiResult<LdapSyncReport> {
         .await?;
     let active: Vec<_> = rows.iter().filter(|r| r.status == "ACTIVE").collect();
     for row in &active {
-        let still = members
+        let seen = members
             .iter()
-            .any(|m| !m.disabled && Some(m.guid.as_str()) == row.ldap_guid.as_deref());
-        if still {
+            .find(|m| Some(m.guid.as_str()) == row.ldap_guid.as_deref());
+        if seen.map_or(unreadable > 0, |m| !m.disabled) {
             continue;
         }
         let now = now_ms();
@@ -851,6 +857,15 @@ async fn sync_pass() -> ApiResult<LdapSyncReport> {
     }
     crate::transfers::flush_notifications().await;
     record_state(None).await;
+    if unreadable > 0 {
+        tracing::warn!(
+            unreadable,
+            "Dizin eşitlemesi: bazı üyelerin bilgisi okunamadı. Listede görünmeyen hesaplar kapatılmadı. Servis hesabının okuma iznini denetleyin."
+        );
+        db::query!("UPDATE ldap_state SET last_error_code = 'ldap_sync_incomplete' WHERE id = 1")
+            .update()
+            .await?;
+    }
     let disabled = report.disabled as usize;
     if disabled >= MASS_DISABLE && disabled * 5 >= active.len() {
         tracing::error!(

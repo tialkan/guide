@@ -788,12 +788,8 @@ pub async fn renew_certificate(principal: &Principal, input: CertificateRenewReq
     guide_pki::parse_device_csr(&input.csr).map_err(|_| ApiErr::bad_request("invalid_csr"))?;
     let csr_fp = guide_pki::csr_fingerprint(&input.csr).map_err(|_| ApiErr::bad_request("invalid_csr"))?;
     let now = now_ms();
-    if let Some(cert_pem) = recent_renewal(&device, &csr_fp, now).await? {
-        return Ok(EnrollmentStatus {
-            state: EnrollmentState::Approved,
-            certificate_pem: Some(cert_pem),
-            chain_pem: Some(ca.chain_pem.clone()),
-        });
+    if let Some(renewal) = recent_renewal(&device, &csr_fp, now).await? {
+        return Ok(renewal);
     }
     super::pki_issuing::worth_renewing(&ca, &old).await?;
     let issued = tx(async |_| {
@@ -806,8 +802,8 @@ pub async fn renew_certificate(principal: &Principal, input: CertificateRenewReq
         let issued = super::pki_issuing::issue(&ca, &device, &input.csr).await?;
         db::query!("UPDATE devices SET cert_fingerprint = {issued.fingerprint} WHERE id = {device}").update().await?;
         db::query!(
-            "INSERT OR REPLACE INTO certificate_renewals (device_id, csr_fingerprint, cert_fingerprint, certificate_pem, issued_at)
-             VALUES ({device}, {csr_fp}, {issued.fingerprint}, {issued.cert_pem}, {now})"
+            "INSERT OR REPLACE INTO certificate_renewals (device_id, csr_fingerprint, cert_fingerprint, certificate_pem, chain_pem, issued_at)
+             VALUES ({device}, {csr_fp}, {issued.fingerprint}, {issued.cert_pem}, {ca.chain_pem}, {now})"
         )
         .insert()
         .await?;
@@ -831,17 +827,45 @@ pub async fn renew_certificate(principal: &Principal, input: CertificateRenewReq
     })
 }
 
-/// The certificate issued for (`device`, `csr_fp`) within the replay window, while it is still
-/// the device's current certificate (ADR 0008).
-async fn recent_renewal(device: &str, csr_fp: &str, now: i64) -> laravel::Result<Option<String>> {
+/// The answer to the renewal of (`device`, `csr_fp`) within the replay window, while its
+/// certificate is still the device's current one (ADR 0008): with the chain that signed it, since
+/// the issuing CA may have changed.
+async fn recent_renewal(device: &str, csr_fp: &str, now: i64) -> ApiResult<Option<EnrollmentStatus>> {
+    #[derive(db::FromRow)]
+    struct Row {
+        certificate_pem: String,
+        chain_pem: Option<String>,
+    }
     let since = now - guide_contracts::RENEWAL_REPLAY_WINDOW_SECS * 1000;
-    db::query!(
-        "SELECT r.certificate_pem FROM certificate_renewals r JOIN devices d ON d.id = r.device_id
+    let row = db::query!(
+        "SELECT r.certificate_pem, r.chain_pem FROM certificate_renewals r JOIN devices d ON d.id = r.device_id
          WHERE r.device_id = {device} AND r.csr_fingerprint = {csr_fp} AND r.issued_at > {since}
            AND d.status = 'ACTIVE' AND d.cert_fingerprint = r.cert_fingerprint"
     )
-    .scalar::<String>()
-    .await
+    .select_one_as::<Row>()
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let chain = match row.chain_pem {
+        Some(chain) => chain,
+        // Issued by an earlier version, minutes before the upgrade: the present CA's chain, if it
+        // signed the certificate. A certificate without its chain would only lock the device out.
+        None => {
+            let ca = super::pki_issuing::require()?;
+            let presented = format!("{}{}", row.certificate_pem, ca.chain_pem);
+            let signed = ca
+                .root_pem()
+                .and_then(|root| guide_pki::verify_client_chain(&root, &presented, &[]));
+            if signed.is_err() {
+                return Ok(None);
+            }
+            ca.chain_pem
+        }
+    };
+    Ok(Some(EnrollmentStatus {
+        state: EnrollmentState::Approved,
+        certificate_pem: Some(row.certificate_pem),
+        chain_pem: Some(chain),
+    }))
 }
 
 /// `POST /devices/certificate/recover` (ADR 0008): a device whose renewal response was lost
@@ -855,7 +879,6 @@ pub async fn recover_renewal(peer: &Peer, input: CertificateRecoverRequest) -> A
     }
     // Checking a signature is work: every request counts, not only the refused ones.
     poll_missed(peer.0.ip);
-    let ca = super::pki_issuing::require()?;
     let csr_fp = guide_pki::csr_fingerprint(&input.csr).map_err(|_| ApiErr::not_found())?;
     let device = input.device_id.to_string();
     let version = db::query!("SELECT current_key_version FROM devices WHERE id = {device} AND status = 'ACTIVE'")
@@ -869,7 +892,7 @@ pub async fn recover_renewal(peer: &Peer, input: CertificateRecoverRequest) -> A
         &input.signature,
     )
     .map_err(|_| ApiErr::not_found())?;
-    let cert_pem = recent_renewal(&device, &csr_fp, now_ms())
+    let renewal = recent_renewal(&device, &csr_fp, now_ms())
         .await?
         .ok_or(ApiErr::not_found())?;
     tx(async |_| {
@@ -877,11 +900,7 @@ pub async fn recover_renewal(peer: &Peer, input: CertificateRecoverRequest) -> A
         Ok(())
     })
     .await?;
-    Ok(EnrollmentStatus {
-        state: EnrollmentState::Approved,
-        certificate_pem: Some(cert_pem),
-        chain_pem: Some(ca.chain_pem.clone()),
-    })
+    Ok(renewal)
 }
 
 /// POST /devices/me/keys: the calling approved device publishes a new key version, proving

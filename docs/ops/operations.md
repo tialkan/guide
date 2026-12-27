@@ -28,13 +28,16 @@ günlüğe `system clock jumped` yazılır. İki durumda devreye girer:
 - Sunucu çalışırken sistem saati bir saatten fazla ileri ya da geri atlarsa. Başlangıçtan sonraki ilk 10 dakikadaki düzeltme olağan sayılır.
 - Sunucu, son gördüğü saatten bir saatten fazla geride başlarsa. Son görülen saat `/var/lib/guide/clock-last-seen` dosyasındadır.
 
-Sıra önemlidir: **önce saati düzeltin, sonra gerekiyorsa sunucuyu yeniden başlatın.** Yeniden başlatma o anki saati doğru kabul eder. Saat ilerideyken
-yeniden başlatırsanız süresi dolmamış içerik silinebilir.
+Aynı dosya sayesinde makine yeniden başlatılmadıkça sıçramayı yeni süreçler de görür: `guide-edge` servisini yeniden başlatmak bekçiyi kaldırmaz,
+elle çalıştırılan `guide:cleanup` da süreye göre hiçbir şey silmez, dosyanın adını yazar ve 1 ile çıkar.
 
-1. `timedatectl` ile saati ve NTP'yi düzeltin.
+**Önce saati düzeltin.** Makine yeniden başladıktan sonra ileride olan bir saat, uzun süre kapalı kalmış bir düğümden ayırt edilemez ve doğru kabul
+edilir; süresi dolmamış içerik silinebilir. Bu durumda günlüğe `the clock is ahead of the last time this node saw` uyarısı yazılır.
+
+1. `timedatectl` ile saati ve NTP'yi düzeltin. Saat yanlışken makineyi yeniden başlatmayın.
 2. Hazır ucuna yeniden bakın. Saat düzelince bekçi kendiliğinden kalkar.
-3. Hâlâ 503 ise ve saatin doğru olduğundan eminseniz `sudo systemctl restart guide-edge`.
-4. Yeniden başlatma da yetmiyorsa kayıtlı saat yanlıştır (saat bir süre ileride kalmıştır). Servisi durdurun, `/var/lib/guide/clock-last-seen` dosyasını silin, başlatın.
+3. Hâlâ 503 ise ve **saatin doğru olduğundan eminseniz** kayıtlı saat yanlıştır (ör. saat uzun süre yanlış kalmış, şimdi düzeltilmiştir):
+   `sudo rm /var/lib/guide/clock-last-seen`. Sunucu o anki saati doğru kabul eder; yeniden başlatma gerekmez.
 
 ### Başka bir makineden yoklama
 
@@ -73,7 +76,7 @@ kurumun e-posta ya da izleme komutu konabilir. Bildirimin kime gideceğine kurum
   `systemctl is-failed guide-disk-alarm.service` `failed` döner. 0.1.1 ve öncesinde alarm bu durumda susar.
 - Edge serbest alan `GUIDE_MIN_FREE_PERCENT` (varsayılan %10) altına inince yeni yüklemeleri 507 ile
   reddeder ve `/health/ready` 503 döner (T12: alan yetersizliği yerelde doğrulandı).
-- Yer açmak için önce süresi dolmuş kayıtlar temizlenir: `ge guide:cleanup`. Sonra yedekler
+- Yer açmak için önce süresi dolmuş kayıtlar temizlenir: `ge guide:cleanup` (saat şüpheliyken silmez, 1 ile çıkar: [saat bekçisi](#saat-bekçisi)). Sonra yedekler
   düğüm dışına taşınıp silinir: `/var/lib/guide/backups`.
 
 ## Bağlantı sınırları
@@ -111,6 +114,8 @@ Loglar dosya içeriği, parola, belirteç veya anahtar içermez ([data-inventory
 - 0.1.2 ve sonrasında `GUIDE_LDAP_USER_FILTER` girişte olduğu gibi eşitlemede de uygulanır. **Süzgecin ya da grubun dışında kalan hesap eşitlemede kapanır**,
   oturumları biter ve açık aktarımları düşer. Süzgeci değiştirmeden önce kimleri dışarıda bıraktığına dizinde bakın.
 - Dizine dönen kişinin hesabı sonraki eşitlemede açılır. Yöneticinin panelden kilitlediği hesap kilitli kalır.
+- Grubun bir üyesinin kimliği, adı ya da grubu okunamıyorsa (servis hesabının okuma izni eksik) o eşitlemede listede görünmeyen hesaplar **kapatılmaz**. Panel
+  "Bazı grup üyelerinin bilgisi okunamadı" der, `ldap` ölçümünde son hata `ldap_sync_incomplete` olur. İzni düzeltip yeniden eşitleyin. Dizinde kapalı görünen hesap yine kapanır.
 - Aynı anda tek eşitleme çalışır. Süren varken ikinci istek 409 `ldap_sync_running` alır; bitmesini bekleyin.
 
 ## Yönetici parolası
@@ -150,6 +155,7 @@ yazar; 7 günden sonra her gün yazar. Yönetici sertifikasının bitişi yalnı
   sunucuda değil istemcide başlar, bu yüzden 0.1.1 sunucusuyla da çalışır. Yanıt yolda kaybolursa sonraki girişte tamamlanır.
 - **Süresi biten cihaz** hiçbir sürümde kendiliğinden dönemez. Panelden yeni kayıt kodu verilir, cihaz
   yeniden kaydolur ve parmak izi karşılaştırılarak onaylanır. Komut satırında: `guide enroll --reenroll --code …`.
+  Süre açık bir bağlantı sürerken dolarsa sunucu isteği 401 `certificate_expired` ile reddeder ve bağlantıyı kapatır.
 
 0.1.1 kullanan kurum her cihazın onay tarihini not eder ve 90 gün dolmadan istemcileri yükseltir.
 
@@ -291,6 +297,7 @@ kapanışıyla** arşivler: önce `audit.period.close` olayı ve bir kontrol nok
 `/var/lib/guide/audit-archive/period-<ilk>-<son>.jsonl` dosyasına `fsync` ile yazılır, dönem kaydı
 (son seq, son özet, arşiv SHA-256) denetim anahtarıyla imzalanır ve ancak ondan sonra satırlar
 silinir. Kalan zincir dönemin son özetine bağlanır; `audit:verify` bunu `archivedTo` alanıyla
-gösterir. Arşiv dosyaları da düğüm dışına (ör. `/mnt/guide-audit/archive/`) kopyalanmalıdır.
+gösterir. Satırları doğrulamadan geçmeyen dönem **kapatılmaz**: günlüğe `audit period not closed` yazılır ve `audit:verify`
+sorunu göstermeye devam eder. Aynı adda farklı bir arşiv varsa (ör. geri yüklemeden sonra) `onceki-<zaman>-period-…` adıyla saklanır. Arşiv dosyaları da düğüm dışına (ör. `/mnt/guide-audit/archive/`) kopyalanmalıdır.
 `ops/backup.sh` onları yedek anahtarıyla şifreli paketler (`backup-restore.md`).
 Süreler ve gerekçe: `docs/security/retention.md`.

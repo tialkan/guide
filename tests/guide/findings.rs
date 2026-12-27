@@ -885,7 +885,8 @@ async fn a_v0_1_1_database_migrates_with_its_data(app: Application) {
         DROP INDEX messages_sender_pending; DROP INDEX refresh_tokens_session;
         DROP INDEX disposal_records_created; DROP INDEX receipts_received; DROP TABLE purge_counts;
         ALTER TABLE users DROP COLUMN disabled_by; ALTER TABLE users DROP COLUMN admin_cert_not_after;
-        ALTER TABLE device_certificates DROP COLUMN issuer_fingerprint; ALTER TABLE login_failures DROP COLUMN refused;
+        ALTER TABLE device_certificates DROP COLUMN issuer_fingerprint;
+        ALTER TABLE certificate_renewals DROP COLUMN chain_pem; ALTER TABLE login_failures DROP COLUMN refused;
         DELETE FROM migrations WHERE migration LIKE '2026_12_28_%';
         UPDATE settings SET disposal_retention_days = 1095;
         INSERT INTO login_failures (username, source_hash, failures, locked_until, updated_at) VALUES ('alice', 'eski', 5, 1, 1);
@@ -913,4 +914,122 @@ async fn a_v0_1_1_database_migrates_with_its_data(app: Application) {
         (1096, 1, 1, 0)
     );
     alice.client.get("/api/v1/transfers").await.expect(200);
+}
+
+async fn count(sql: &'static str) -> i64 {
+    laravel::db::default_connection()
+        .unwrap()
+        .query(sql)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Closing a period takes its rows out of every later verification, so a period that would not pass
+/// one now stays open, and stays reported.
+#[laravel::test(app = node)]
+async fn a_corrupt_period_is_not_closed(app: Application) {
+    let _world = World::new(&app).await;
+    append_events(10).await;
+    app::services::audit::checkpoint().await.unwrap();
+    append_events(2).await;
+    let good = app::services::audit::verify(None).await.unwrap();
+    assert!(good.ok(), "{:?}", good.problems);
+    laravel::db::query!("DROP TRIGGER audit_events_no_update")
+        .statement()
+        .await
+        .unwrap();
+    laravel::db::query!("CREATE TABLE intact AS SELECT * FROM audit_events")
+        .statement()
+        .await
+        .unwrap();
+    let cutoff = app::services::support::now_ms() + 2 * DAY_MS;
+    let refused = async |problem: &str| {
+        let before = count("SELECT COUNT(*) FROM audit_events").await;
+        assert_eq!(app::services::audit::close_period(cutoff).await.unwrap(), None);
+        assert_eq!(count("SELECT COUNT(*) FROM audit_periods").await, 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM audit_events").await,
+            before,
+            "no row goes, no event per attempt"
+        );
+        let report = app::services::audit::verify(None).await.unwrap();
+        assert!(
+            report.problems.iter().any(|p| p.contains(problem)),
+            "{:?}",
+            report.problems
+        );
+    };
+
+    // One body changed.
+    laravel::db::query!("UPDATE audit_events SET event = replace(event, '\"ok\"', '\"denied\"') WHERE seq = 5")
+        .update()
+        .await
+        .unwrap();
+    refused("seq 5: event modified").await;
+
+    // Every hash after the change computed anew: only the signed checkpoint still knows.
+    let rows = laravel::db::query!("SELECT seq, event FROM audit_events ORDER BY seq")
+        .select()
+        .await
+        .unwrap();
+    let mut prev = [0u8; 32];
+    for row in rows {
+        let (seq, event): (i64, String) = (row.try_get("seq").unwrap(), row.try_get("event").unwrap());
+        let next = guide_crypto::audit_next_hash(&prev, &serde_json::from_str(&event).unwrap()).unwrap();
+        let (before, hash) = (guide_crypto::b64(&prev), guide_crypto::b64(&next));
+        laravel::db::query!("UPDATE audit_events SET prev_hash = {before}, hash = {hash} WHERE seq = {seq}")
+            .update()
+            .await
+            .unwrap();
+        prev = next;
+    }
+    refused("head hash differs").await;
+
+    // Put right again, the period closes.
+    laravel::db::query!(
+        "UPDATE audit_events SET (event, prev_hash, hash) = (SELECT event, prev_hash, hash FROM intact WHERE intact.seq = audit_events.seq)"
+    )
+    .update()
+    .await
+    .unwrap();
+    assert!(app::services::audit::close_period(cutoff).await.unwrap().is_some());
+    let report = app::services::audit::verify(None).await.unwrap();
+    assert!(report.ok(), "{:?}", report.problems);
+}
+
+/// Another process may be closing the same period, and after a restore the archive may hold a file
+/// of the same name from the other history: neither is written over.
+#[laravel::test(app = node)]
+async fn an_archive_file_is_never_written_over(app: Application) {
+    let _world = World::new(&app).await;
+    append_events(10).await;
+    let archive = app::services::support::data_dir().join("audit-archive");
+    let last = count("SELECT COUNT(*) FROM audit_events").await;
+    let file = archive.join(format!("period-{:012}-{last:012}.jsonl", 1));
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(&file, "öteki geçmiş").unwrap();
+    let cutoff = app::services::support::now_ms() + 2 * DAY_MS;
+    let other = std::fs::File::create(app::services::support::data_dir().join("audit-archive.lock")).unwrap();
+    other.lock().unwrap();
+    let closed = app::services::audit::close_period(cutoff).await.unwrap();
+    assert_eq!(closed, None, "another process is at it");
+    assert_eq!(count("SELECT COUNT(*) FROM audit_events").await, last);
+    drop(other);
+    let closed = app::services::audit::close_period(cutoff).await.unwrap();
+    assert_eq!(closed, Some((1, last)));
+    let digest = laravel::db::query!("SELECT archive_sha256 FROM audit_periods")
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        app::services::support::sha256_b64(&std::fs::read(&file).unwrap()),
+        digest
+    );
+    let kept = std::fs::read_dir(&archive)
+        .unwrap()
+        .any(|e| std::fs::read(e.unwrap().path()).unwrap() == "öteki geçmiş".as_bytes());
+    assert!(kept, "the other file is kept under another name");
 }
