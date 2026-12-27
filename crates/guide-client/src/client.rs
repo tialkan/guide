@@ -209,7 +209,15 @@ impl Drop for LeaseRenewal {
 struct HeldLease {
     lease: Arc<Mutex<LeaseView>>,
     lost: Arc<AtomicBool>,
-    _renew: LeaseRenewal,
+    renew: LeaseRenewal,
+}
+
+impl HeldLease {
+    /// Stop renewing. No renewal is under way afterwards, so the edge can let the permit run out.
+    async fn stop(&mut self) {
+        self.renew.0.abort();
+        let _ = (&mut self.renew.0).await;
+    }
 }
 
 /// One driver per outgoing transfer in this process, by spool directory: a send, `resume` and
@@ -1830,8 +1838,8 @@ impl Guide {
                         progress,
                     )
                     .await;
-                    // A gap longer than the permit: ask for a new one and go on behind the chunks
-                    // that are already here.
+                    // A short gap leaves the permit as it is. After a longer one, ask for a new
+                    // permit. Either way go on behind the chunks that are already here.
                     let cut = |e: &ClientError| {
                         held.lost.load(Ordering::SeqCst)
                             || e.is_api_code("lease_lost")
@@ -1841,6 +1849,11 @@ impl Guide {
                     match r {
                         Err(e) if again < LEASE_RETRIES && !matches!(e, ClientError::Crypto(_)) && cut(&e) => {
                             again += 1;
+                            if matches!(e, ClientError::Network(_)) && !held.lost.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            // The edge gives no second permit while this one is being renewed.
+                            held.stop().await;
                             match self.lease_again(id, me).await {
                                 Ok(l) => held = self.hold_lease(id, kind, l),
                                 // Closed in the meantime.
@@ -2201,7 +2214,7 @@ impl Guide {
         let lease = Arc::new(Mutex::new(lease));
         let lost = Arc::new(AtomicBool::new(false));
         HeldLease {
-            _renew: self.spawn_lease_renewal(id, kind, lease.clone(), lost.clone()),
+            renew: self.spawn_lease_renewal(id, kind, lease.clone(), lost.clone()),
             lease,
             lost,
         }

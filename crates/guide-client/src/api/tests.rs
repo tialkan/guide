@@ -36,7 +36,9 @@ pub(crate) fn json(status: u16, body: impl serde::Serialize) -> String {
 
 /// A TLS server that answers every request (`METHOD /path`, body) with what `reply` returns.
 /// Gives its address and the certificate to trust.
-pub(crate) async fn serve(reply: impl Fn(&str, &str) -> String + Send + 'static) -> (String, String) {
+pub(crate) async fn serve<R: Into<Vec<u8>> + Send>(
+    reply: impl Fn(&str, &str) -> R + Send + 'static,
+) -> (String, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
@@ -82,7 +84,8 @@ pub(crate) async fn serve(reply: impl Fn(&str, &str) -> String + Send + 'static)
                 }
             };
             if let Some((line, body)) = request {
-                let _ = s.write_all(reply(&line, &body).as_bytes()).await;
+                let answer: Vec<u8> = reply(&line, &body).into();
+                let _ = s.write_all(&answer).await;
                 let _ = s.shutdown().await;
             }
         }

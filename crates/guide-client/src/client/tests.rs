@@ -9,6 +9,9 @@ use crate::api::tests::{json as answer, serve};
 use crate::keystore::mem::MemKeyStore;
 use crate::tests::{Fixture, key, seal_fixture};
 
+/// Looks at a request (`METHOD /path`, body) before the script does. What it returns is sent as it
+/// is; an empty answer cuts the connection.
+type React = Box<dyn FnMut(&str, &str) -> Option<Vec<u8>> + Send>;
 type Answers = Arc<Shared<Vec<(String, u16, Value)>>>;
 
 /// A signed-in recipient of the fixture's file.
@@ -17,6 +20,7 @@ struct Edge {
     id: Uuid,
     /// `(start of "METHOD /path", status, body)`; the last match counts.
     answers: Answers,
+    react: Arc<Shared<Option<React>>>,
     seen: Arc<Shared<Vec<String>>>,
     guide: Guide,
 }
@@ -31,13 +35,18 @@ impl Edge {
         let id = f.env.body.header.transfer_id;
         let answers = Answers::default();
         let seen: Arc<Shared<Vec<String>>> = Default::default();
-        let (a, s) = (answers.clone(), seen.clone());
-        let (url, ca) = serve(move |line, _| {
+        let react: Arc<Shared<Option<React>>> = Default::default();
+        let (a, s, r) = (answers.clone(), seen.clone(), react.clone());
+        let (url, ca) = serve(move |line, body| {
             s.lock().unwrap().push(line.to_owned());
+            if let Some(own) = r.lock().unwrap().as_mut().and_then(|f| f(line, body)) {
+                return own;
+            }
             match a.lock().unwrap().iter().rfind(|(l, ..)| line.starts_with(l)) {
                 Some((_, status, body)) => answer(*status, body),
                 None => answer(404, json!({"code": "not_found", "requestId": "r", "retryable": false})),
             }
+            .into_bytes()
         })
         .await;
         let ca_path = f.root.join("ca.pem");
@@ -56,6 +65,7 @@ impl Edge {
         let e = Self {
             id,
             answers,
+            react,
             seen,
             guide,
             f,
@@ -78,6 +88,10 @@ impl Edge {
 
     fn on(&self, line: &str, status: u16, body: Value) {
         self.answers.lock().unwrap().push((line.into(), status, body));
+    }
+
+    fn react(&self, f: impl FnMut(&str, &str) -> Option<Vec<u8>> + Send + 'static) {
+        *self.react.lock().unwrap() = Some(Box::new(f));
     }
 
     fn view(&self) -> TransferView {
@@ -766,4 +780,63 @@ async fn a_direct_chat_without_a_device_of_the_other_person_takes_nothing() {
         "{:?}",
         e.seen
     );
+}
+
+/// An edge that gives one download permit at a time, takes it back six seconds after the last
+/// renewal, and answers the first request for a chunk with `first`.
+fn one_permit(e: &Edge, first: Vec<u8>) {
+    let (chunk, mut first) = (spool::read_chunk(&e.f.spool, &e.f.env, 1).unwrap(), Some(first));
+    let mut held: Option<(String, std::time::Instant)> = None;
+    e.react(move |line, body| {
+        if line.contains("/chunks/") {
+            let whole = || {
+                let head = format!(
+                    "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    chunk.len()
+                );
+                [head.as_bytes(), &chunk].concat()
+            };
+            return Some(first.take().unwrap_or_else(whole));
+        }
+        if !line.ends_with("/lease") {
+            return None;
+        }
+        let body: Value = serde_json::from_str(body).unwrap();
+        let asked = body["leaseId"].as_str().map(str::to_owned);
+        let taken = held.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(6));
+        if taken.is_some_and(|(id, _)| asked.as_ref() != Some(id)) {
+            let no = json!({"code": "lease_held", "requestId": "r", "retryable": false});
+            return Some(answer(409, no).into_bytes());
+        }
+        let id = asked.unwrap_or_else(|| Uuid::new_v4().to_string());
+        held = Some((id.clone(), std::time::Instant::now()));
+        let l = json!({"leaseId": id, "kind": "download", "expiresAt": "2099-01-01T00:00:00Z", "version": 6});
+        Some(answer(200, l).into_bytes())
+    });
+}
+
+fn permits_asked(e: &Edge) -> usize {
+    let line = format!("POST /transfers/{}/lease", e.id);
+    e.seen.lock().unwrap().iter().filter(|l| **l == line).count()
+}
+
+/// The edge no longer accepts the permit for a chunk; until it ends, no other one is given.
+#[tokio::test]
+async fn a_new_permit_does_not_wait_for_the_renewals_of_the_old_one() {
+    let e = Edge::new().await;
+    let lost = json!({"code": "lease_lost", "requestId": "r", "retryable": false});
+    one_permit(&e, answer(409, lost).into_bytes());
+    let o = e.guide.receive(e.id, &e.f.dest).await.unwrap();
+    assert_eq!(std::fs::metadata(o.path).unwrap().len(), 300_000);
+}
+
+#[tokio::test]
+async fn a_cut_connection_goes_on_with_the_permit_that_still_runs() {
+    let mut e = Edge::new().await;
+    Arc::get_mut(&mut e.guide.api).unwrap().try_once();
+    one_permit(&e, vec![]);
+    let started = std::time::Instant::now();
+    e.guide.receive(e.id, &e.f.dest).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(permits_asked(&e), 1);
 }
