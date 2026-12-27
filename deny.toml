@@ -19,10 +19,10 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant zbus 6 ile birleşti; bakımsız, bilinen açığı yok" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names zbus 6 ile birleşti; bakımsız, bilinen açığı yok" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive zbus 6 ile birleşti; bakımsız, bilinen açığı yok" },
-  # Düzeltme yalnız zbus 6.9.0'da (26.12.2026). keyring 3.6 zbus 4'e, ekran okuyucu kitaplığı accesskit_unix
-  # 0.24 zbus 5'e bağlı ve 28.12.2026'da ikincisinin zbus 6 kullanan sürümü yok. 31.01.2027'de yeniden
-  # bakılır: accesskit geçtiyse anahtar deposu da zbus 6'ya taşınır, bu satır silinir.
-  { id = "RUSTSEC-2026-0724", reason = "yalnız Linux masaüstü; aynı oturumdaki bir program GUIDE'ın oturum veri yolu bağlantısını kesebilir. Veri sızmaz, anahtar deposuna erişim uygulama yeniden açılınca döner. Sunucu zbus kullanmaz" },
+  # Düzeltme yalnız zbus 6.9.0'da (26.12.2026). İki yoldan gelir: keyring 3.6 zbus 4'ü, ekran okuyucu
+  # kitaplığı accesskit_unix 0.24 zbus 5'i getirir. Anahtar deposu keyring 4 ve zbus 6'ya ayrıca
+  # taşınabilir; accesskit'in zbus 6 kullanan sürümü 28.12.2026'da yoktu. 31.01.2027'de yeniden bakılır.
+  { id = "RUSTSEC-2026-0724", reason = "yalnız Linux'taki masaüstü uygulaması ve komut satırı istemcisi; oturum veri yoluna ileti gönderebilen bir program bağlantıyı kesebilir (hizmet engelleme), veri sızdırmaz. Sunucu paketinde zbus yoktur" },
   # Yalnız derleme sırasında, uniffi bağlayıcı üretecinde çalışır; pakete girmez.
   { id = "RUSTSEC-2026-0374", reason = "basic-toml bakımsız; askama_derive derlemede kullanıyor" },
 ]
