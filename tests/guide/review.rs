@@ -123,6 +123,7 @@ async fn the_chain_state_is_reused_while_new_events_arrive(app: Application) {
         assert_eq!(response.json()["chain"]["ok"], true);
         response.json()["chain"]["events"].as_i64().unwrap()
     };
+    audit::verify_cached().await.unwrap();
     let first = events().await;
     append("test.event").await;
     assert_eq!(events().await, first, "no second full verification within a minute");

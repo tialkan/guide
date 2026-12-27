@@ -92,6 +92,10 @@ pub async fn sweep() -> ApiResult<CleanupReport> {
             retention_done();
         }
     }
+    if clock_ok {
+        crate::services::auth::report_ended_locks().await?;
+        crate::services::health::check_expiries().await?;
+    }
     maybe_checkpoint().await?;
     clock::record();
     LAST_RUN.lock().unwrap().insert(data_dir(), now_ms());
