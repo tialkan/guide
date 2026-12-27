@@ -41,6 +41,8 @@ clap = { version = "4", features = ["derive"] }
 rpassword = "7"
 aes-gcm = "0.11"
 getrandom = "0.4"
+# Already in the tree through `url`; the names of received files are stored in NFC.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # P2P engine (see docs/desktop/p2p.md for the choice and size impact).
 webrtc = { version = "0.14", optional = true }
 bytes = "1"

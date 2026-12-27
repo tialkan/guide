@@ -114,6 +114,8 @@ async fn bounded<T>(f: impl std::future::Future<Output = T>) -> Option<T> {
 }
 
 /// Interface names of tunnels and overlays (VPN, WireGuard, Tailscale, ZeroTier, PPP, IPsec).
+/// An interface without a name cannot be judged and counts as one. The ICE library names none on
+/// Windows, so nothing is gathered there and transfers go over the edge (ADR 0009).
 pub fn is_tunnel_interface(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "utun",
@@ -136,7 +138,7 @@ pub fn is_tunnel_interface(name: &str) -> bool {
         "nebula",
     ];
     let n = name.to_ascii_lowercase();
-    PREFIXES.iter().any(|p| n.starts_with(p))
+    n.trim().is_empty() || PREFIXES.iter().any(|p| n.starts_with(p))
 }
 
 /// Local / private address (RFC1918, ULA fc00::/7, link-local, loopback if allowed).
@@ -1164,6 +1166,9 @@ mod tunnel_filter_tests {
             "gif0",
             "proton0",
             "ipv6leakintrf0",
+            // What webrtc-util reports for every interface on Windows.
+            "",
+            " ",
         ] {
             assert!(super::is_tunnel_interface(t), "{t}");
         }
@@ -1179,6 +1184,90 @@ mod tunnel_filter_tests {
             "Wi-Fi",
         ] {
             assert!(!super::is_tunnel_interface(l), "{l}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod parser_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    const T: Uuid = Uuid::from_u128(7);
+
+    proptest! {
+        /// Any bytes: an error or a frame that encodes to the same bytes, never a panic.
+        #[test]
+        fn a_decoded_frame_is_exactly_its_bytes(
+            head in proptest::collection::vec(any::<u8>(), 0..80),
+            version in prop_oneof![Just(FRAME_VERSION), any::<u8>()],
+            ty in 0u8..6,
+        ) {
+            let mut b = head;
+            if b.len() > 1 {
+                (b[0], b[1]) = (version, ty);
+            }
+            let b = Bytes::from(b);
+            if let Ok(f) = Frame::decode(&b) {
+                prop_assert_eq!(f.encode(), b);
+            }
+        }
+
+        /// Frames as a hostile sender may cut, repeat and mislabel them: whatever comes out is a
+        /// chunk of the right length in the right order, and nothing else is kept in memory.
+        #[test]
+        fn only_whole_chunks_in_order_come_out(
+            size in 1u64..200,
+            frames in proptest::collection::vec(
+                (0u64..4, prop_oneof![Just(None), any::<u32>().prop_map(Some)], any::<bool>(), 0usize..220),
+                0..60,
+            ),
+        ) {
+            let want = sealed_len(size, 1);
+            let mut r = Reassembler::new(T, size, 1, 1);
+            let mut sent = vec![];
+            let mut done = 0;
+            for (index, offset, right_total, len) in frames {
+                let data = Bytes::from(vec![len as u8; len]);
+                let f = Frame {
+                    ty: FrameType::Data,
+                    transfer_id: T,
+                    chunk_index: index,
+                    offset: offset.unwrap_or(sent.len() as u32),
+                    total_len: if right_total { want as u32 } else { len as u32 },
+                    data: data.clone(),
+                };
+                match r.push(&f) {
+                    Ok(out) => {
+                        prop_assert_eq!(index, 1);
+                        sent.extend_from_slice(&data);
+                        prop_assert!(sent.len() <= want);
+                        if let Some((i, chunk)) = out {
+                            done += 1;
+                            prop_assert_eq!((i, chunk.len()), (1, want));
+                            prop_assert_eq!(&chunk, &sent);
+                            sent.clear();
+                        }
+                    }
+                    Err(_) => prop_assert_eq!(&r.buf, &sent, "a refused frame changes nothing"),
+                }
+            }
+            prop_assert!(done <= 1);
+        }
+
+        /// The honest way through both parsers, for any chunk size and any first chunk.
+        #[test]
+        fn a_sent_chunk_arrives_whole(size in 1u64..3_000_000, pick in any::<u64>()) {
+            let n = guide_contracts::chunk_count(size);
+            let i = pick % n + 1;
+            let sealed = vec![0x5a; sealed_len(size, i)];
+            let mut r = Reassembler::new(T, size, n, i);
+            let mut out = None;
+            for b in chunk_frames(T, i, &sealed) {
+                prop_assert!(out.is_none());
+                out = r.push(&Frame::decode(&b).unwrap()).unwrap();
+            }
+            prop_assert_eq!(out, Some((i, sealed)));
         }
     }
 }

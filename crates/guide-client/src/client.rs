@@ -147,6 +147,8 @@ pub struct ReceiveOutcome {
     pub status: &'static str,
     /// How the sender's key compared with the trust store. `None`: saved by an earlier run.
     pub sender_trust: Option<SenderTrust>,
+    /// Something the user should know although the file is saved ([`publish::UNMARKED`]).
+    pub warning: Option<&'static str>,
 }
 
 /// Result of [`Guide::share_file_in_conversation`].
@@ -1659,6 +1661,9 @@ impl Guide {
     /// A published file is never touched.
     fn forget_receive(&self, journal: &mut Journal, id: Uuid) -> Result<()> {
         if let Some(e) = journal.entries.remove(&id) {
+            if e.stage == Stage::Verified {
+                settle_copy(&e);
+            }
             if let Some(tmp) = &e.temp_path {
                 let _ = std::fs::remove_file(tmp);
             }
@@ -1699,7 +1704,7 @@ impl Guide {
         };
         // Only now: a closed transfer is cleaned up even when the folder is gone, and an open one
         // keeps its progress until the folder is back.
-        let dest = publish::check_dest_dir(dest_dir)?;
+        let publish::Dest { dir: dest, copies } = publish::check_dest_dir(dest_dir)?;
         let h = &env.body.header;
         if h.protocol != PROTOCOL_VERSION {
             return Err(ClientError::UnsupportedVersion);
@@ -1734,7 +1739,7 @@ impl Guide {
             }
             r => r?,
         };
-        crate::fsutil::ensure_space(&dest, v.size_bytes)?;
+        crate::fsutil::ensure_space(&dest, v.size_bytes * if copies { 2 } else { 1 })?;
         let sidecar = self.recv_sidecar(id);
         let have = std::fs::metadata(sidecar.join(recv::SIDECAR_SEALED))
             .map(|m| m.len())
@@ -1885,13 +1890,15 @@ impl Guide {
                 return Err(e);
             }
         };
+        // From here on the file is known by the name it is saved under.
+        let name = publish::saved_name(&manifest.file_name)?;
         let _ = self.record_transfer(TransferMeta {
             peer_device_id: Some(h.sender_device_id),
             size_bytes: Some(v.size_bytes),
-            ..TransferMeta::new(id, LocalDirection::In, manifest.file_name.clone(), now_rfc3339())
+            ..TransferMeta::new(id, LocalDirection::In, name.clone(), now_rfc3339())
         });
         entry.stage = Stage::Verified;
-        entry.file_name = Some(manifest.file_name.clone());
+        entry.file_name = Some(name);
         entry.temp_path = Some(tmp.clone());
         entry.file_hash = Some(manifest.file_hash.clone());
         journal.put(entry.clone())?;
@@ -1920,13 +1927,22 @@ impl Guide {
             .file_name
             .clone()
             .ok_or_else(|| ClientError::State("dosya adı yok".into()))?;
-        let final_path = match publish::find_published(
-            &tmp,
-            entry.temp_identity,
-            Some(entry.size_bytes),
-            &entry.dest_dir,
-            &name,
-        ) {
+        // A path at this stage: a copy that was being written when the last run ended.
+        let copy = settle_copy(&entry);
+        if copy.is_none() && entry.final_path.take().is_some() {
+            entry.temp_identity = None;
+        }
+        let mut marked = true;
+        let found = copy.or_else(|| {
+            publish::find_published(
+                &tmp,
+                entry.temp_identity,
+                Some(entry.size_bytes),
+                &entry.dest_dir,
+                &name,
+            )
+        });
+        let final_path = match found {
             Some(p) => p,
             None => {
                 // Re-check authorization/TTL right before publishing.
@@ -1939,7 +1955,14 @@ impl Guide {
                     entry.temp_identity = publish::identity(&tmp);
                     journal.put(entry.clone())?;
                 }
-                publish::publish_no_clobber(&tmp, &entry.dest_dir, &name)?
+                let dir = entry.dest_dir.clone();
+                let done = publish::publish(&tmp, &dir, &name, &mut |path, identity| {
+                    entry.final_path = Some(path.to_owned());
+                    entry.temp_identity = identity;
+                    journal.put(entry.clone())
+                })?;
+                marked = done.marked;
+                done.path
             }
         };
         entry.final_path = Some(final_path.clone());
@@ -1951,7 +1974,9 @@ impl Guide {
             transfer_id: id,
             path: final_path.clone(),
         });
-        self.send_receipt(journal, entry, Some(trust)).await
+        let mut out = self.send_receipt(journal, entry, Some(trust)).await?;
+        out.warning = (!marked).then_some(publish::UNMARKED);
+        Ok(out)
     }
 
     async fn send_receipt(
@@ -1978,6 +2003,7 @@ impl Guide {
                     receipt_sent: true,
                     status: entry.status_text(),
                     sender_trust,
+                    warning: None,
                 })
             }
             Err(e) => {
@@ -1996,6 +2022,7 @@ impl Guide {
                     receipt_sent: false,
                     status: entry.status_text(),
                     sender_trust,
+                    warning: None,
                 })
             }
         }
@@ -2032,6 +2059,7 @@ impl Guide {
                     receipt_sent: true,
                     status: entry.status_text(),
                     sender_trust: None,
+                    warning: None,
                 }))
             }
             Stage::Verified => {
@@ -2472,6 +2500,13 @@ fn recall(e: &mut JournalEntry, meta: Option<&TransferMeta>) {
     if let Some(dir) = m.saved_path.as_deref().and_then(Path::parent) {
         e.dest_dir = dir.to_owned();
     }
+}
+
+/// The unfinished copy a journal entry names, if any ([`publish::settle_copy`]).
+fn settle_copy(e: &JournalEntry) -> Option<PathBuf> {
+    let hash = e.file_hash.as_deref().unwrap_or_default();
+    let tmp = e.temp_path.as_deref().unwrap_or(Path::new(""));
+    publish::settle_copy(e.final_path.as_deref()?, e.temp_identity, tmp, e.size_bytes, hash)
 }
 
 /// True if the spool carries a `sealing.pid` of a live process.

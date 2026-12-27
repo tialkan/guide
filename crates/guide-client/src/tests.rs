@@ -415,6 +415,52 @@ impl ChunkSource for FlakySource {
     }
 }
 
+/// Replaying what was already downloaded reads no network, but other tasks (the WebSocket) still
+/// get their turn after every chunk.
+#[tokio::test(flavor = "current_thread")]
+async fn replaying_a_long_prefix_lets_other_tasks_run() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let n = 5;
+    let (f, _) = seal_fixture(CHUNK_SIZE as usize * n, "uzun.bin");
+    let side = f.root.join("side");
+    std::fs::create_dir(&side).unwrap();
+    let sealed: Vec<u8> = (1..=n as u64)
+        .flat_map(|i| std::fs::read(spool::chunk_path(&f.spool, i)).unwrap())
+        .collect();
+    std::fs::write(side.join(recv::SIDECAR_SEALED), sealed).unwrap();
+    std::fs::write(side.join(recv::SIDECAR_TAG), &f.env.envelope_hash).unwrap();
+    let turns = Arc::new(AtomicU64::new(0));
+    let t = turns.clone();
+    let other = tokio::spawn(async move {
+        loop {
+            t.fetch_add(1, SeqCst);
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut seen = vec![];
+    let mut src = SpoolSource {
+        dir: f.spool.clone(),
+        corrupt: None,
+    };
+    let o = recv::open_verify_resumable(
+        &f.env,
+        &key("sender").sign_public_b64(),
+        &key("recipient"),
+        f.rdev,
+        &mut src,
+        &f.dest,
+        Some(&side),
+        |_, _| seen.push(turns.load(SeqCst)),
+    )
+    .await
+    .unwrap();
+    other.abort();
+    assert_eq!(o.replayed, n as u64);
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    std::fs::remove_dir_all(&f.root).unwrap();
+}
+
 #[tokio::test]
 async fn interrupted_download_resumes_without_refetching_verified_chunks() {
     let mib = CHUNK_SIZE as usize;

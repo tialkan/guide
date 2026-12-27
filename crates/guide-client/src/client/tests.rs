@@ -23,7 +23,11 @@ struct Edge {
 
 impl Edge {
     async fn new() -> Self {
-        let (f, _) = seal_fixture(300_000, "maaş-bordrosu.pdf");
+        Self::with_file(300_000, "maaş-bordrosu.pdf").await
+    }
+
+    async fn with_file(size: usize, name: &str) -> Self {
+        let (f, _) = seal_fixture(size, name);
         let id = f.env.body.header.transfer_id;
         let answers = Answers::default();
         let seen: Arc<Shared<Vec<String>>> = Default::default();
@@ -336,6 +340,59 @@ async fn the_journal_forgets_the_name_of_a_delivered_file() {
     assert_eq!(l[0].dest_dir, e.f.dest);
     assert_eq!(l[0].file_name.as_deref(), Some("maaş-bordrosu.pdf"));
     assert_eq!(l[0].file_hash, Some("ab".repeat(32)));
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn a_received_file_is_listed_under_the_name_it_is_saved_as() {
+    let signed = format!(".Fatura.pdf{}.exe", " ".repeat(80));
+    let e = Edge::with_file(0, &signed).await;
+    e.on(
+        &format!("POST /transfers/{}/lease", e.id),
+        200,
+        json!({"leaseId": Uuid::new_v4(), "kind": "download", "expiresAt": "2099-01-01T00:00:00Z", "version": 6}),
+    );
+    let o = e.guide.receive(e.id, &e.f.dest).await.unwrap();
+    assert!(!o.receipt_sent);
+    assert_eq!(names_in(&e.f.dest), ["_Fatura.pdf .exe"]);
+    assert_eq!(
+        e.guide.local_state().unwrap().transfers[&e.id].file_name,
+        "_Fatura.pdf .exe"
+    );
+}
+
+/// Where neither links nor renames work the file is copied. A crash in the middle leaves half a
+/// file under the final name.
+#[tokio::test]
+async fn a_copy_cut_short_is_replaced_by_the_whole_file() {
+    let e = Edge::new().await;
+    let whole = std::fs::read(e.f.root.join("src.bin")).unwrap();
+    let hash = guide_crypto::sha256_b64(&whole);
+    let (tmp, half) = (e.f.dest.join(".guide-x.part"), e.f.dest.join("maaş-bordrosu.pdf"));
+    std::fs::write(&tmp, &whole).unwrap();
+    std::fs::write(&half, &whole[..1000]).unwrap();
+    let mut j = e.guide.journal().unwrap();
+    j.put(JournalEntry {
+        file_name: Some("maaş-bordrosu.pdf".into()),
+        temp_path: Some(tmp),
+        final_path: Some(half.clone()),
+        temp_identity: publish::identity(&half),
+        file_hash: Some(hash),
+        ..e.entry(Stage::Verified)
+    })
+    .unwrap();
+    let o = e.guide.resume_receive(e.id).await.unwrap().unwrap();
+    assert_eq!(o.path, half);
+    assert_eq!(names_in(&e.f.dest), ["maaş-bordrosu.pdf"]);
+    assert_eq!(std::fs::read(&half).unwrap(), whole);
 }
 
 #[tokio::test]

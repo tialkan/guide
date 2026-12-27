@@ -641,14 +641,15 @@ async fn run(cli: Cli) -> Result<(), ClientError> {
             };
             let unconfirmed = o.sender_trust == Some(SenderTrust::New);
             out.emit(
-                json!({"transferId": o.transfer_id, "path": o.path, "receiptSent": o.receipt_sent, "status": o.status, "senderTrust": o.sender_trust}),
+                json!({"transferId": o.transfer_id, "path": o.path, "receiptSent": o.receipt_sent, "status": o.status, "senderTrust": o.sender_trust, "warning": o.warning}),
                 || {
+                    let warning = o.warning.map(|w| format!("\nUYARI: {w}")).unwrap_or_default();
                     let note = if unconfirmed {
                         "\nBu gönderenin parmak izi henüz onaylanmadı."
                     } else {
                         ""
                     };
-                    format!("{}: {}{note}", o.status, o.path.display())
+                    format!("{}: {}{note}{warning}", o.status, o.path.display())
                 },
             );
         }
