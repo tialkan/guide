@@ -92,6 +92,10 @@ pub async fn index(Query(filter): Query<UserFilter>, request: Request) -> larave
         Ok(users) => users,
         Err(_) => return Ok(view("panel::admin.users", data! { section => "users", failed => true }).into_response()),
     };
+    // Closed by the directory sync: such an account opens again by itself when the person returns.
+    let by_directory = db::query!("SELECT id FROM users WHERE status = 'DISABLED' AND disabled_by = 'ldap'")
+        .select_as::<String>()
+        .await?;
     let total = users.len();
     let items: Vec<Value> = users
         .into_iter()
@@ -105,6 +109,7 @@ pub async fn index(Query(filter): Query<UserFilter>, request: Request) -> larave
                 "roles": roles_label(&u.roles), "role_key": role_key(&u.roles),
                 "status": u.status, "status_label": label, "tone": tone,
                 "icon": match u.status.as_str() { "ACTIVE" => "user", "LOCKED" => "user-locked", _ => "reject" }, "ldap": ldap, "me": u.id == me,
+                "by_directory": by_directory.contains(&u.id),
             })
         })
         .collect();

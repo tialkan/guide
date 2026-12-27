@@ -1408,3 +1408,33 @@ fn colour_pairs_have_enough_contrast() {
     );
     assert!(css.contains(".masthead :focus-visible, .skip:focus-visible { outline-color: var(--focus-night); }"));
 }
+
+/// An account the directory closed opens by itself when the person returns. The panel says so and
+/// lets the administrator decide otherwise without opening it first.
+#[laravel::test(app = node)]
+async fn an_account_closed_by_the_directory_can_be_locked_for_good(app: Application) {
+    let (world, directory) = crate::ldap::setup(&app).await;
+    app::services::ldap::sync().await.unwrap();
+    let id = crate::ldap::user_id("alice").await.unwrap();
+    let group = |groups: &[&str]| directory.dir.lock().unwrap().set("alice", "memberOf", groups);
+    group(&[]);
+    app::services::ldap::sync().await.unwrap();
+
+    let mut browser = logged_in(&world).await;
+    let page = browser.get("/admin/users?q=alice").await;
+    assert!(page.body.contains("Bu hesabı kurum dizini kapattı"));
+    assert!(page.body.contains("aria-label=\"Kilitle: alice\""));
+    browser
+        .submit(
+            "/admin/users",
+            &format!("/admin/users/{id}/status"),
+            &[("status", "LOCKED")],
+        )
+        .await;
+    let page = browser.get("/admin/users?q=alice").await;
+    assert!(!page.body.contains("Bu hesabı kurum dizini kapattı"));
+    group(&["cn=GUIDE-Users,ou=groups,dc=guide,dc=test"]);
+    app::services::ldap::sync().await.unwrap();
+    let user = app::services::auth::find_user(&id).await.unwrap().unwrap();
+    assert_eq!(user.status, "LOCKED");
+}
