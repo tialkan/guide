@@ -8,7 +8,7 @@
 >
 > **Saha kanıtı.** Raspberry Pi 5 sahası: `docs/research/field-pi5.md`, soak: `docs/research/soak.md`, teslim: `docs/release/teslim-raporu.md`.
 >
-> **Güncelleme 27.12.2026.** B1, B4, B5, B6, B9 ve B10, ilgili tablo satırları ve §4 i, j, k uzman kurulu incelemesinden sonraki koda göre yenilendi. Yeni test adları kaynakta arandı ve bulundu; bu güncellemede test çalıştırılmadı.
+> **Güncelleme 27.12.2026.** B4, B5, B6 ve B9, ilgili varlık satırları ve §4 a, i, j, k uzman kurulu incelemesinden sonraki koda göre yenilendi. Yeni test adları kaynakta arandı ve bulundu; bu güncellemede test çalıştırılmadı.
 >
 > **Bulgular.** Bulgu numaraları `findings.md` dosyasındadır. Mimari çizim için `docs/design/architecture.md` dosyasına bakın.
 

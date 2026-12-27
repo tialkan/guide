@@ -109,7 +109,7 @@
 | `<data_dir>/clock-last-seen` | Temizliğin son gördüğü saat | Hayır | 0600 | Üzerine yazılır |
 | `/var/lib/guide/backups/guide.sqlite.rolledback-*` | `rollback.sh --restore-pre-migration` ile kenara alınan veritabanı | Evet | Yedek anahtarıyla şifreli; şifreleme başarısızsa düz kopya kalır (çıkış 24) | 30 gün |
 | `/var/lib/guide/backups/` altındaki göç öncesi yedekler | Şifreli yönetim yedeği | Evet | Yedek anahtarıyla şifreli | 30 gün; en son kayıtlı olan kalır |
-| SQLite `guide.sqlite`, `-wal`, `-shm` | Tüm tablolar | Evet | Dosya izinlerini kurulum belirler (`docs/ops/install.md`) | `secure_delete` ve WAL kırpma uygulanır; SD kart ve SSD'de ortam düzeyinde silme kanıtlanmaz (F-02) |
+| SQLite `guide.sqlite` (geliştirmede `database.sqlite`), `-wal`, `-shm` | Tüm tablolar | Evet | Dosya izinlerini kurulum belirler (`docs/ops/install.md`) | `secure_delete` ve WAL kırpma uygulanır; SD kart ve SSD'de ortam düzeyinde silme kanıtlanmaz (F-02) |
 
 ## 3. İstemci cihazı (`crates/guide-client`)
 

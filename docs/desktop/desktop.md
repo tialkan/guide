@@ -51,6 +51,7 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
   (= `guide_client::spool::check_source`: normal dosya, ≤ 1.000.000.000 bayt). Boyut, beklenen rota
   ("Uygunsa doğrudan, değilse kurum sunucusu üzerinden"), beklenen süre (son ölçülen hız; yoksa "Ölçüm yok").
   Birden çok dosya bırakılırsa yalnız ilki alınır ve bu yazılır. Aynı anda birden çok gönderim: `begin_send` aktarım kimliğini mühürlemeden önce `Progress::SendStarted` ile verir, `finish_send` mühürler ve yükler. Dosya ve alıcı adı yalnız yerel şifreli depoda (`local.enc`) tutulur.
+  Masaüstü alıcısı doğrudan yolu bugün kullanmaz: bir masaüstüne giden dosya her zaman kurum sunucusu üzerinden gider ([p2p.md](p2p.md)).
 - **Gelen**: parmak izi hiç onaylanmamış gönderenin dosyası, indirilmeden önce bir kez sorulur. Kabul → hedef klasör seçici → `receive` → doğrulama sonucu; reddet. "Alınanlar" listesi journal'dan:
   kayıtta "Klasörde göster" düğmesi vardır (dosyayı açmaz, klasörü açar). `Kaydedildi ve teslim onaylandı` ile `Kaydedildi, teslim onayı alınamadı` ayrı; ikincisi için
   "Teslim onayını yeniden gönder" (`resume`).
@@ -80,8 +81,8 @@ onay bekliyor); ikisi de var → 5); adım belirlemek için Anahtar Zinciri'ne d
 | Hedef | Dosyalar | Durum |
 |---|---|---|
 | macOS | `macos/Info.plist`, `macos/bundle.sh`, `macos/make-icns.sh`, `macos/icon.svg` | `bundle.sh` release ikilisinden `GUIDE.app` + `GUIDE.icns` (qlmanage→sips→iconutil) üretir; `GUIDE_SIGN_IDENTITY` yoksa ad-hoc imza ve "TEST PAKETİ" uyarısı. Debug ikiliyle karalama dizininde denendi |
-| Windows | `windows/guide-desktop.wxs` (WiX v4), `windows/guide-desktop.wixl.wxs` (wixl/WiX v3 alt kümesi) | `cargo xtask package:desktop --only windows` zip + `dist/GUIDE_0.1.0_windows_x86_64.msi` (wixl, imzasız test paketi) üretir; kurulum Windows'ta ÇALIŞTIRILAMADI |
-| Linux | `linux/guide-desktop.desktop`, `linux/debian-control`, `linux/build-deb.sh` | taslak, derlenmedi |
+| Windows | `windows/guide-desktop.wxs` (WiX v4), `windows/guide-desktop.wixl.wxs` (wixl/WiX v3 alt kümesi) | `cargo xtask package:desktop --only windows` zip + `dist/GUIDE_<sürüm>_windows_x86_64.msi` (wixl, imzasız test paketi) üretir; kurulum Windows'ta ÇALIŞTIRILAMADI |
+| Linux | `linux/guide-desktop.desktop`, `linux/debian-control`, `linux/build-deb.sh` | `.tar.gz` ve `.deb` üretilir (`docs/release/platforms.md`); gerçek Linux makinede denenmedi |
 
 ## Kanıt
 
@@ -133,7 +134,7 @@ Sınır: egui pencere çizimi otomatik DOĞRULANMADI (egui_kittest eklenmedi: ye
 - Ekran okuyucu desteği (`accesskit`) açıktır ve klavye ile gezinme penceresiz testle sınanır. VoiceOver, NVDA ve Orca ile denenmedi.
 - Yerel depo bozulursa (`LOCAL_STORE`) ekranda kurtarma düğmesi yoktur; genel hata yazar.
 - MSI: wixl ile üretildi, Windows'ta kurulum/kaldırma ve Authenticode imzası ÇALIŞTIRILAMADI.
-- Windows/Linux `KeyStore` bağdaştırıcıları (`keyring`) yazıldı; Linux `cargo check` geçer, Windows'ta istemcinin
-  unix'e özgü dosya kodu (`fsutil`, `publish`, `sealing_alive`) taşınmadı. Masaüstü bu platformlarda denenmedi.
+- Windows/Linux `KeyStore` bağdaştırıcıları (`keyring`) ve Windows dosya kodu yazıldı, iki platform için derleme yapılır.
+  Masaüstü bu platformlarda gerçek makinede denenmedi.
 - Mesajlar sekmesi worker katmanında D01'de edge'e karşı denendi (ekran çizimi hariç).
 - Variable Oswald/Crimson yazı tipleri varsayılan örnekle (400) çizilir.

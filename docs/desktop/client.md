@@ -82,8 +82,8 @@ makbuz baytlarını yeniden gönderir. Makbuz dosyanın o anda doğrulanıp kayd
 silinmiş olsa da gönderilir. Inode eşleşmesiyle ikinci kopya oluşmaz. Doğrulama hatasında
 geçici dosya silinir, yayın ve makbuz yok.
 
-**Gönderenin anahtarı:** mesajlardaki güven modeliyle aynıdır. Onaylı iz: alım sürer. İlk kez görülen cihaz: arayüzler ve
-`guide receive` indirmeden önce sorar (`incoming_trust`). Kütüphane alımı durdurmaz ve izi kendiliğinden onaylamaz (`ReceiveOutcome::sender_trust = New`);
+**Gönderenin anahtarı:** mesajlardaki güven modeliyle aynıdır. Onaylı iz: alım sürer. İlk kez görülen cihaz: arayüzler indirmeden önce sorar (`incoming_trust`).
+`guide receive` yalnız terminalde ve `--json` olmadan sorar; betikte sormadan alır ve sonunda izin onaylanmadığını yazar. Kütüphane alımı durdurmaz ve izi kendiliğinden onaylamaz (`ReceiveOutcome::sender_trust = New`);
 `guide watch --auto-accept` sormadan alır ve onaylanmadığını yazar. Onaylanandan farklı iz: hiçbir şey indirilmeden
 `ClientError::SenderKeyChanged(PendingTrust)` döner, aktarım kuyrukta kalır. Kullanıcı eski ve yeni izi görür; onaylarsa
 `receive_approved(id, dir, &[(cihaz, iz)])` yalnız o iz için sürer ve izi `trust.json`'a yazar.
