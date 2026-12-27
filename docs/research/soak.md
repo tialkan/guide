@@ -1,6 +1,7 @@
 # T19 — 24 saatlik soak (Raspberry Pi 5, 16 GB)
 
 **Koşu 1: KESİLDİ** (aşağıda). **Koşu 2: GEÇTİ** (24 saat, 1378/1378 aktarım; sonuç belgenin sonunda).
+Edge her saat planlı olarak yeniden başlatıldı: bellek hakkında süreç başına en çok 1 saatlik kanıt vardır.
 Enerji ölçer yok: enerji `null`.
 
 ## Ne çalışıyor
@@ -96,9 +97,20 @@ Kanıt: `artifacts/runs/20261217T132053Z-soak2-pi5/` (plan, events, transfers, s
 | Aktarım | 1378/1378 teslim, SHA-256 eşit (689 STORE + 689 TCP), hata 0 |
 | Süre (5 MB) | STORE p50 757 ms, p95 842 ms, en çok 1190 ms; TCP p50 1401 ms, p95 1467 ms, en çok 1556 ms |
 | Saatlik yeniden başlatma | 24/24 rc=0, ready 200; hazır olma 160–211 ms (ortanca 173) |
-| Edge bellek (RSS) | ortanca 51,4 MiB, en çok 90,5 MiB; ilk 100 örnek ortancası 51,1 MiB, son 100 örnek 50,3 MiB: sızıntı gözlenmedi |
+| Edge bellek (RSS) | ortanca 51,4 MiB, en çok 90,5 MiB; ilk 100 örnek ortancası 51,1 MiB, son 100 örnek 50,3 MiB. Saatlik yeniden başlatmalar arasında kalıcı bellek artışı görülmedi; daha uzun kesintisiz çalışma ölçülmedi |
 | Sıcaklık | ortanca 47,7 °C, en çok 57,6 °C; termal kısma (`throttled`) hiç yok |
 | Veri dizini | 25,8 MiB → 36,3 MiB (en çok 46,4 MiB); temizlik işçisi çalışıyor |
 | Oturum | 8 saatlik mutlak sınır iki kez aşıldı; sürücü yeniden girişle sürdü (koşu 1'deki kusur giderildi) |
 
-**Karar (T19):** GEÇTİ, bu donanım ve yükte. Kapsam dışı: 8 GB model, NVMe, kablolu ağ, çok kullanıcılı eşzamanlı yük ve 7 günlük süre (öneri hedefi); bunlar ölçülmedi.
+### Bellek sonucunun sınırı
+
+İlk ve son 100 örnek farklı süreçlere aittir, çünkü edge her saat yeniden başladı. 1440 örnek 25 süreç dönemine bölünüyor; en uzunu 61
+örnek, 60 dakika. Yavaş bir sızıntı her saat sıfırlanır ve bu tasarımda görünmez.
+
+Birden çok örneği olan 24 dönemin 21'inde bellek dönem sonunda başlangıçtan düşüktü. Üçünde yüksekti; en büyük fark 5,2 MiB (50,5 → 55,7).
+İlk örnek açılıştan sonraki ilk dakikaya denk gelir, bu yüzden düşüşün bir kısmı açılış yükünün geçmesi olabilir.
+
+Yeniden hesaplama: `cargo run -p guide-field --bin field -- soak-memory --run artifacts/runs/20261217T132053Z-soak2-pi5`.
+Sonraki koşu için öneri: en az 72 saat yeniden başlatmasız bir kol ve dönem bazlı RSS eğimi.
+
+**Karar (T19):** GEÇTİ, bu donanım ve yükte. Kapsam dışı: 8 GB model, NVMe, kablolu ağ, çok kullanıcılı eşzamanlı yük, ayrı istemci makinesi (iki istemci de aynı Pi'deydi), bir saatten uzun kesintisiz süreç ve 7 günlük süre (öneri hedefi); bunlar ölçülmedi.
