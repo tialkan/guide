@@ -32,7 +32,7 @@ Sıra önemlidir: **önce saati düzeltin, sonra gerekiyorsa sunucuyu yeniden ba
 yeniden başlatırsanız süresi dolmamış içerik silinebilir.
 
 1. `timedatectl` ile saati ve NTP'yi düzeltin.
-2. Hazır ucuna yeniden bakın. Saat düzelince bekçi temizlik işinin sonraki turunda kendiliğinden kalkar.
+2. Hazır ucuna yeniden bakın. Saat düzelince bekçi kendiliğinden kalkar.
 3. Hâlâ 503 ise ve saatin doğru olduğundan eminseniz `sudo systemctl restart guide-edge`.
 4. Yeniden başlatma da yetmiyorsa kayıtlı saat yanlıştır (saat bir süre ileride kalmıştır). Servisi durdurun, `/var/lib/guide/clock-last-seen` dosyasını silin, başlatın.
 
