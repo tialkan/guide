@@ -25,6 +25,8 @@
 
 **Güncelleme 27.12.2026 (uzman kurulu incelemesi).** Kurulun doğruladığı ve kodda düzeltilen önemli bulgular F-35 ile F-57 arasında eklendi. F-22'nin durumu düzeltildi: önceki "düzeltildi" kaydı yalnız sunucu için doğruydu. F-06'da oturum ve belirteç temizliği eklendi. Kanıt sütunundaki adlar kaynakta bulunan testlerdir; bu güncellemeyi yazan test çalıştırmadı, sonuçlar sürüm notundadır. Açık sayıları: **Yüksek 0, Orta 2 kısmi (F-06, F-10), Düşük 1 kısmi (F-22).** Düzeltilmemiş zayıflıkların ayrıntısı bu herkese açık belgeye yazılmaz.
 
+**Güncelleme 28.12.2026 (dış ikinci görüş, ikinci tur).** İstemci tarafında doğrulanan bulgular F-58 ile F-67 arasında eklendi ve düzeltildi. Toplam 67 bulgu: 64'ü düzeltildi, 3'ü kısmi.
+
 **Pilot etkisi:** Açık Yüksek bulgu kalmadı (F-01 kapandı). Pilot yine **BLOKE**: kurum onayı, veri sorumlusu incelemesi ve bağımsız değerlendirme yok (bkz. `pilot-readiness.md`).
 
 ## Özet

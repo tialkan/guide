@@ -1,10 +1,10 @@
 # GUIDE teslim raporu (kılavuz bölüm 12)
 
-> **Güncelleme 23.12.2026.** Paket tablosu ve test sayıları v0.1.1 sürümüne göre yenilendi (değişiklikler: `docs/release/v0.1.1.md`), biten işler "Açık işler" tablosundan çıkarıldı. Tarihli bölümler (17.12.2026 sonuçları, "Son düzeltmeler", "Yayın", "Soak ve son Pi kurulumu") o günün kaydıdır.
+> **Güncelleme 28.12.2026.** Paket tablosu ve test sayıları v0.1.2 sürümüne göre yenilendi (değişiklikler: `docs/release/v0.1.2.md`), biten işler "Açık işler" tablosundan çıkarıldı. Tarihli bölümler (17.12.2026 sonuçları, "Son düzeltmeler", "Yayın", "Soak ve son Pi kurulumu") o günün kaydıdır.
 > `artifacts/` yolları geliştirme makinesindeki ham kayıtları gösterir; yayımlanabilen bölümün temizlenmiş kopyaları depodaki `evidence/` klasöründedir (kapsam: `evidence/README.md`).
 
 ```text
-GUIDE: sürüm 0.1.1, 23.12.2026, kabul koşusu 20261222T233044Z-local-90717 (ağaç özeti koşunun results.json dosyasında)
+GUIDE: sürüm 0.1.2, 28.12.2026, kabul koşusu 20261227T222002Z-local-1599 (ağaç özeti koşunun results.json dosyasında)
 Yerel prototip  BAŞARISIZ (verify:release; zorunlu eksik yerel T13)  Hedef platformlar  BAŞARISIZ
 Araştırma       ÇALIŞTIRILAMADI                                       Kurum pilotu       ÇALIŞTIRILAMADI (BLOKE)
 ```
@@ -62,10 +62,10 @@ Android APK dışındaki tüm paketler `dist/MANIFEST.json` dosyasında listeli.
 
 ## Testler
 
-- **Çalışma alanı (`cargo test --workspace`):** 239 geçti, 0 başarısız, 1 yok sayıldı (23.12.2026) (mobil çekirdek testleri dahil). Clippy uyarısı 0.
+- **Çalışma alanı (`cargo test --workspace`):** 475 geçti, 0 başarısız, 4 yok sayıldı (28.12.2026) (mobil çekirdek testleri dahil). Clippy uyarısı 0.
 - **xtask:** `test:unit`, `test:contracts`, `test:integration` ve `test:controls` güncel kaynakta geçti.
 - **Site (`kvkkuyumlu-site`, `cargo test`):** 19 geçti (22.12.2026).
-- **Kabul (`acceptance --suite local`):** koşu `evidence/runs/20261222T233044Z-local-90717` (23.12.2026). 17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.
+- **Kabul (`acceptance --suite local`):** koşu `evidence/runs/20261227T222002Z-local-1599` (28.12.2026, CI). 17 GEÇTİ, 4 KISMİ, 0 BAŞARISIZ.
   - GEÇTİ: T01, T02, T03, T05, T06, T07, T08, T09, T10, T11, M01–M06, D01
   - KISMİ: T04 (loopback), T05B, T12 (yerel iki düğüm provası), T13 (yerel; Mac'te pcap yok)
   - D01'deki önceki başarısızlık bir test sürücüsü hatasıydı: `/var` ile `/private/var` sembolik bağı yüzünden yol karşılaştırması yanlış sonuç veriyordu. Düzeltme `tests/system/src/desktop_cases.rs` içinde canonicalize ile yapıldı.

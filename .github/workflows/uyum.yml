@@ -6,8 +6,6 @@ on:
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
-  push:
-    branches: [surum-0.1.2]
 
 permissions:
   contents: read
