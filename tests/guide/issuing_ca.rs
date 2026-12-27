@@ -648,3 +648,32 @@ async fn expiry_is_announced_and_an_expired_issuing_ca_refuses_approval(app: App
     assert_eq!((refused.status.as_u16(), refused.code), (503, "issuing_ca_expired"));
     app.travel_back();
 }
+
+/// Earlier versions signed certificates that outlive their CA; the end written in such a certificate
+/// says nothing about when it stops working. After a CA change its device gets one of the new CA,
+/// also when that one ends earlier on paper, and only once.
+#[laravel::test(app = node)]
+async fn a_certificate_of_an_earlier_version_can_always_move_to_the_new_ca(app: Application) {
+    let mut world = World::new(&app).await;
+    let (device, identity) = approved(&world, "alice").await;
+    laravel::db::query!(
+        "UPDATE device_certificates SET issuer_fingerprint = NULL WHERE device_id = {device.device_id}"
+    )
+    .update()
+    .await
+    .unwrap();
+    let ca = switch_ca(&app, &mut world, 60).await;
+    let client = world.node.client(Some(&identity)).login("alice").await;
+    let (renewed, key) = renew(&client).await;
+    renewed.expect(201);
+    let status: EnrollmentStatus = serde_json::from_slice(&renewed.body).unwrap();
+    let next = identity_from(&status, &key);
+    assert_eq!(
+        guide_pki::cert_info_pem(&next.cert).unwrap().not_after,
+        ca.not_after().unwrap()
+    );
+    let client = world.node.client(Some(&next)).login("alice").await;
+    let (again, _) = renew(&client).await;
+    again.expect(409);
+    assert_eq!(again.code(), "renewal_not_longer");
+}

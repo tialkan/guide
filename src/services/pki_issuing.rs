@@ -67,14 +67,18 @@ const MIN_GAIN_SECS: i64 = 86_400;
 
 /// Refuse to replace a certificate by one that ends no later: near the end of the issuing CA every
 /// renewal gets the same end, and clients that renew by remaining time would do so without end.
+/// A certificate without a recorded issuer comes from a version that let it outlive its CA: the end
+/// it names may be later than the one it really has, so it is always replaced (once).
 pub async fn worth_renewing(ca: &IssuingCa, current: &str) -> ApiResult<()> {
     let ca_end = ca.not_after().map_err(|_| ApiErr::internal())?;
     if ca_end >= now_ms() / 1000 + guide_pki::ISSUED_DEVICE_DAYS * 86_400 {
         return Ok(());
     }
-    let current_end = db::query!("SELECT not_after FROM device_certificates WHERE fingerprint = {current}")
-        .scalar::<i64>()
-        .await?;
+    let current_end = db::query!(
+        "SELECT not_after FROM device_certificates WHERE fingerprint = {current} AND issuer_fingerprint IS NOT NULL"
+    )
+    .scalar::<i64>()
+    .await?;
     if current_end.is_some_and(|end| ca_end - end < MIN_GAIN_SECS) {
         tracing::warn!("Cihaz sertifikası yenilenmedi: ara CA'nın süresi doluyor. Yeni ara CA kurun.");
         return Err(ApiErr::conflict("renewal_not_longer"));
