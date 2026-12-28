@@ -856,6 +856,12 @@ mod tests {
         carol: (Uuid, Uuid, DeviceKeys),
     }
 
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     fn world() -> World {
         let dir = std::env::temp_dir().join(format!("guide-msg-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

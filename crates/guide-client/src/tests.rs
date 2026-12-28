@@ -87,6 +87,13 @@ pub(crate) struct Fixture {
     pub(crate) rdev: Uuid,
 }
 
+/// Also runs when the test fails, so runs leave nothing in the temp directory.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 pub(crate) fn seal_fixture(size: usize, name: &str) -> (Fixture, Vec<u8>) {
     let root = tdir("rt");
     let src = root.join("src.bin");
@@ -613,18 +620,14 @@ mod p2p_engine {
         }
     }
 
-    async fn answer(cfg: P2pConfig, mut sig: SignalPort, id: Uuid) -> Link {
+    /// The caller keeps the port, as the app does: the sender may see its channel open later than
+    /// the recipient, and a closed port ends its attempt.
+    async fn answer(cfg: P2pConfig, sig: &mut SignalPort, id: Uuid) -> Link {
         let offer = sig.rx.recv().await.unwrap();
         assert_eq!(offer.kind, guide_contracts::events::RTC_OFFER);
-        Link::answer(
-            &cfg,
-            &mut sig,
-            offer.data,
-            Instant::now() + cfg.setup,
-            ev(id, "recipient"),
-        )
-        .await
-        .unwrap()
+        Link::answer(&cfg, sig, offer.data, Instant::now() + cfg.setup, ev(id, "recipient"))
+            .await
+            .unwrap()
     }
 
     /// F-27: a loopback pair is local, but outside the organisation policy → CONNECT_FAILED.
@@ -667,12 +670,12 @@ mod p2p_engine {
         let (f, plain) = seal_fixture(size, "p2p.bin");
         let id = f.env.body.header.transfer_id;
         let n = chunk_count(size as u64);
-        let (mut a, b) = memory_pair();
+        let (mut a, mut b) = memory_pair();
         let c = cfg();
         let recv_task = {
             let (env, dest, rdev, c) = (f.env.clone(), f.dest.clone(), f.rdev, c.clone());
             tokio::spawn(async move {
-                let mut link = answer(c.clone(), b, id).await;
+                let mut link = answer(c.clone(), &mut b, id).await;
                 let (s, r) = (key("sender"), key("recipient"));
                 let lost = Arc::new(AtomicBool::new(false));
                 let mut src = DirectChunks::new(&mut link, c.stall, id, size as u64, n, lost);
@@ -736,7 +739,7 @@ mod p2p_engine {
         let size = 2 * CHUNK_SIZE as usize;
         let (f, _) = seal_fixture(size, "stall.bin");
         let id = f.env.body.header.transfer_id;
-        let (mut a, b) = memory_pair();
+        let (mut a, mut b) = memory_pair();
         // Injected short stall limit instead of 15 s.
         let c = P2pConfig {
             stall: Duration::from_millis(400),
@@ -746,7 +749,7 @@ mod p2p_engine {
         let silent = tokio::spawn({
             let c = c.clone();
             async move {
-                let link = answer(c, b, id).await;
+                let link = answer(c, &mut b, id).await;
                 link.send_frame(&Frame::control(FrameType::Ready, id, 1, 0))
                     .await
                     .unwrap();

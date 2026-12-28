@@ -407,6 +407,36 @@ pub fn scope_of(ip: IpAddr) -> &'static str {
     }
 }
 
+/// One end of the selected pair.
+#[derive(Debug, PartialEq)]
+struct PairEnd {
+    kind: String,
+    ip: IpAddr,
+    port: u16,
+}
+
+/// Reads webrtc's text form of a pair, the only view it gives of the selected one:
+/// `(local) udp host 192.168.1.4:5000 <-> (remote) udp host fd00::1:6000`.
+/// Anything else (a name, a related address) is `None`, and the caller refuses the pair.
+#[cfg_attr(not(feature = "p2p"), allow(dead_code))]
+fn parse_pair(text: &str) -> Option<(PairEnd, PairEnd)> {
+    let end = |s: &str| {
+        let mut words = s.split(' ');
+        if words.next()? != "udp" {
+            return None;
+        }
+        let kind = words.next()?.to_string();
+        let (ip, port) = words.next()?.rsplit_once(':')?;
+        Some(PairEnd {
+            kind,
+            ip: ip.parse().ok()?,
+            port: port.parse().ok()?,
+        })
+    };
+    let (l, r) = text.strip_prefix("(local) ")?.split_once(" <-> (remote) ")?;
+    Some((end(l)?, end(r)?))
+}
+
 // ------------------------------------------------------------------ link
 
 type LinkResult<T> = std::result::Result<T, RouteReason>;
@@ -545,39 +575,38 @@ mod rtc {
         }
     }
 
-    /// Selected (nominated) candidate pair from stats; both ends must be local.
-    async fn check_pair(pc: &RTCPeerConnection, cfg: &P2pConfig, ev: &mut DirectEvidence) -> LinkResult<()> {
-        let rep = pc.get_stats().await.reports;
-        let pair = rep
-            .values()
-            .filter_map(|r| match r {
-                StatsReportType::CandidatePair(p) if p.nominated => Some(p),
-                _ => None,
-            })
-            .next()
-            .ok_or(RouteReason::ConnectFailed)?;
-        let find = |id: &str| {
-            rep.values().find_map(|r| match r {
-                StatsReportType::LocalCandidate(c) | StatsReportType::RemoteCandidate(c) if c.id == id => Some(c),
-                _ => None,
-            })
+    /// The pair the ICE agent selected; both ends must be local. The recipient's channel can open
+    /// a moment before its agent selects a pair, so this waits for one until `deadline`. The
+    /// `nominated` flag in the stats is no substitute: a pair the agent holds twice is reported
+    /// once, and the copy without the flag may win.
+    async fn check_pair(
+        pc: &RTCPeerConnection,
+        cfg: &P2pConfig,
+        deadline: Instant,
+        ev: &mut DirectEvidence,
+    ) -> LinkResult<()> {
+        let sctp = pc.sctp();
+        let dtls = sctp.transport();
+        let pair = loop {
+            if let Some(p) = dtls.ice_transport().get_selected_candidate_pair().await {
+                break p;
+            }
+            if Instant::now() >= deadline {
+                return Err(RouteReason::ConnectFailed);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        let (l, r) = (
-            find(&pair.local_candidate_id).ok_or(RouteReason::ConnectFailed)?,
-            find(&pair.remote_candidate_id).ok_or(RouteReason::ConnectFailed)?,
-        );
         // `.local` names or anything unparseable cannot be proven local.
-        let lip: IpAddr = l.ip.parse().map_err(|_| RouteReason::ConnectFailed)?;
-        let rip: IpAddr = r.ip.parse().map_err(|_| RouteReason::ConnectFailed)?;
-        ev.local_ip = lip.to_string();
+        let (l, r) = parse_pair(&pair.to_string()).ok_or(RouteReason::ConnectFailed)?;
+        ev.local_ip = l.ip.to_string();
         ev.local_port = l.port;
-        ev.local_candidate_type = l.candidate_type.to_string();
-        ev.local_scope = scope_of(lip).into();
-        ev.remote_ip = rip.to_string();
+        ev.local_candidate_type = l.kind;
+        ev.local_scope = scope_of(l.ip).into();
+        ev.remote_ip = r.ip.to_string();
         ev.remote_port = r.port;
-        ev.remote_candidate_type = r.candidate_type.to_string();
-        ev.remote_scope = scope_of(rip).into();
-        if !cfg.admits(lip) || !cfg.admits(rip) {
+        ev.remote_candidate_type = r.kind;
+        ev.remote_scope = scope_of(r.ip).into();
+        if !cfg.admits(l.ip) || !cfg.admits(r.ip) {
             return Err(RouteReason::ConnectFailed);
         }
         Ok(())
@@ -621,7 +650,7 @@ mod rtc {
                     .await
                     .map_err(|_| RouteReason::ConnectFailed)?;
                 wait_open(&pc, sig, &w.open, deadline).await?;
-                check_pair(&pc, cfg, &mut ev).await?;
+                check_pair(&pc, cfg, deadline, &mut ev).await?;
                 Ok(Self {
                     pc: pc.clone(),
                     dc,
@@ -679,7 +708,7 @@ mod rtc {
             if dc.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
                 wait_open(&pc, sig, &w.open, deadline).await?;
             }
-            check_pair(&pc, cfg, &mut ev).await?;
+            check_pair(&pc, cfg, deadline, &mut ev).await?;
             Ok(Self { pc: pc.clone(), dc, inbox: w.inbox, low: w.low, closed: w.closed, evidence: ev })
         }
         .await;
@@ -1268,6 +1297,35 @@ mod parser_properties {
                 out = r.push(&Frame::decode(&b).unwrap()).unwrap();
             }
             prop_assert_eq!(out, Some((i, sealed)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod selected_pair_tests {
+    use super::*;
+
+    #[test]
+    fn the_selected_pair_is_read_or_refused() {
+        let end = |kind: &str, ip: &str, port| PairEnd {
+            kind: kind.into(),
+            ip: ip.parse().unwrap(),
+            port,
+        };
+        assert_eq!(
+            parse_pair("(local) udp host 192.168.1.4:5000 <-> (remote) udp prflx fd00::1:6000"),
+            Some((end("host", "192.168.1.4", 5000), end("prflx", "fd00::1", 6000)))
+        );
+        for bad in [
+            "",
+            "(local) udp host 192.168.1.4:5000",
+            "(local) udp host 192.168.1.4:5000 <-> (remote) udp host ab12.local:6000",
+            "(local) udp host 192.168.1.4:5000 <-> (remote) tcp host 192.168.1.5:6000",
+            // webrtc appends a related address to the port without a separator.
+            "(local) udp host 192.168.1.4:5000 <-> (remote) udp srflx 192.168.1.5:600010.0.0.1",
+            "(local) udp host 192.168.1.4:5000 <-> (remote) udp srflx 192.168.1.5:6000fe80::1",
+        ] {
+            assert_eq!(parse_pair(bad), None, "{bad}");
         }
     }
 }

@@ -10,7 +10,7 @@ Kod: `crates/guide-client/src/p2p.rs` (motor, çerçeve, akış), `crates/guide-
 - **0.14, 0.21 değil.** 0.20+ sans-IO `rtc` çekirdeğine geçen yeni bir tasarım. API'si yeni ve hızla değişiyor.
   0.14'ün `RTCPeerConnection` / `RTCDataChannel` arayüzü kararlı ve belgeli. Gereken her şey var:
   `bufferedAmount` ve `onbufferedamountlow`, `SettingEngine` (mDNS kipi, IP süzgeci, loopback, ağ türleri)
-  ve seçili çift için `get_stats`. Bedeli şu: klasik hat bakım kipinde. İleride 0.2x'e geçiş ayrı bir iş.
+  ve seçili çift için ICE taşıma arayüzü. Bedeli şu: klasik hat bakım kipinde. İleride 0.2x'e geçiş ayrı bir iş.
 - **str0m değil.** sans-IO tasarımıyla daha hafif, ama UDP soketi, zamanlayıcı döngüsü ve aday toplama
   uygulamada elle yazılmalı. Bu hem daha çok kod hem daha çok risk demek. Boyut farkı (aşağıda) masaüstü
   istemcide kabul edilebilir bulundu.
@@ -30,7 +30,7 @@ Kod: `crates/guide-client/src/p2p.rs` (motor, çerçeve, akış), `crates/guide-
 - mDNS edge'in P2P politikasındaki `allowMdns` alanından okunur (ADR 0009). `false` ise
   `MulticastDnsMode::Disabled` kullanılır ve uzak `.local` adayları atılır; `true` ise `QueryOnly` kullanılır.
 - `GUIDE_P2P=off` P2P'yi kapatır; o zaman her zaman TCP kullanılır.
-- Kanal açılınca seçili (nominated) çift `get_stats` ile bulunur. İki ucun da IP'si ayrıştırılabilir
+- Kanal açılınca ICE ajanının seçtiği çift alınır; henüz seçim yoksa kurulum süresi içinde beklenir. İstatistikteki `nominated` işareti kullanılmaz (aynı çift iki kez kayıtlıysa kaybolabilir). İki ucun da IP'si ayrıştırılabilir
   ve yerel olmalı. `.local` adı ya da genel adres görülürse ilk veri baytından önce `CONNECT_FAILED`
   döner. Bu denetim iki uçta da yapılır.
 
