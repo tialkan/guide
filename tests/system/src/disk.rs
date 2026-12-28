@@ -45,12 +45,12 @@ impl DiskImage {
         std::fs::create_dir_all(&mount).ctx("mount dir")?;
         run(Command::new("/usr/bin/hdiutil")
             .args([
-                "create", "-quiet", "-size", size, "-type", "SPARSE", "-fs", "APFS", "-volname",
+                "create", "-ov", "-size", size, "-type", "SPARSE", "-fs", "APFS", "-volname",
             ])
             .arg(name)
             .arg(&image))?;
         run(Command::new("/usr/bin/hdiutil")
-            .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+            .args(["attach", "-nobrowse", "-mountpoint"])
             .arg(&mount)
             .arg(&image))?;
         Ok(Self {
@@ -68,12 +68,9 @@ impl DiskImage {
         if !self.attached {
             return Ok(());
         }
-        let r = run(Command::new("/usr/bin/hdiutil")
-            .args(["detach", "-quiet"])
-            .arg(&self.mount))
-        .or_else(|_| {
+        let r = run(Command::new("/usr/bin/hdiutil").args(["detach"]).arg(&self.mount)).or_else(|_| {
             run(Command::new("/usr/bin/hdiutil")
-                .args(["detach", "-quiet", "-force"])
+                .args(["detach", "-force"])
                 .arg(&self.mount))
         });
         self.attached = r.is_err();
@@ -89,15 +86,22 @@ impl Drop for DiskImage {
     }
 }
 
+/// hdiutil fails now and then on a busy machine ("Resource busy"): this is the test's own disk, not
+/// the product, so it gets three tries. The last error is reported in full.
 fn run(c: &mut Command) -> R<()> {
-    let out = c.output().ctx("hdiutil")?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "hdiutil {}: {}",
+    let mut last = String::new();
+    for wait in [0, 2, 5] {
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        let out = c.output().ctx("hdiutil")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        last = format!(
+            "hdiutil {}: {}: {}",
+            c.get_args().next().unwrap_or_default().to_string_lossy(),
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
-        ))
+        );
     }
+    Err(last)
 }
